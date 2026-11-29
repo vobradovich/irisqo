@@ -1,5 +1,5 @@
-//! Deletes old data in batches. A Postgres partitioning of `jobs`/`processed`/`history`
-//! by `id` range could replace it with dropping partitions (see `sql/queries.sql`).
+//! Deletes old data in batches. Partitions of `processed`/`history` by time could replace it
+//! with dropping partitions: the schema is ready for them (`docs/sql.md`, "Ready for partitions").
 
 use std::time::Duration;
 

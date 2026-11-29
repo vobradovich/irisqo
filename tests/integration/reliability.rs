@@ -1310,6 +1310,35 @@ async fn a_role_without_create_migrates_an_existing_schema(pool: PgPool) -> anyh
     Ok(())
 }
 
+/// An older binary starts on a schema a newer version migrated.
+#[sqlx::test(migrations = false)]
+async fn migrating_a_schema_a_newer_version_migrated_does_not_fail(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    use irisqo::db::setup;
+
+    let mut db = irisqo::models::DbOptions::new(common::database_url(&pool).to_string());
+    db.schema = "newer".to_owned();
+    let own = setup::connect(&db, 1, "test").await;
+    setup::migrate_schema(&own, &db).await;
+
+    // the record of a newer version
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         VALUES (9999, 'from a newer version', true, '\\x00', 0)",
+    )
+    .execute(&own)
+    .await?;
+    setup::migrate_schema(&own, &db).await;
+
+    let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+        .fetch_one(&own)
+        .await?;
+    assert!(applied >= 2, "the newer record is kept: {applied}");
+    own.close().await;
+    Ok(())
+}
+
 /// The script of `irisqo migrations sql` builds the schema on its own, like `irisqo migrate`.
 #[sqlx::test(migrations = false)]
 async fn the_printed_migrations_build_the_schema(pool: PgPool) -> anyhow::Result<()> {
@@ -2009,7 +2038,8 @@ async fn enqueue_v1_body_is_a_string_or_json(pool: PgPool) -> anyhow::Result<()>
 /// Runs `work` while another transaction (a cancel, a session stuck in a failover) holds a row it
 /// touches: it must finish without waiting for that row.
 async fn without_waiting<T>(work: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(3), work)
+    // a wait never ends: the limit only rides out a slow server under the whole suite
+    tokio::time::timeout(Duration::from_secs(5), work)
         .await
         .expect("waited for a locked row")
 }

@@ -406,8 +406,8 @@ Other cases:
 
 ### API
 
-- A job shows `parent_id` in `GET /api/v1/jobs/{id}`. A job with a `parent_id` is a callback.
-- `GET /api/v1/jobs?parent_id=42` lists the callbacks of a job, oldest first, as
+- A job shows `parent_id` in `GET /api/v1/jobs/{id}`: the job it derives from. Only callbacks have one today.
+- `GET /api/v1/jobs?parent_id=42` lists the children of a job, its callbacks today, oldest first, as
   `GET /api/v1/jobs/{id}` gives them. It comes in pages: `limit` (100 by default, 1000 at
   most) and `after`, the id of the last job of the previous page. A page with fewer jobs than
   `limit` is the last one.

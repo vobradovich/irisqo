@@ -8,7 +8,7 @@ info:
   license:
     name: MIT
     identifier: MIT
-  version: 0.3.0
+  version: 0.4.0
 paths:
   /api/v1/flows:
     get:
@@ -190,14 +190,14 @@ paths:
       tags:
       - jobs
       summary: |-
-        The callbacks of a job (`parent_id`), oldest first, the jobs as `GET /jobs/{id}` gives them.
+        The children of a job (`parent_id`; callbacks today), oldest first, as `GET /jobs/{id}` gives them.
         A page with fewer jobs than `limit` is the last one; otherwise the next page is the one
         `after` the last job of this one.
       operationId: list_jobs
       parameters:
       - name: parent_id
         in: query
-        description: The job whose callbacks are listed.
+        description: The job whose children are listed (callbacks today).
         required: true
         schema:
           type: integer
@@ -220,7 +220,7 @@ paths:
           minimum: 1
       responses:
         '200':
-          description: The callbacks of the job
+          description: The children of the job
           content:
             application/json:
               schema:
@@ -1283,7 +1283,7 @@ components:
           - integer
           - 'null'
           format: int64
-          description: 'The job that made this one: a job with a parent is a callback.'
+          description: The job this one derives from; only callbacks have one today.
         schedule_id:
           type:
           - string

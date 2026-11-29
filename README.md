@@ -1,6 +1,6 @@
 <div align="center">
 
-<p align="center"><img src="assets/logo.svg" alt="irisqo" width="160"></p>
+<p align="center"><a href="https://irisqo.dev"><img src="assets/logo.svg" alt="irisqo" width="160"></a></p>
 
 <h1>irisqo: a self-hosted HTTP job queue on Postgres</h1>
 
@@ -16,6 +16,7 @@ calling <strong>your</strong> services.</p>
 </p>
 
 <p align="center"><strong>
+  <a href="https://irisqo.dev">Website</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#outbox-embedded-mode">Outbox</a> ·
   <a href="#features">Features</a> ·
@@ -61,7 +62,18 @@ The job is sent in a moment; its result is at `http://localhost:8102/api/v1/jobs
 (see [Authentication](#authentication)), so the port is bound to `127.0.0.1`: set `IRISQO_API_TOKEN` in
 `docker-compose.yml` before publishing it to other hosts.
 
-With your own Postgres, build the image once and run it:
+With your own Postgres, take the single binary of your platform from a
+[release](https://github.com/vobradovich/irisqo/releases): Linux amd64 and arm64 (static, any distribution),
+macOS arm64 and amd64, Windows amd64; `checksums.txt` has their SHA-256.
+
+```bash
+curl -LO https://github.com/vobradovich/irisqo/releases/latest/download/irisqo-linux-amd64.zip
+unzip irisqo-linux-amd64.zip && IRISQO_DB_URL=postgres://user:pass@host/irisqo ./irisqo
+```
+
+The binaries are not signed: on macOS a downloaded one runs after `xattr -d com.apple.quarantine irisqo`.
+
+Or build the image once and run it:
 
 ```bash
 docker build -t irisqo .
@@ -103,7 +115,7 @@ Runnable with `docker compose up`: [examples/outbox](examples/outbox/docker-comp
 - [x] Proxy enqueue via `/to/{url}`, idempotency with `_key`
 - [x] Jobs and schedules API (cancel, retry); a job as JSON (`POST /api/v1/jobs`), described by OpenAPI (`/api/v1/openapi.json`)
 - [x] A transactional outbox (embedded mode): `enqueue_v1(job jsonb)` in the service transaction, irisqo in the service database ([docs/outbox.md](docs/outbox.md))
-- [x] Flow keys: per-key concurrency, rate, pause; undeclared keys default to 1; no order guarantee; `PUT /api/v1/flows/{id}`, Flows UI
+- [x] Flow keys (beta: the design may change): per-key concurrency, rate, pause; undeclared keys default to 1; no order guarantee; `PUT /api/v1/flows/{id}`, Flows UI
 - [x] Server-rendered UI (htmx, Pico CSS, no CDN)
 - [x] OpenTelemetry (traces, metrics, logs over OTLP), Prometheus `/metrics`
 - [x] SSRF protections, bearer auth, `problem+json` errors
@@ -127,7 +139,7 @@ Runnable with `docker compose up`: [examples/outbox](examples/outbox/docker-comp
 - [SQL](docs/sql.md): the schema and transactional enqueue (`enqueue_v1`)
 - [Outbox](docs/outbox.md): a transactional outbox in the service database (embedded mode); what it gives, order, rights, sidecar or deployment
 - [Callbacks](docs/callbacks.md): `webhook` and `relay`, signatures, delivery
-- [Flow control v1](docs/flow-control-v1.md): flows, concurrency and rate
+- [Flow control v1](docs/flow-control-v1.md): flows, concurrency and rate (beta)
 - [Migrations](docs/migrations.md): runs, privileges, poolers
 - [Problems](docs/problems.md): the errors of the API
 
@@ -338,7 +350,7 @@ IRISQO_DB_URL=postgres://user:pass@localhost/irisqo cargo run --release -- --hel
 | `--port` | 8102 | API port |
 | `--workers` | 16 | worker tasks; each holds and runs up to `--prefetch` jobs at once |
 | `--db-url` | — | Postgres URL, `postgres://user:pass@host/db`; better `IRISQO_DB_URL`: a flag shows in `ps`. Required |
-| `--db-connections` | 32 | connections per instance, keep the sum over instances below Postgres `max_connections`. The background services take 3 + worker 2 + scheduler 2 + retention 1 of them (8 with every role), API and UI the rest |
+| `--db-connections` | 32 | connections per instance, keep the sum over instances below Postgres `max_connections`. The background services take 2 + worker 2 + scheduler 2 + retention 1 of them, + 1 for the promoter with `worker`, `api` or `ui` (8 with every role), API and UI the rest |
 | `--db-schema` | irisqo | Postgres schema of the tables and functions, created when missing; `IRISQO_DB_SCHEMA` |
 | `--interval` | 200 | ms before the first re-poll of an empty queue; the pause doubles with each empty poll and starts over when a claim finds jobs |
 | `--max-interval` | 1000 | ms, longest pause between polls of an empty queue |

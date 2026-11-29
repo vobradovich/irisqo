@@ -29,8 +29,6 @@ CREATE TABLE schedules (
     next_id     bigint NULL,
     next_at     timestamptz NULL,
     until       timestamptz NULL,
-    miss_policy text NOT NULL DEFAULT 'run_once'
-                CHECK (miss_policy IN ('skip', 'run_once', 'run_all')),
     paused      boolean NOT NULL DEFAULT false
 );
 
@@ -109,6 +107,7 @@ CREATE TABLE processed (
     instance_id text NOT NULL,
     at          timestamptz NOT NULL DEFAULT now(),
     status      text NOT NULL
+                CONSTRAINT processed_status_check
                 CHECK (status IN ('completed', 'failed', 'cancelled')),
     outcome     jsonb NULL,
     headers     jsonb NULL,
@@ -117,17 +116,21 @@ CREATE TABLE processed (
 CREATE INDEX ix_processed_status_at ON processed (status, at);
 CREATE INDEX ix_processed_status_id ON processed (status, id DESC);
 
+CREATE SEQUENCE history_seq;
 CREATE TABLE history (
-    seq         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    seq         bigint NOT NULL DEFAULT nextval('history_seq'),
     id          bigint NOT NULL REFERENCES jobs ON DELETE CASCADE,
     attempt     int NOT NULL,
     at          timestamptz NOT NULL DEFAULT now(),
     kind        text NOT NULL
+                CONSTRAINT history_kind_check
                 CHECK (kind IN ('scheduled', 'waiting', 'enqueued', 'claimed', 'released', 'retried',
                                 'completed', 'failed', 'cancelled', 'callback')),
     instance_id text NULL,
-    message     text NULL
+    message     text NULL,
+    PRIMARY KEY (seq, at)
 );
+ALTER SEQUENCE history_seq OWNED BY history.seq;
 CREATE INDEX ix_history_id_seq ON history (id, seq);
 
 CREATE FUNCTION enqueue_v1(job jsonb) RETURNS bigint

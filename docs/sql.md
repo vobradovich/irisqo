@@ -58,7 +58,7 @@ CREATE TABLE flows (
 
 ### Schedules
 
-`next_id` is the waiting job, which is the template of the next run. `rule`: digits only is an interval in seconds, otherwise cron. `miss_policy`: what to do with the runs missed in downtime: none | one | all.
+`next_id` is the waiting job, which is the template of the next run. `rule`: digits only is an interval in seconds, otherwise cron. The runs missed in downtime are one late run (see [Schedules](json-v1.md#schedules)).
 
 A removal deletes the waiting run from `scheduled` first and the job only by what that `DELETE` returned: it waits for
 a promotion in flight, and a run already moved to `enqueued` stays (a `DELETE FROM jobs` by a subquery would see the
@@ -72,8 +72,6 @@ CREATE TABLE schedules (
     next_id     bigint NULL,                  -- the waiting run
     next_at     timestamptz NULL,
     until       timestamptz NULL,
-    miss_policy text NOT NULL DEFAULT 'run_once'
-                CHECK (miss_policy IN ('skip', 'run_once', 'run_all')),
     paused      boolean NOT NULL DEFAULT false
 );
 ```
@@ -205,6 +203,7 @@ CREATE TABLE processed (
     instance_id text NOT NULL,
     at          timestamptz NOT NULL DEFAULT now(),
     status      text NOT NULL
+                CONSTRAINT processed_status_check
                 CHECK (status IN ('completed', 'failed', 'cancelled')),
     outcome     jsonb NULL,  -- HTTP status | timeout | error, trace ids; NULL: cancelled
     headers     jsonb NULL,
@@ -221,19 +220,45 @@ A job of a flow enters as `waiting` and gets `enqueued` on its promotion (one mo
 `enqueued`.
 
 ```sql
+CREATE SEQUENCE history_seq;
 CREATE TABLE history (
-    seq         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    seq         bigint NOT NULL DEFAULT nextval('history_seq'),
     id          bigint NOT NULL REFERENCES jobs ON DELETE CASCADE,
     attempt     int NOT NULL,
     at          timestamptz NOT NULL DEFAULT now(),
     kind        text NOT NULL
+                CONSTRAINT history_kind_check
                 CHECK (kind IN ('scheduled', 'waiting', 'enqueued', 'claimed', 'released', 'retried',
                                 'completed', 'failed', 'cancelled', 'callback')),
     instance_id text NULL,
-    message     text NULL
+    message     text NULL,
+    PRIMARY KEY (seq, at)
 );
+ALTER SEQUENCE history_seq OWNED BY history.seq;
 CREATE INDEX ix_history_id_seq ON history (id, seq);
 ```
+
+### Ready for partitions
+
+`history` and `processed` are plain tables today, shaped so that a later migration can turn each into the first
+partition of a table partitioned by `RANGE (at)` without rewriting it:
+
+- `history` has the partition key in its primary key, `(seq, at)`; `seq` is unique anyway, it comes from a sequence;
+- `history.seq` takes a plain sequence, not an identity column: a partition cannot have one. Unlike an identity, a
+  sequence needs its own grant: a role that calls `enqueue_v1` needs `USAGE` on `history_seq` ([enqueue_v1](#enqueue_v1));
+- the CHECK constraints are named (`processed_status_check`, `history_kind_check`): a partition must carry those of
+  its parent under the same names.
+
+`processed` keeps `PRIMARY KEY (id)`, which a partitioned table cannot have: its key must hold `at`, so `id` alone
+stops being unique then (a job has one `processed` row because only a `DELETE … RETURNING` from its state table
+writes it: a result from `claimed`, a cancel from `scheduled`, `waiting` or `enqueued`; and nothing relies on an
+`ON CONFLICT (id)`). The migration builds `CREATE UNIQUE INDEX CONCURRENTLY … (id, at)` first, and makes it the
+primary key in place of the old one in the same transaction as the attach.
+
+The migration: a bound `CHECK (at < …) NOT VALID` and its `VALIDATE` (no write lock), then in one transaction rename
+the table and its primary key and indexes, create the partitioned parent with the same columns, constraints and
+indexes, `ATTACH PARTITION … FOR VALUES FROM (MINVALUE) TO (…)` and give `history_seq` to the new `history.seq`. The
+old table is then dropped whole once its rows are past the retention.
 
 ### Stats
 
@@ -253,6 +278,15 @@ due row of `scheduled`; `waiting` is left out. The same numbers go to `irisqo.qu
 but the schedule (`cron`, `interval`, `tz`, `until`).
 A field that is not known is refused, of the job, its callback or a retry policy: a typo is an error,
 not a default.
+
+It runs with the rights of its caller. A role other than the owner of the schema needs:
+
+```sql
+GRANT USAGE ON SCHEMA irisqo TO shop;
+GRANT SELECT, INSERT ON irisqo.jobs TO shop;
+GRANT INSERT ON irisqo.enqueued, irisqo.waiting, irisqo.scheduled, irisqo.history TO shop;
+GRANT USAGE ON SEQUENCE irisqo.history_seq TO shop;  -- the default of history.seq
+```
 
 ```text
 url (http, https; noop://… is the noop sink)
