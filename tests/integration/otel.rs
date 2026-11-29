@@ -332,6 +332,53 @@ async fn http_and_queue_metrics(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The test telemetry has `prometheus`: `/metrics` is served without the token, whatever the roles.
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn the_prometheus_exporter_serves_the_metrics(pool: PgPool) -> anyhow::Result<()> {
+    let token = "a-token-of-the-api-0123456789";
+    let state = common::state_with(pool.clone(), &["--api-token", token]);
+    let addr = common::spawn_app(&state).await;
+    let created = common::request_with(
+        &state,
+        hyper::Method::POST,
+        &format!("http://{addr}/to/http://{addr}/echo"),
+        &[("authorization", &format!("Bearer {token}"))],
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    common::run_enqueued(&state).await;
+    irisqo::services::queuestats::record(&state).await;
+
+    let url = format!("http://{addr}/metrics");
+    let response = common::request(&state, hyper::Method::GET, &url).await;
+    assert_eq!(response.status(), StatusCode::OK, "no token needed");
+    assert_eq!(
+        common::header(&response, "content-type").as_deref(),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    let text = common::text(response).await;
+    for line in [
+        "# TYPE irisqo_jobs_created_total counter",
+        "# TYPE irisqo_job_attempt_duration_seconds histogram",
+        "irisqo_job_attempt_duration_seconds_bucket{",
+        "# TYPE irisqo_job_queue_duration_seconds histogram",
+        "# TYPE irisqo_jobs_in_flight gauge",
+        "# TYPE irisqo_queue_depth gauge",
+        "# TYPE irisqo_queue_lag_seconds gauge",
+        "# TYPE http_server_request_duration_seconds histogram",
+    ] {
+        assert!(text.contains(line), "no {line:?} in\n{text}");
+    }
+    assert!(text.contains(r#"job_type="immediate""#), "{text}");
+
+    let worker = common::state_with(pool, &["--roles", "worker"]);
+    let worker_addr = common::spawn_app(&worker).await;
+    let url = format!("http://{worker_addr}/metrics");
+    let response = common::request(&worker, hyper::Method::GET, &url).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn logs_carry_the_trace_context(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state(pool.clone());

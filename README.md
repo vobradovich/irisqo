@@ -237,7 +237,7 @@ Authorization: Bearer {{token}}
 ```
 
 The caller's `Authorization` stays here: only `Irisqo-Forward-*` headers reach the target.
-`/live` and `/ready` need no token. Without a token the API and the UI are open, and an instance
+`/live`, `/ready` and `/metrics` need no token. Without a token the API and the UI are open, and an instance
 outside development says so in its log at start.
 
 The UI asks for the same token at `/ui/login` and keeps a pass in an `HttpOnly` cookie: the token's
@@ -348,8 +348,8 @@ parts can be scaled apart:
 | `scheduler` | moves due delayed jobs to the queue, releases stuck locks and the jobs of dead instances, records the queue metrics (`irisqo.queue.*`) |
 | `retention` | deletes what is older than `--retention-hours`; with `0` it does not run |
 
-Every process, whatever its roles, serves `/live` and `/ready` on `--port` and registers itself (the
-Instances page shows the roles it really runs).
+Every process, whatever its roles, serves `/live`, `/ready` and `/metrics` on `--port` and registers
+itself (the Instances page shows the roles it really runs).
 
 ```bash
 irisqo                                   # all in one (the default)
@@ -381,6 +381,7 @@ Traces, metrics and logs go out over OTLP (HTTP/protobuf), configured by the sta
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | enables the export of all three signals, e.g. `http://localhost:5080/api/default` |
 | `OTEL_EXPORTER_OTLP_HEADERS` | e.g. `Authorization=Basic%20...` |
 | `OTEL_{TRACES,METRICS,LOGS}_EXPORTER` | `otlp`, `console` or `none`, per signal |
+| `OTEL_METRICS_EXPORTER=prometheus` | serve `/metrics` in the Prometheus text format, see [Metrics](#metrics); a list adds OTLP: `otlp,prometheus` |
 | `OTEL_METRIC_EXPORT_INTERVAL` | ms, default 60000 |
 | `OTEL_SERVICE_NAME` | default `irisqo` |
 
@@ -418,6 +419,16 @@ Jobs continue the trace of the request that created them (W3C `traceparent`/`tra
 
 `irisqo.queue.*` describe the whole queue: every instance reports the same values, aggregate them
 with `max`, not `sum`.
+
+With `OTEL_METRICS_EXPORTER=prometheus` (or `otlp,prometheus`) every instance serves the same
+metrics at `GET /metrics` in the Prometheus text format; otherwise `/metrics` is a 404. Names follow
+the OTel conventions: `irisqo.jobs.created` is `irisqo_jobs_created_total`, attributes are labels.
+It needs no token and its labels hold the target hosts: keep the port off the public network.
+
+```bash
+OTEL_METRICS_EXPORTER=prometheus irisqo
+curl -s localhost:8102/metrics | grep irisqo_
+```
 
 #### Logs
 Logs go to stdout and to OTel, both filtered by `RUST_LOG`; a log written inside a span carries

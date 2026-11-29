@@ -1,7 +1,5 @@
-use crate::models::AppState;
-use crate::models::Error;
-use crate::models::Problem;
-use crate::models::Role;
+use std::sync::Arc;
+
 use axum::{
     Router,
     extract::State,
@@ -10,13 +8,16 @@ use axum::{
     routing::get,
 };
 use sqlx::{Pool, Postgres};
-use std::sync::Arc;
 
-/// `/live` and `/ready`: every instance serves them, whatever its roles.
+use crate::models::{AppState, Error, Problem, Role};
+use crate::otel::prometheus;
+
+/// `/live`, `/ready` and `/metrics`: every instance serves them, whatever its roles.
 pub fn probes(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/live", get(live))
         .route("/ready", get(ready))
+        .route("/metrics", get(metrics))
         .with_state(state)
 }
 
@@ -47,6 +48,20 @@ async fn live() -> impl IntoResponse {
     StatusCode::OK
 }
 
+/// A 404 unless `prometheus` is in `OTEL_METRICS_EXPORTER`.
+async fn metrics() -> Response {
+    let Some(registry) = prometheus::registry() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match prometheus::render(registry) {
+        Ok(text) => ([(header::CONTENT_TYPE, prometheus::CONTENT_TYPE)], text).into_response(),
+        Err(err) => {
+            tracing::error!("/metrics error {:?}", err);
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 async fn ready(State(state): State<Arc<AppState>>) -> Result<StatusCode, Problem> {
     select_one(&state.pool).await?;
     Ok(StatusCode::OK)
@@ -55,4 +70,15 @@ async fn ready(State(state): State<Arc<AppState>>) -> Result<StatusCode, Problem
 async fn select_one(pool: &Pool<Postgres>) -> Result<(), Error> {
     _ = sqlx::query("SELECT 1").fetch_one(pool).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // the unit tests never install the reader
+    #[tokio::test]
+    async fn metrics_is_not_found_without_the_prometheus_exporter() {
+        assert_eq!(metrics().await.status(), StatusCode::NOT_FOUND);
+    }
 }
