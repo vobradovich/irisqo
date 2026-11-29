@@ -165,14 +165,14 @@ impl Error {
         Error::InvalidParams(vec![ParamError::new(parameter, detail)])
     }
 
-    /// A database error that may pass (lost connection, restart, deadlock): the write may be repeated.
+    /// A database error that may pass (lost connection, restart, deadlock, failover): the write may be repeated.
     pub fn is_transient(&self) -> bool {
         match self {
             Error::DbError(err) => match err {
                 sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::Tls(_) => true,
-                // connection (08), deadlock and serialization (40), resources (53), shutdown (57)
+                // read-only (25006), connection (08), deadlock (40), resources (53), shutdown (57)
                 sqlx::Error::Database(err) => err.code().is_some_and(|code| {
-                    ["08", "40", "53", "57"].iter().any(|c| code.starts_with(c))
+                    code == "25006" || ["08", "40", "53", "57"].iter().any(|c| code.starts_with(c))
                 }),
                 // sqlx::Error is non-exhaustive
                 _ => false,

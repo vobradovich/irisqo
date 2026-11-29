@@ -147,6 +147,36 @@ async fn shutdown_release_is_in_history(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A write refused by a read-only server (25006, a failover) is repeated by the completer.
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_write_to_a_read_only_server_is_transient(pool: PgPool) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let err = sqlx::query("DELETE FROM claimed")
+        .execute(&mut *tx)
+        .await
+        .expect_err("a write in a read-only transaction");
+    assert!(irisqo::models::Error::from(err).is_transient());
+    Ok(())
+}
+
+/// A read-only session (a standby, a failover) is refused by the pool, a writable one kept.
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_read_only_session_is_refused(pool: PgPool) -> anyhow::Result<()> {
+    let mut conn = pool.acquire().await?;
+    db::setup::refuse_read_only(&mut conn).await?;
+    sqlx::query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+        .execute(&mut *conn)
+        .await?;
+    db::setup::refuse_read_only(&mut conn)
+        .await
+        .expect_err("a read-only session");
+    conn.close().await?;
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn scheduler_enqueues_every_due_job(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state(pool.clone());

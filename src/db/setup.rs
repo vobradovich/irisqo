@@ -3,7 +3,7 @@
 use std::{str::FromStr, time::Duration};
 
 use sqlx::{
-    Pool, Postgres,
+    PgConnection, Pool, Postgres,
     migrate::Migrator,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
@@ -26,9 +26,22 @@ pub async fn connect(db: &DbOptions, app_name: &str) -> Pool<Postgres> {
     PgPoolOptions::new()
         .max_connections(db.connections)
         .acquire_timeout(Duration::from_secs(10))
+        .after_connect(|conn, _meta| Box::pin(refuse_read_only(conn)))
         .connect_with(conn)
         .await
         .expect("Unable to connect to Postgres")
+}
+
+/// Refuses a read-only session (a standby, a demoted primary), as libpq's
+/// `target_session_attrs=read-write`: kept in the pool, it would fail every write.
+pub async fn refuse_read_only(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let read_only: String = sqlx::query_scalar("SELECT current_setting('transaction_read_only')")
+        .fetch_one(conn)
+        .await?;
+    if read_only == "on" {
+        return Err(sqlx::Error::Configuration("the server is read-only".into()));
+    }
+    Ok(())
 }
 
 /// Drops the schema with everything in it. The caller checks the environment: this is for
