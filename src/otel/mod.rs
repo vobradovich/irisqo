@@ -1,18 +1,16 @@
 mod headerinjector;
 pub mod metrics;
+pub mod prometheus;
 mod telemetry;
-use std::borrow::Cow;
-pub use telemetry::Telemetry;
 
-use axum::extract::MatchedPath;
-use axum::http;
-pub use headerinjector::HeaderExtractor;
-pub use headerinjector::HeaderInjector;
-use hyper::Uri;
-use hyper::Version;
-use opentelemetry::Context;
-use opentelemetry::trace::TraceContextExt;
-use std::collections::HashMap;
+pub use headerinjector::{HeaderExtractor, HeaderInjector};
+pub use telemetry::{MetricsExporter, Telemetry, with_metric_readers};
+
+use std::{borrow::Cow, collections::HashMap};
+
+use axum::{extract::MatchedPath, http};
+use hyper::{Uri, Version};
+use opentelemetry::{Context, trace::TraceContextExt};
 use tower_http::classify::ServerErrorsFailureClass;
 use tracing::field::Empty;
 use tracing_opentelemetry::OpenTelemetrySpanExt;

@@ -1,9 +1,11 @@
+use std::str::FromStr;
+
 use opentelemetry::{KeyValue, trace::TracerProvider as _};
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_sdk::{
     Resource,
     logs::SdkLoggerProvider,
-    metrics::{PeriodicReader, SdkMeterProvider},
+    metrics::{MeterProviderBuilder, PeriodicReader, SdkMeterProvider},
     propagation::TraceContextPropagator,
     trace::SdkTracerProvider,
 };
@@ -12,7 +14,7 @@ use tracing_subscriber::{
     EnvFilter, Layer, filter::Targets, layer::SubscriberExt, util::SubscriberInitExt,
 };
 
-use super::TRACING_TARGET;
+use super::{TRACING_TARGET, prometheus};
 use crate::models::Environment;
 
 /// Logs of these crates are never exported as OTel logs: the exporter itself uses them,
@@ -41,6 +43,70 @@ fn exporter_kind(signal: &str) -> String {
 fn report<T, E: std::fmt::Display>(signal: &str, res: Result<T, E>) -> Option<T> {
     res.inspect_err(|err| eprintln!("OTLP {signal} exporter error, not exported: {err}"))
         .ok()
+}
+
+/// An item of the `OTEL_METRICS_EXPORTER` list, e.g. `otlp,prometheus`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetricsExporter {
+    Otlp,
+    Console,
+    /// Served at `/metrics`.
+    Prometheus,
+    None,
+}
+
+impl FromStr for MetricsExporter {
+    type Err = String;
+
+    fn from_str(kind: &str) -> Result<Self, Self::Err> {
+        match kind.trim() {
+            "otlp" => Ok(Self::Otlp),
+            "console" => Ok(Self::Console),
+            "prometheus" => Ok(Self::Prometheus),
+            "none" => Ok(Self::None),
+            other => Err(format!("unknown metrics exporter {other:?}")),
+        }
+    }
+}
+
+impl MetricsExporter {
+    /// The known items of `list`; an unknown one is reported and skipped.
+    fn parse_list(list: &str) -> Vec<Self> {
+        list.split(',')
+            .filter_map(|kind| kind.parse().inspect_err(|err| eprintln!("{err}")).ok())
+            .collect()
+    }
+}
+
+#[must_use = "build the meter provider"]
+pub fn with_metric_readers(
+    mut metrics: MeterProviderBuilder,
+    exporters: &[MetricsExporter],
+) -> MeterProviderBuilder {
+    for exporter in exporters {
+        match exporter {
+            MetricsExporter::Otlp => {
+                let exporter = opentelemetry_otlp::MetricExporter::builder()
+                    .with_http()
+                    .build();
+                if let Some(exporter) = report("metrics", exporter) {
+                    metrics = metrics.with_reader(PeriodicReader::builder(exporter).build());
+                }
+            }
+            MetricsExporter::Console => {
+                metrics = metrics.with_reader(
+                    PeriodicReader::builder(opentelemetry_stdout::MetricExporter::default())
+                        .build(),
+                );
+            }
+            MetricsExporter::Prometheus => match prometheus::install() {
+                Ok(reader) => metrics = metrics.with_reader(reader),
+                Err(err) => eprintln!("prometheus reader error, /metrics is not served: {err}"),
+            },
+            MetricsExporter::None => {}
+        }
+    }
+    metrics
 }
 
 impl Telemetry {
@@ -78,24 +144,10 @@ impl Telemetry {
             _ => {}
         }
 
-        let mut metrics = SdkMeterProvider::builder().with_resource(resource.clone());
-        match exporter_kind("METRICS").as_str() {
-            "otlp" => {
-                let exporter = opentelemetry_otlp::MetricExporter::builder()
-                    .with_http()
-                    .build();
-                if let Some(exporter) = report("metrics", exporter) {
-                    metrics = metrics.with_reader(PeriodicReader::builder(exporter).build());
-                }
-            }
-            "console" => {
-                metrics = metrics.with_reader(
-                    PeriodicReader::builder(opentelemetry_stdout::MetricExporter::default())
-                        .build(),
-                );
-            }
-            _ => {}
-        }
+        let metrics = with_metric_readers(
+            SdkMeterProvider::builder().with_resource(resource.clone()),
+            &MetricsExporter::parse_list(&exporter_kind("METRICS")),
+        );
 
         let mut logs = SdkLoggerProvider::builder().with_resource(resource);
         match exporter_kind("LOGS").as_str() {
@@ -155,5 +207,18 @@ impl Telemetry {
                 eprintln!("telemetry {signal} shutdown error {err:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_metrics_exporter_is_skipped() {
+        assert_eq!(
+            MetricsExporter::parse_list("otlp, promethus,prometheus"),
+            [MetricsExporter::Otlp, MetricsExporter::Prometheus]
+        );
     }
 }
