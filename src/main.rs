@@ -5,6 +5,7 @@ use irisqo::{
     AppState,
     cli::Command,
     db::{self, setup},
+    handlers::openapi,
     models::{DbOptions, Options, Role},
     otel::{self, Telemetry},
     services,
@@ -12,6 +13,7 @@ use irisqo::{
 use tokio::net::TcpListener;
 use tokio::signal;
 use tokio_util::sync::CancellationToken;
+use utoipa::OpenApi;
 
 #[tokio::main]
 async fn main() {
@@ -22,6 +24,12 @@ async fn main() {
             schema,
             create_schema,
         } => print!("{}", setup::migrations_sql(&schema, create_schema)),
+        Command::OpenApi => println!(
+            "{}",
+            openapi::ApiDoc::openapi()
+                .to_pretty_json()
+                .expect("the description is JSON")
+        ),
         Command::MigrationsRun { options, recreate } => {
             let telemetry = Telemetry::init(options.environment);
             migrate(&options.db, recreate).await;

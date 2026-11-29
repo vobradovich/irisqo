@@ -1,0 +1,1646 @@
+openapi: 3.1.0
+info:
+  title: irisqo
+  description: Jobs and schedules over HTTP.
+  contact:
+    name: irisqo
+    url: https://irisqo.dev
+  license:
+    name: MIT
+    identifier: MIT
+  version: 0.3.0
+paths:
+  /api/v1/flows:
+    get:
+      tags:
+      - flows
+      summary: A page of the declared flows by name.
+      operationId: list_flows
+      parameters:
+      - name: limit
+        in: query
+        description: 'Page size: 10 when absent, 100 for the history.'
+        required: false
+        schema:
+          type: integer
+          format: int32
+      - name: offset
+        in: query
+        description: Rows to skip, 0 when absent.
+        required: false
+        schema:
+          type: integer
+          format: int32
+      responses:
+        '200':
+          description: A page of flows
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PagingResult_FlowRow'
+  /api/v1/flows/{id}:
+    get:
+      tags:
+      - flows
+      summary: A declared flow.
+      operationId: get_flow
+      parameters:
+      - name: id
+        in: path
+        description: The name of the flow
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The flow
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FlowRow'
+        '404':
+          description: No such flow
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    put:
+      tags:
+      - flows
+      summary: |-
+        Declares a flow or replaces the limits of a declared one: what the body leaves out takes its
+        default, a pause stays. `201` when the flow is new, `200` when it is changed; no body is all
+        the defaults.
+      operationId: put_flow
+      parameters:
+      - name: id
+        in: path
+        description: The name of the flow
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FlowRequest'
+        required: true
+      responses:
+        '200':
+          description: The flow is changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FlowRow'
+        '201':
+          description: The flow is new
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FlowRow'
+        '400':
+          description: Invalid fields (RFC 9457 problem with `errors`)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    delete:
+      tags:
+      - flows
+      summary: Removes the declaration. The jobs stay; the name goes back to one job at a time.
+      operationId: delete_flow
+      parameters:
+      - name: id
+        in: path
+        description: The name of the flow
+        required: true
+        schema:
+          type: string
+      responses:
+        '204':
+          description: Deleted
+        '404':
+          description: No such flow
+  /api/v1/flows/{id}/pause:
+    post:
+      tags:
+      - flows
+      summary: 'Pauses the flow: its jobs wait, none is lost; the ones running finish.'
+      operationId: pause_flow
+      parameters:
+      - name: id
+        in: path
+        description: The name of the flow
+        required: true
+        schema:
+          type: string
+      responses:
+        '204':
+          description: Paused
+        '404':
+          description: No such flow
+  /api/v1/flows/{id}/resume:
+    post:
+      tags:
+      - flows
+      summary: Resumes the flow.
+      operationId: resume_flow
+      parameters:
+      - name: id
+        in: path
+        description: The name of the flow
+        required: true
+        schema:
+          type: string
+      responses:
+        '204':
+          description: Resumed
+        '404':
+          description: No such flow
+  /api/v1/instances:
+    get:
+      tags:
+      - instances
+      summary: A page of the instances, newest id first.
+      operationId: list_instances
+      parameters:
+      - name: limit
+        in: query
+        description: 'Page size: 10 when absent, 100 for the history.'
+        required: false
+        schema:
+          type: integer
+          format: int32
+      - name: offset
+        in: query
+        description: Rows to skip, 0 when absent.
+        required: false
+        schema:
+          type: integer
+          format: int32
+      responses:
+        '200':
+          description: A page of instances
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PagingResult_InstanceRow'
+  /api/v1/jobs:
+    get:
+      tags:
+      - jobs
+      summary: |-
+        The callbacks of a job (`parent_id`), oldest first, the jobs as `GET /jobs/{id}` gives them.
+        A page with fewer jobs than `limit` is the last one; otherwise the next page is the one
+        `after` the last job of this one.
+      operationId: list_jobs
+      parameters:
+      - name: parent_id
+        in: query
+        description: The job whose callbacks are listed.
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: after
+        in: query
+        description: 'The id of the last job of the previous page: the page starts after it.'
+        required: false
+        schema:
+          type: integer
+          format: int64
+      - name: limit
+        in: query
+        description: 'The size of a page: 100 when absent, 1000 at most.'
+        required: false
+        schema:
+          type: integer
+          format: int64
+          maximum: 1000
+          minimum: 1
+      responses:
+        '200':
+          description: The callbacks of the job
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/JobRow'
+    post:
+      tags:
+      - jobs
+      summary: |-
+        Creates a job from JSON, or declares a schedule with `cron` or `interval`.
+        A new job or schedule returns `201`. A repeated job `key` returns the existing job with
+        `200`. A repeated schedule `key` updates the schedule and returns its new next run with
+        `200`; even with the same body, the waiting run is cancelled and replaced by a new job with a
+        new id. Job identifiers are returned in the body and in the headers.
+      operationId: create_job
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JobRequest'
+        required: true
+      responses:
+        '200':
+          description: The existing job or the next run of an updated schedule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobCreateRow'
+        '201':
+          description: The new job or the first run of a new schedule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobCreateRow'
+        '400':
+          description: Invalid fields (RFC 9457 problem with `errors`)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/jobs/{id}:
+    get:
+      tags:
+      - jobs
+      summary: The job as it is stored; the values of the headers meant for the target are hidden.
+      operationId: get_job
+      parameters:
+      - name: id
+        in: path
+        description: The id of the job
+        required: true
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '200':
+          description: The job
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobRow'
+        '404':
+          description: No such job
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    delete:
+      tags:
+      - jobs
+      summary: Deletes the job with its history and result; `204` also when there is no such job.
+      operationId: delete_job
+      parameters:
+      - name: id
+        in: path
+        description: The id of the job
+        required: true
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '204':
+          description: Deleted
+  /api/v1/jobs/{id}/cancel:
+    post:
+      tags:
+      - jobs
+      summary: Cancels a pending job; 409 when it is running or already processed.
+      operationId: cancel_job
+      parameters:
+      - name: id
+        in: path
+        description: The id of the job
+        required: true
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '204':
+          description: Cancelled
+        '404':
+          description: No such job
+        '409':
+          description: The job is running or already processed
+  /api/v1/jobs/{id}/history:
+    get:
+      tags:
+      - jobs
+      summary: 'The steps of a job, oldest first: scheduled, enqueued, claimed, completed...'
+      operationId: get_job_history
+      parameters:
+      - name: id
+        in: path
+        description: The id of the job
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: limit
+        in: query
+        description: 'Page size: 10 when absent, 100 for the history.'
+        required: false
+        schema:
+          type: integer
+          format: int32
+      - name: offset
+        in: query
+        description: Rows to skip, 0 when absent.
+        required: false
+        schema:
+          type: integer
+          format: int32
+      responses:
+        '200':
+          description: A page of the history (100 rows when `limit` is absent)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PagingResult_JobHistoryRow'
+  /api/v1/jobs/{id}/result:
+    get:
+      tags:
+      - jobs
+      summary: 'The result of the last attempt of a job: how it ended, the response headers and body.'
+      operationId: get_job_result
+      parameters:
+      - name: id
+        in: path
+        description: The id of the job
+        required: true
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '200':
+          description: The result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobResult'
+        '404':
+          description: No result (the job is not processed yet)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/jobs/{id}/result/raw:
+    get:
+      tags:
+      - jobs
+      summary: |-
+        The response of the target as it came: its status, the body and the `content-*` headers;
+        `204` when the job did not get an HTTP response.
+      operationId: get_job_result_raw
+      parameters:
+      - name: id
+        in: path
+        description: The id of the job
+        required: true
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '204':
+          description: The job did not get an HTTP response
+        '404':
+          description: No result (the job is not processed yet)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        default:
+          description: The status of the target's response, its body and `content-*` headers
+          content:
+            '*/*': {}
+  /api/v1/jobs/{id}/retry:
+    post:
+      tags:
+      - jobs
+      summary: Runs a processed job once more; 409 when it is still pending or running.
+      operationId: retry_job
+      parameters:
+      - name: id
+        in: path
+        description: The id of the job
+        required: true
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '204':
+          description: Queued once more
+        '404':
+          description: No such job
+        '409':
+          description: The job is still pending or running
+  /api/v1/schedules:
+    get:
+      tags:
+      - schedules
+      summary: A page of the schedules, by id.
+      operationId: list_schedules
+      parameters:
+      - name: limit
+        in: query
+        description: 'Page size: 10 when absent, 100 for the history.'
+        required: false
+        schema:
+          type: integer
+          format: int32
+      - name: offset
+        in: query
+        description: Rows to skip, 0 when absent.
+        required: false
+        schema:
+          type: integer
+          format: int32
+      responses:
+        '200':
+          description: A page of schedules
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PagingResult_ScheduleRow'
+  /api/v1/schedules/{id}:
+    get:
+      tags:
+      - schedules
+      summary: A schedule with its rule and the run that is next.
+      operationId: get_schedule
+      parameters:
+      - name: id
+        in: path
+        description: The id of the schedule
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The schedule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScheduleRow'
+        '404':
+          description: No such schedule
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    put:
+      tags:
+      - schedules
+      summary: |-
+        Declares a schedule: created with its first run, or changed (it keeps its id, the waiting run
+        is cancelled and replaced by one with the new job and rule; a paused schedule is resumed).
+        Returns `201` for a new schedule or `200` for an update, with the next run's identifiers
+        in the body and headers.
+        The same as `POST /api/v1/jobs` with the id as `key` and `cron` or `interval`.
+      operationId: put_schedule
+      parameters:
+      - name: id
+        in: path
+        description: The id of the schedule
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JobRequest'
+        required: true
+      responses:
+        '200':
+          description: The next run of an updated schedule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobCreateRow'
+        '201':
+          description: The first run of a new schedule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobCreateRow'
+        '400':
+          description: Invalid fields (RFC 9457 problem with `errors`)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    delete:
+      tags:
+      - schedules
+      summary: Deletes the schedule with its pending run (the runs that are done stay).
+      operationId: delete_schedule
+      parameters:
+      - name: id
+        in: path
+        description: The id of the schedule
+        required: true
+        schema:
+          type: string
+      responses:
+        '204':
+          description: Deleted
+        '404':
+          description: No such schedule
+  /api/v1/schedules/{id}/pause:
+    post:
+      tags:
+      - schedules
+      summary: Pauses the schedule and cancels its pending run.
+      operationId: pause_schedule
+      parameters:
+      - name: id
+        in: path
+        description: The id of the schedule
+        required: true
+        schema:
+          type: string
+      responses:
+        '204':
+          description: Paused
+        '404':
+          description: No such schedule
+  /api/v1/schedules/{id}/resume:
+    post:
+      tags:
+      - schedules
+      summary: 'Resumes the schedule: its next run is scheduled when none is pending.'
+      operationId: resume_schedule
+      parameters:
+      - name: id
+        in: path
+        description: The id of the schedule
+        required: true
+        schema:
+          type: string
+      responses:
+        '204':
+          description: Resumed
+        '404':
+          description: No such schedule
+  /api/v1/undeclared-flows:
+    get:
+      tags:
+      - flows
+      summary: A page, by name, of the names that jobs use without a declaration, with their jobs counted.
+      operationId: list_undeclared_flows
+      parameters:
+      - name: limit
+        in: query
+        description: 'Page size: 10 when absent, 100 for the history.'
+        required: false
+        schema:
+          type: integer
+          format: int32
+      - name: offset
+        in: query
+        description: Rows to skip, 0 when absent.
+        required: false
+        schema:
+          type: integer
+          format: int32
+      responses:
+        '200':
+          description: A page of names
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PagingResult_UndeclaredFlowRow'
+components:
+  schemas:
+    CallbackMode:
+      type: string
+      description: 'The format of a callback: what it sends and how.'
+      enum:
+      - webhook
+      - relay
+    CallbackType:
+      type: string
+      description: 'The type of an event that can make a callback: how a job ended.'
+      enum:
+      - irisqo.job.completed
+      - irisqo.job.failed
+      - irisqo.job.cancelled
+    CallbackWebhook:
+      type: object
+      description: The body of a `webhook` callback, as Standard Webhooks has it.
+      required:
+      - type
+      - timestamp
+      - data
+      properties:
+        data:
+          $ref: '#/components/schemas/WebhookData'
+        timestamp:
+          type: string
+          format: date-time
+          description: When the outcome was recorded.
+        type:
+          $ref: '#/components/schemas/CallbackType'
+    FlowKey:
+      type: string
+      description: |-
+        The key of a flow, as `enqueue_v1` checks it: 1 to 128 characters of `a-z 0-9 . _ : -`, the
+        first a letter or a digit. Only [`FlowKey::try_from`] (and the deserialization, which uses it)
+        makes one, so a `FlowKey` is always valid. It has no `sqlx::Type` on purpose: the derive would
+        add `Decode`, which builds one from a database value without the check. Bind [`FlowKey::as_str`].
+    FlowRequest:
+      type: object
+      description: |-
+        The limits of a flow as the API or the form describes them; what is absent takes its
+        default. A flow limits how many jobs run at once and how fast they start; it promises no order.
+      properties:
+        concurrency:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Jobs running at once, 1 to 100000; 1 when absent.
+          maximum: 100000
+          minimum: 1
+        rate:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Jobs started per `rate_period`, 1 to 1000000; no limit when absent.
+          maximum: 1000000
+          minimum: 1
+        rate_period:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Whole seconds, 1 to 31536000; 1 when absent.
+          maximum: 31536000
+          minimum: 1
+    FlowRow:
+      type: object
+      description: 'A declared flow: a row of `flows`.'
+      required:
+      - flow_id
+      - concurrency
+      - rate_period
+      - paused
+      properties:
+        concurrency:
+          type: integer
+          format: int32
+          description: Jobs of the flow running at once.
+        flow_id:
+          type: string
+        next_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: When the rate limit lets the next job start.
+        paused:
+          type: boolean
+        rate:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Jobs started per `rate_period`, `null` without a limit.
+        rate_period:
+          type: integer
+          format: int32
+          description: Whole seconds.
+    HistoryKind:
+      type: string
+      description: A step in the history of a job (`history.kind` in the database).
+      enum:
+      - scheduled
+      - enqueued
+      - claimed
+      - released
+      - retried
+      - completed
+      - failed
+      - cancelled
+      - callback
+      - unknown
+    HttpMeta:
+      type: object
+      required:
+      - method
+      - url
+      properties:
+        method:
+          type: string
+          example: POST
+        url:
+          type: string
+    HttpResponseMeta:
+      type: object
+      required:
+      - status_code
+      - version
+      properties:
+        error:
+          type:
+          - string
+          - 'null'
+          description: |-
+            A failure that the status does not tell (the response is kept, the job is not done): the
+            text of it, as `error` of a result that has no response.
+        status_code:
+          type: integer
+          format: int32
+          example: 200
+          minimum: 0
+        version:
+          type: string
+          example: HTTP/1.1
+    InstanceRow:
+      type: object
+      description: Row entity for `instances` queries.
+      required:
+      - instance_id
+      - seen_at
+      properties:
+        instance_id:
+          type: string
+        seen_at:
+          type: string
+          format: date-time
+        stopped_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+    JobCallback:
+      type: object
+      description: 'The request that irisqo makes when the job reaches its outcome: `meta.callback` of the job.'
+      required:
+      - url
+      properties:
+        flow_key:
+          oneOf:
+          - $ref: '#/components/schemas/FlowKey'
+            description: An empty one is none.
+          - type: 'null'
+        headers:
+          type:
+          - object
+          - 'null'
+          description: 'Kept as the headers of a job: the API shows the values of the open ones only.'
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+        method:
+          type:
+          - string
+          - 'null'
+          description: '`POST` when absent; only `POST` and `PUT` pass the check of the input.'
+        mode:
+          $ref: '#/components/schemas/CallbackMode'
+        priority:
+          type:
+          - integer
+          - 'null'
+          format: int32
+        retry:
+          oneOf:
+          - $ref: '#/components/schemas/JobRetry'
+            description: The default of a callback when absent (see `features::callbacks`); `"none"` is no retries.
+          - type: 'null'
+        timeout:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Milliseconds; the default of a callback when absent.
+          minimum: 1
+        types:
+          type:
+          - array
+          - 'null'
+          items:
+            $ref: '#/components/schemas/CallbackType'
+          description: |-
+            The types that make a callback: the three outcomes for a `webhook`, `completed` for a
+            `relay` when absent.
+        url:
+          type: string
+    JobCreateRow:
+      type: object
+      required:
+      - id
+      properties:
+        id:
+          type: integer
+          format: int64
+        key:
+          type:
+          - string
+          - 'null'
+        schedule_id:
+          type:
+          - string
+          - 'null'
+    JobHistoryRow:
+      type: object
+      required:
+      - id
+      - attempt
+      - instance_id
+      - at
+      - kind
+      properties:
+        at:
+          type: string
+          format: date-time
+        attempt:
+          type: integer
+          format: int32
+        id:
+          type: integer
+          format: int64
+        instance_id:
+          type: string
+        kind:
+          $ref: '#/components/schemas/HistoryKind'
+        message:
+          type:
+          - string
+          - 'null'
+    JobMeta:
+      allOf:
+      - $ref: '#/components/schemas/JobSink'
+      - type: object
+        properties:
+          callback:
+            oneOf:
+            - $ref: '#/components/schemas/JobCallback'
+              description: The request made when the job reaches its outcome.
+            - type: 'null'
+          callback_as:
+            oneOf:
+            - $ref: '#/components/schemas/CallbackMode'
+              description: |-
+                Set on a callback job only, by the callback that made it (no request can set it): the
+                mode it is sent in, which says how its delivery is finished and signed.
+            - type: 'null'
+          flow_key:
+            oneOf:
+            - $ref: '#/components/schemas/FlowKey'
+              description: Flow key of the job.
+            - type: 'null'
+          priority:
+            type:
+            - integer
+            - 'null'
+            format: int32
+            description: |-
+              Higher runs first within its flow, or among the jobs without a flow (0 when absent);
+              the flows and the jobs without a flow take turns, the priority does not rank across them.
+          retry:
+            oneOf:
+            - $ref: '#/components/schemas/JobRetry'
+              description: No retries when absent.
+            - type: 'null'
+          timeout:
+            type:
+            - integer
+            - 'null'
+            format: int32
+            description: Milliseconds; the API stores `--timeout` (default 3000) when the request has none.
+            minimum: 0
+          traceparent:
+            type:
+            - string
+            - 'null'
+            description: |-
+              W3C trace context of the request that created the job: the parent of every
+              attempt (the link of every schedule run), copied to every run of a schedule.
+          tracestate:
+            type:
+            - string
+            - 'null'
+    JobRequest:
+      type: object
+      description: |-
+        JSON job format v1, as `enqueue_v1` takes it, the `/to/` query and the "New job" form: the one
+        description of a job that every way to create one fills (JSON by serde, `/to/` and the form
+        by [`JobRequest::with_params`]) and [`JobRequest::validate`] checks.
+
+        `url` (an `http` job, or `noop://…`: the `noop` sink) with `method` (`POST`), `retry` (an
+        object, `policy` of `fixed`, `fibonacci`, `exponential` with `count`, `delay`, which `fixed`
+        may leave out to retry at once, and `max_delay` of the last two; or its text,
+        `5|exponential|2`), `callback` (an object, see [`JobCallback`]), `delay` (seconds) or `at`,
+        `timeout` (milliseconds), `flow_key`, `priority`, `headers`, `body` or `body_base64`, `key`;
+        `cron` or `interval` with `tz` (of `cron`) and `until` repeat the job.
+        The retry policy defaults to none, the timeout to `--timeout` when the job runs. Fields that
+        are not known are ignored.
+      required:
+      - url
+      properties:
+        at:
+          oneOf:
+          - type: string
+            format: date-time
+            examples:
+            - 2030-01-01T00:00:00Z
+          - type: integer
+            format: int64
+            examples:
+            - 1893456000
+        body:
+          type:
+          - object
+          - 'null'
+          description: A string is sent as it is, any other JSON value as JSON text (`content-type` defaults to JSON).
+        body_base64:
+          type:
+          - string
+          - 'null'
+          description: Base64 of a binary body, not together with `body`.
+        callback:
+          oneOf:
+          - $ref: '#/components/schemas/JobCallback'
+            description: A request that irisqo makes when the job reaches its outcome. Its `url` is required.
+          - type: 'null'
+        cron:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Repeats the job: a cron expression of 5 fields (or 6 with seconds first), or `interval`,
+            not both.
+        delay:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Seconds from now; not together with `at`.
+          minimum: 0
+        flow_key:
+          oneOf:
+          - $ref: '#/components/schemas/FlowKey'
+            description: 'Flow key of the job: 1 to 128 characters of `a-z 0-9 . _ : -`; an empty one is none.'
+          - type: 'null'
+        headers:
+          type:
+          - object
+          - 'null'
+          description: Headers for the target. Names that differ only by case are rejected.
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+        interval:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Repeats the job every so many seconds.
+          minimum: 0
+        key:
+          type:
+          - string
+          - 'null'
+          description: |-
+            A repeated key returns the existing job. With `cron` or `interval` it is the id of the
+            schedule (a new one when absent), and a repeated key changes the schedule.
+        method:
+          type:
+          - string
+          - 'null'
+          description: |-
+            An HTTP method, for an `http` url, in any case (`post` is `POST`, as in `enqueue_v1`);
+            `POST` when absent.
+        priority:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Higher runs first, among the jobs of its flow if it has one.
+        retry:
+          oneOf:
+          - $ref: '#/components/schemas/JobRetry'
+            description: The retry policy, the object or its text (`5|exponential|2`); no retries when absent.
+          - type: 'null'
+        timeout:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Milliseconds; `--timeout` when absent.
+          minimum: 1
+        tz:
+          type:
+          - string
+          - 'null'
+          description: The IANA zone of `cron` (`Europe/Berlin`), default UTC; only with `cron` or `interval`.
+        until:
+          oneOf:
+          - type: string
+            format: date-time
+            examples:
+            - 2030-01-01T00:00:00Z
+          - type: integer
+            format: int64
+            examples:
+            - 1893456000
+        url:
+          type: string
+          description: An `http` or `https` URL; `noop://…` is the `noop` sink. Required.
+    JobResult:
+      type: object
+      required:
+      - meta
+      - body
+      properties:
+        body:
+          type: string
+          format: byte
+          description: The body of the response, base64 (`/result/raw` gives the bytes as they are).
+        headers:
+          type:
+          - object
+          - 'null'
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+        meta:
+          $ref: '#/components/schemas/JobResultMeta'
+    JobResultMeta:
+      allOf:
+      - $ref: '#/components/schemas/JobResultType'
+      - type: object
+        properties:
+          span_id:
+            type:
+            - string
+            - 'null'
+          trace_id:
+            type:
+            - string
+            - 'null'
+            description: Trace and span of the attempt that produced the result.
+    JobResultType:
+      oneOf:
+      - type: object
+        required:
+        - result
+        properties:
+          result:
+            type: string
+            enum:
+            - none
+      - type: object
+        required:
+        - result
+        properties:
+          result:
+            type: string
+            enum:
+            - cancelled
+      - type: object
+        required:
+        - result
+        properties:
+          result:
+            type: string
+            enum:
+            - timeout
+      - type: object
+        required:
+        - error
+        - result
+        properties:
+          error:
+            type: string
+          result:
+            type: string
+            enum:
+            - error
+      - allOf:
+        - $ref: '#/components/schemas/HttpResponseMeta'
+        - type: object
+          required:
+          - result
+          properties:
+            result:
+              type: string
+              enum:
+              - http
+    JobRetry:
+      oneOf:
+      - type: object
+        description: The same delay before every retry; no delay retries at once.
+        required:
+        - count
+        - policy
+        properties:
+          count:
+            type: integer
+            format: int32
+            description: The number of retries before fail job.
+            minimum: 0
+          delay:
+            type: integer
+            format: int32
+            description: The delay in seconds between retries.
+            minimum: 0
+          policy:
+            type: string
+            enum:
+            - fixed
+      - type: object
+        description: '`delay` × 1, 1, 2, 3, 5, 8, …'
+        required:
+        - count
+        - delay
+        - policy
+        properties:
+          count:
+            type: integer
+            format: int32
+            description: The number of retries before fail job.
+            minimum: 0
+          delay:
+            type: integer
+            format: int32
+            description: The base delay in seconds between retries.
+            minimum: 0
+          max_delay:
+            type:
+            - integer
+            - 'null'
+            format: int32
+            description: The longest delay in seconds; 24 hours when absent.
+            minimum: 0
+          policy:
+            type: string
+            enum:
+            - fibonacci
+      - type: object
+        description: '`delay` × 1, 2, 4, 8, 16, …'
+        required:
+        - count
+        - delay
+        - policy
+        properties:
+          count:
+            type: integer
+            format: int32
+            description: The number of retries before fail job.
+            minimum: 0
+          delay:
+            type: integer
+            format: int32
+            description: The base delay in seconds between retries.
+            minimum: 0
+          max_delay:
+            type:
+            - integer
+            - 'null'
+            format: int32
+            description: The longest delay in seconds; 24 hours when absent.
+            minimum: 0
+          policy:
+            type: string
+            enum:
+            - exponential
+      description: |-
+        The retry policy of a job; a job without one (`Option::None`) is not retried.
+        In JSON an object, `{"policy": "exponential", "count": 5, "delay": 2, "max_delay": 300}`, or
+        the text of `_retry` (see [`JobRetry::deserialize_optional`]). Fields that are not known are
+        ignored: a stored policy stays readable by a version that does not know them.
+    JobRow:
+      type: object
+      required:
+      - id
+      - meta
+      properties:
+        body:
+          type:
+          - array
+          - 'null'
+          items:
+            type: integer
+            format: int32
+            minimum: 0
+          description: 'The body as it is stored: a list of bytes.'
+        headers:
+          type:
+          - object
+          - 'null'
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+        id:
+          type: integer
+          format: int64
+        key:
+          type:
+          - string
+          - 'null'
+        meta:
+          $ref: '#/components/schemas/JobMeta'
+        parent_id:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: 'The job that made this one: a job with a parent is a callback.'
+        schedule_id:
+          type:
+          - string
+          - 'null'
+    JobSink:
+      oneOf:
+      - type: object
+        description: 'Completes at once and does nothing: for dry runs and load tests.'
+        required:
+        - sink
+        properties:
+          sink:
+            type: string
+            enum:
+            - noop
+      - allOf:
+        - $ref: '#/components/schemas/HttpMeta'
+        - type: object
+          required:
+          - sink
+          properties:
+            sink:
+              type: string
+              enum:
+              - http
+    PagingResult_FlowRow:
+      type: object
+      required:
+      - limit
+      - offset
+      - data
+      properties:
+        data:
+          type: array
+          items:
+            type: object
+            description: 'A declared flow: a row of `flows`.'
+            required:
+            - flow_id
+            - concurrency
+            - rate_period
+            - paused
+            properties:
+              concurrency:
+                type: integer
+                format: int32
+                description: Jobs of the flow running at once.
+              flow_id:
+                type: string
+              next_at:
+                type:
+                - string
+                - 'null'
+                format: date-time
+                description: When the rate limit lets the next job start.
+              paused:
+                type: boolean
+              rate:
+                type:
+                - integer
+                - 'null'
+                format: int32
+                description: Jobs started per `rate_period`, `null` without a limit.
+              rate_period:
+                type: integer
+                format: int32
+                description: Whole seconds.
+        limit:
+          type: integer
+          format: int32
+        offset:
+          type: integer
+          format: int32
+    PagingResult_InstanceRow:
+      type: object
+      required:
+      - limit
+      - offset
+      - data
+      properties:
+        data:
+          type: array
+          items:
+            type: object
+            description: Row entity for `instances` queries.
+            required:
+            - instance_id
+            - seen_at
+            properties:
+              instance_id:
+                type: string
+              seen_at:
+                type: string
+                format: date-time
+              stopped_at:
+                type:
+                - string
+                - 'null'
+                format: date-time
+        limit:
+          type: integer
+          format: int32
+        offset:
+          type: integer
+          format: int32
+    PagingResult_JobHistoryRow:
+      type: object
+      required:
+      - limit
+      - offset
+      - data
+      properties:
+        data:
+          type: array
+          items:
+            type: object
+            required:
+            - id
+            - attempt
+            - instance_id
+            - at
+            - kind
+            properties:
+              at:
+                type: string
+                format: date-time
+              attempt:
+                type: integer
+                format: int32
+              id:
+                type: integer
+                format: int64
+              instance_id:
+                type: string
+              kind:
+                $ref: '#/components/schemas/HistoryKind'
+              message:
+                type:
+                - string
+                - 'null'
+        limit:
+          type: integer
+          format: int32
+        offset:
+          type: integer
+          format: int32
+    PagingResult_ScheduleRow:
+      type: object
+      required:
+      - limit
+      - offset
+      - data
+      properties:
+        data:
+          type: array
+          items:
+            type: object
+            required:
+            - schedule_id
+            - rule
+            - tz
+            - paused
+            properties:
+              next_at:
+                type:
+                - string
+                - 'null'
+                format: date-time
+              next_id:
+                type:
+                - integer
+                - 'null'
+                format: int64
+              paused:
+                type: boolean
+              rule:
+                type: string
+              schedule_id:
+                type: string
+              tz:
+                type: string
+                description: The IANA zone of a cron schedule.
+              until:
+                type:
+                - string
+                - 'null'
+                format: date-time
+        limit:
+          type: integer
+          format: int32
+        offset:
+          type: integer
+          format: int32
+    PagingResult_UndeclaredFlowRow:
+      type: object
+      required:
+      - limit
+      - offset
+      - data
+      properties:
+        data:
+          type: array
+          items:
+            type: object
+            description: |-
+              A name that jobs use but nobody declared: it runs one job at a time. Only the names
+              with jobs in `enqueued` or `claimed` are listed.
+            required:
+            - flow_id
+            - waiting
+            - processing
+            properties:
+              flow_id:
+                type: string
+              processing:
+                type: integer
+                format: int64
+                description: Claimed by an instance.
+              waiting:
+                type: integer
+                format: int64
+                description: Enqueued, waiting for a free place; counted up to 101.
+        limit:
+          type: integer
+          format: int32
+        offset:
+          type: integer
+          format: int32
+    ParamError:
+      type: object
+      description: |-
+        A rejected request parameter (`url`, `_delay`, `_cron`...): the API returns them all
+        at once (RFC 9457 `errors` extension), the UI form shows each one next to its field.
+      required:
+      - parameter
+      - detail
+      properties:
+        detail:
+          type: string
+          description: 'What is wrong, for a human: "must be a number of seconds".'
+        parameter:
+          type: string
+          description: The field, as JSON names it (`delay`, `callback.url`), however the job came.
+    Problem:
+      type: object
+      description: |-
+        RFC 9457 problem details, sent as `application/problem+json`.
+
+        Without `type` the problem is `about:blank`: `title` is then the status reason phrase.
+      required:
+      - title
+      - status
+      properties:
+        detail:
+          type:
+          - string
+          - 'null'
+        errors:
+          type:
+          - array
+          - 'null'
+          items:
+            $ref: '#/components/schemas/ParamError'
+          description: Every invalid parameter, for [`super::INVALID_PARAMS_TYPE`].
+        status:
+          type: integer
+          format: int32
+          description: Advisory in RFC 9457, but handy for clients and logs.
+          minimum: 0
+        title:
+          type: string
+        trace_id:
+          type:
+          - string
+          - 'null'
+          description: To find the request in traces and logs.
+        type:
+          type:
+          - string
+          - 'null'
+    ScheduleRow:
+      type: object
+      required:
+      - schedule_id
+      - rule
+      - tz
+      - paused
+      properties:
+        next_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        next_id:
+          type:
+          - integer
+          - 'null'
+          format: int64
+        paused:
+          type: boolean
+        rule:
+          type: string
+        schedule_id:
+          type: string
+        tz:
+          type: string
+          description: The IANA zone of a cron schedule.
+        until:
+          type:
+          - string
+          - 'null'
+          format: date-time
+    UndeclaredFlowRow:
+      type: object
+      description: |-
+        A name that jobs use but nobody declared: it runs one job at a time. Only the names
+        with jobs in `enqueued` or `claimed` are listed.
+      required:
+      - flow_id
+      - waiting
+      - processing
+      properties:
+        flow_id:
+          type: string
+        processing:
+          type: integer
+          format: int64
+          description: Claimed by an instance.
+        waiting:
+          type: integer
+          format: int64
+          description: Enqueued, waiting for a free place; counted up to 101.
+    WebhookData:
+      type: object
+      required:
+      - job
+      - result
+      properties:
+        job:
+          $ref: '#/components/schemas/WebhookJob'
+        result:
+          $ref: '#/components/schemas/WebhookResult'
+          description: 'How the last attempt ended: the `meta` of `GET /api/v1/jobs/{id}/result`, and its URL.'
+    WebhookJob:
+      type: object
+      required:
+      - id
+      - attempt
+      properties:
+        attempt:
+          type: integer
+          format: int32
+          description: The last attempt, from 0.
+        id:
+          type: integer
+          format: int64
+        key:
+          type:
+          - string
+          - 'null'
+        method:
+          type:
+          - string
+          - 'null'
+        schedule_id:
+          type:
+          - string
+          - 'null'
+        url:
+          type:
+          - string
+          - 'null'
+    WebhookResult:
+      type: object
+      required:
+      - meta
+      properties:
+        meta:
+          $ref: '#/components/schemas/JobResultMeta'
+        url:
+          type:
+          - string
+          - 'null'
+          description: '`GET /api/v1/jobs/{id}/result` after `--public-url`, or the path alone; only with a response.'
+          example: https://irisqo.example/api/v1/jobs/42/result

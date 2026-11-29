@@ -11,7 +11,7 @@ use crate::models::{
     SchedulerOptions, SigningKeys, WorkerOptions, check_schema,
 };
 
-// Generates `Irisqo` and its commands `Serve`, `Run` and `Sql`: the flags as given, all optional.
+// Generates `Irisqo` and its commands `Serve`, `Run`, `Sql` and `Openapi`: the flags as given, all optional.
 xflags::xflags! {
     /// Queue of asynchronous HTTP requests with delays, retries and schedules.
     cmd irisqo {
@@ -109,6 +109,9 @@ xflags::xflags! {
                 optional --no-create-schema
             }
         }
+        /// Prints the OpenAPI description to stdout as JSON (docs/openapi.yaml, what the SDKs are
+        /// generated from), with no database needed.
+        cmd openapi {}
     }
 }
 
@@ -126,6 +129,8 @@ pub enum Command {
         schema: String,
         create_schema: bool,
     },
+    /// `irisqo openapi`: print the OpenAPI description.
+    OpenApi,
 }
 
 impl Command {
@@ -148,6 +153,7 @@ impl Command {
             IrisqoCmd::Migrations(Migrations {
                 subcommand: MigrationsCmd::Sql(sql),
             }) => sql.into_command(var),
+            IrisqoCmd::Openapi(Openapi {}) => Ok(Command::OpenApi),
         };
         loaded.unwrap_or_else(|err| {
             eprintln!("error: {err}");
@@ -164,7 +170,9 @@ pub fn options_from_args(args: Vec<OsString>) -> Result<Options, String> {
         .subcommand
     {
         IrisqoCmd::Serve(serve) => serve.into_options(),
-        IrisqoCmd::Migrations(_) => Err("not the server command".to_owned()),
+        IrisqoCmd::Migrations(_) | IrisqoCmd::Openapi(_) => {
+            Err("not the server command".to_owned())
+        }
     }
 }
 
@@ -369,7 +377,7 @@ mod tests {
         let args = args.iter().map(Into::into).collect();
         match Irisqo::from_vec(args)?.subcommand {
             IrisqoCmd::Serve(serve) => Ok(serve),
-            IrisqoCmd::Migrations(_) => panic!("not the server command"),
+            IrisqoCmd::Migrations(_) | IrisqoCmd::Openapi(_) => panic!("not the server command"),
         }
     }
 
@@ -555,7 +563,9 @@ mod tests {
                     schema,
                     create_schema,
                 } => (schema, create_schema),
-                Command::Serve(_) | Command::MigrationsRun { .. } => unreachable!(),
+                Command::Serve(_) | Command::MigrationsRun { .. } | Command::OpenApi => {
+                    unreachable!()
+                }
             })
         };
         assert_eq!(sql(&[], None), Ok(("irisqo".to_owned(), true)));
@@ -569,5 +579,15 @@ mod tests {
             Ok(("irisqo".to_owned(), false))
         );
         assert!(sql(&["--db-schema", "Bad"], None).is_err());
+    }
+
+    #[test]
+    fn openapi_takes_no_options() {
+        let parse = |args: &[&str]| Irisqo::from_vec(args.iter().map(Into::into).collect());
+        assert!(matches!(
+            parse(&["openapi"]).expect("args").subcommand,
+            IrisqoCmd::Openapi(_)
+        ));
+        assert!(parse(&["openapi", "--db-url", "postgres://x"]).is_err());
     }
 }

@@ -2,6 +2,9 @@ openapi: 3.1.0
 info:
   title: irisqo webhook receiver
   description: 'The endpoint that gets the webhooks of irisqo (Standard Webhooks): its path is any `callback.url`. See docs/callbacks.md.'
+  contact:
+    name: irisqo
+    url: https://irisqo.dev
   license:
     name: MIT
     identifier: MIT
