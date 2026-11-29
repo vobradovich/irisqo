@@ -3,7 +3,11 @@ use serde::Serialize;
 use sqlx::{Pool, Postgres};
 
 /// Upsert an instance heartbeat, updating `seen_at` when it already exists.
-pub async fn live(pool: &Pool<Postgres>, instance_id: &str, roles: &[&str]) -> Result<(), Error> {
+pub async fn live(
+    db: impl sqlx::PgExecutor<'_>,
+    instance_id: &str,
+    roles: &[&str],
+) -> Result<(), Error> {
     const SQL: &str = "
     INSERT INTO instances(instance_id, roles, version) VALUES ($1, $2, $3)
     ON CONFLICT (instance_id) DO UPDATE SET seen_at = now(), stopped_at = NULL, roles = $2
@@ -12,7 +16,7 @@ pub async fn live(pool: &Pool<Postgres>, instance_id: &str, roles: &[&str]) -> R
         .bind(instance_id)
         .bind(roles)
         .bind(env!("CARGO_PKG_VERSION"))
-        .execute(pool)
+        .execute(db)
         .await?;
     Ok(())
 }

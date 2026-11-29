@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use irisqo::{
     AppState,
@@ -11,9 +12,12 @@ use irisqo::{
     services,
 };
 use tokio::net::TcpListener;
-use tokio::signal;
+use tokio::{signal, time};
 use tokio_util::sync::CancellationToken;
 use utoipa::OpenApi;
+
+/// Time for `kill` at the end of a shutdown; past it the other instances release the jobs.
+const KILL_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[tokio::main]
 async fn main() {
@@ -92,7 +96,12 @@ async fn serve(options: Options) {
         .inspect_err(|err| tracing::error!("heartbeat error {:?}", err));
 
     // All workers have finished their jobs: release whatever is still locked by this instance.
-    if let Err(err) = db::instances::kill(&state.pool, &state.instance_id).await {
+    let killed = time::timeout(
+        KILL_TIMEOUT,
+        db::instances::kill(&state.pool, &state.instance_id),
+    )
+    .await;
+    if let Err(err) = killed.map_err(irisqo::models::Error::from).flatten() {
         tracing::error!("db::instances::kill error {:?}", err);
     }
     // Flush the spans, metrics and logs still in the batches

@@ -262,7 +262,7 @@ pub async fn retry_many(
 /// Renews by [`CLAIM_LEASE`] the leases of the jobs this instance still holds: `ids` and
 /// `attempts` are the columns of [`crate::models::Held`].
 pub async fn renew_leases(
-    pool: &Pool<Postgres>,
+    db: impl sqlx::PgExecutor<'_>,
     instance_id: &str,
     ids: &[i64],
     attempts: &[i32],
@@ -276,7 +276,7 @@ pub async fn renew_leases(
         .bind(ids)
         .bind(attempts)
         .bind(CLAIM_LEASE)
-        .execute(pool)
+        .execute(db)
         .await?;
     Ok(res.rows_affected())
 }
