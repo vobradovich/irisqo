@@ -172,7 +172,7 @@ async fn job_attempt(app_state: &AppState, job_with_attempt: JobWithAttempt) -> 
     let callback = job.meta.callback.as_ref().and_then(|_| {
         let trace = otel::span_traceparent(&span);
         JobOutcome::of(&job, attempt, &result, trace)
-            .callback()
+            .callback(app_state.options.public_url.as_ref())
             .map(Box::new)
     });
     Outcome::Done(Completion {

@@ -487,7 +487,8 @@ pub async fn cancel(
             result: &JobResult::cancelled(),
             trace: None,
         }
-        .callback()
+        // no response, no link
+        .callback(None)
     });
     // once more with a new snapshot: a promotion in flight moved the job to `enqueued`
     for _ in 0..2 {

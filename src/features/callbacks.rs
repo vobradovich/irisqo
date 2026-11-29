@@ -10,7 +10,7 @@ use hyper::header::{HeaderName, HeaderValue};
 use serde::Serialize;
 
 use crate::{
-    features::results::JobResult,
+    features::results::{JobResult, JobResultMeta},
     models::{
         CallbackMode, CallbackType, HttpMeta, JobCreate, JobMeta, JobRetry, JobRow, JobSink,
         headers::is_reserved_callback_header, new_ulid,
@@ -64,9 +64,8 @@ impl<'a> JobOutcome<'a> {
 /// The body of a `webhook` callback, as Standard Webhooks has it.
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct CallbackWebhook<'a> {
-    /// `irisqo.job.completed`, `irisqo.job.failed` or `irisqo.job.cancelled`.
     #[serde(rename = "type")]
-    pub kind: &'static str,
+    pub kind: CallbackType,
     /// When the outcome was recorded.
     pub timestamp: DateTime<Utc>,
     pub data: WebhookData<'a>,
@@ -75,8 +74,17 @@ pub struct CallbackWebhook<'a> {
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct WebhookData<'a> {
     pub job: WebhookJob<'a>,
-    /// How the last attempt ended: what `GET /api/v1/jobs/{id}/result` gives.
-    pub result: &'a JobResult,
+    /// How the last attempt ended: the `meta` of `GET /api/v1/jobs/{id}/result`, and its URL.
+    pub result: WebhookResult<'a>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct WebhookResult<'a> {
+    pub meta: &'a JobResultMeta,
+    /// `GET /api/v1/jobs/{id}/result` after `--public-url`, or the path alone; only with a response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(example = "https://irisqo.example/api/v1/jobs/42/result")]
+    pub url: Option<String>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -112,7 +120,7 @@ impl JobOutcome<'_> {
     /// Builds the callback of the outcome: `None` when it makes none (its type is not one the
     /// callback asks for, or a header of it cannot be sent). The callback job gets a key of its
     /// own, `cb_` and a new ULID.
-    pub fn callback(&self) -> Option<JobCreate> {
+    pub fn callback(&self, public_url: Option<&url::Url>) -> Option<JobCreate> {
         let callback = self.meta.callback.as_ref()?;
         let kind = self.result.callback_type();
         if !callback.fires_on(kind) {
@@ -130,7 +138,7 @@ impl JobOutcome<'_> {
         }
         let (mut headers, body) = match callback.mode {
             CallbackMode::Relay => self.relay(kind),
-            CallbackMode::Webhook => self.webhook(kind)?,
+            CallbackMode::Webhook => self.webhook(kind, public_url)?,
         };
         // the headers of the callback win over the ones taken from the response
         headers.extend(
@@ -197,13 +205,17 @@ impl JobOutcome<'_> {
     }
 
     /// `webhook`: the JSON of Standard Webhooks; `None` when it cannot be made.
-    fn webhook(&self, kind: CallbackType) -> Option<(HashMap<String, String>, Bytes)> {
+    fn webhook(
+        &self,
+        kind: CallbackType,
+        public_url: Option<&url::Url>,
+    ) -> Option<(HashMap<String, String>, Bytes)> {
         let (method, url) = match &self.meta.sink {
             JobSink::Http(http) => (Some(http.method.as_str()), Some(http.url.to_string())),
             JobSink::Noop => (None, None),
         };
         let webhook = CallbackWebhook {
-            kind: kind.as_str(),
+            kind,
             timestamp: Utc::now(),
             data: WebhookData {
                 job: WebhookJob {
@@ -214,7 +226,13 @@ impl JobOutcome<'_> {
                     url,
                     attempt: self.attempt,
                 },
-                result: self.result,
+                result: WebhookResult {
+                    meta: &self.result.meta,
+                    url: self
+                        .result
+                        .status_code()
+                        .map(|_| result_url(public_url, self.id)),
+                },
             },
         };
         let body = serde_json::to_vec(&webhook)
@@ -228,6 +246,12 @@ impl JobOutcome<'_> {
         let headers = HashMap::from([("content-type".into(), "application/json".into())]);
         Some((headers, body.into()))
     }
+}
+
+fn result_url(public_url: Option<&url::Url>, job_id: i64) -> String {
+    // a path behind a proxy stays: `https://example.com/irisqo`
+    let base = public_url.map_or("", |url| url.as_str().trim_end_matches('/'));
+    format!("{base}/api/v1/jobs/{job_id}/result")
 }
 
 #[cfg(test)]
@@ -275,7 +299,7 @@ mod tests {
             result,
             trace,
         }
-        .callback()
+        .callback(None)
     }
 
     fn http(status: u16, body: &'static str) -> JobResult {
@@ -385,10 +409,34 @@ mod tests {
             assert_eq!(body["data"]["job"]["key"], "order-42");
             assert_eq!(body["data"]["job"]["attempt"], 2);
         }
-        // the body of the response is base64
+        // only the meta of the result: its headers and body are at /result
         let spawned = callback(&meta, 0, &http(200, "ok"), None).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&spawned.body).unwrap();
-        assert_eq!(body["data"]["result"]["body"], "b2s=");
+        assert_eq!(body["data"]["result"]["meta"]["status_code"], 200);
+        let result = body["data"]["result"].as_object().unwrap();
+        assert!(!result.contains_key("headers") && !result.contains_key("body"));
+        // and the link to them: a path without --public-url
+        assert_eq!(result["url"], "/api/v1/jobs/42/result");
+        // no response, nothing to read: no link
+        for no_response in [JobResult::cancelled(), JobResult::default()] {
+            let spawned = callback(&meta, 0, &no_response, None).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&spawned.body).unwrap();
+            assert!(body["data"]["result"].get("url").is_none());
+        }
+    }
+
+    #[test]
+    fn the_link_to_the_result_starts_with_the_public_url() {
+        let link = |public: &str| result_url(Some(&public.parse().unwrap()), 42);
+        assert_eq!(
+            link("https://irisqo.example/"),
+            "https://irisqo.example/api/v1/jobs/42/result"
+        );
+        // a path behind a proxy stays
+        assert_eq!(
+            link("https://example.com/irisqo/"),
+            "https://example.com/irisqo/api/v1/jobs/42/result"
+        );
     }
 
     #[test]

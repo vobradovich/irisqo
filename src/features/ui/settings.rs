@@ -164,6 +164,16 @@ impl SettingsView {
                     .hint(kib(options.max_body_size)),
                 Field::new("Retention", format!("{} h", scheduler.retention_hours)).hint(retention),
                 Field::new(
+                    "Public URL",
+                    options
+                        .public_url
+                        .as_ref()
+                        .map_or("not set", url::Url::as_str),
+                )
+                .hint("Webhooks link the result of a job with it; not set: a path.")
+                .mono()
+                .wide(),
+                Field::new(
                     "Trace link",
                     options.trace_url.as_deref().unwrap_or("not set"),
                 )

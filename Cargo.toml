@@ -89,6 +89,8 @@ integration-tests = []
 
 [dev-dependencies]
 anyhow = "1"
+# docs/webhook.yaml is written by a test
+utoipa = { version = "6", features = ["chrono", "yaml"] }
 rcgen = "0.14"
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 

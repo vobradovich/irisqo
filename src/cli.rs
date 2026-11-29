@@ -4,6 +4,7 @@
 use std::{ffi::OsString, fmt::Display, path::PathBuf, str::FromStr, time::Duration};
 
 use dotenvy::dotenv;
+use url::Url;
 
 use crate::models::{
     AllowTargets, ApiTokens, DEFAULT_SCHEMA, DbOptions, Environment, Options, Roles,
@@ -57,6 +58,8 @@ xflags::xflags! {
         optional --ca-file path: PathBuf
         /// UI link to a trace, `{trace_id}` is replaced. Default: none (the id is shown)
         optional --trace-url template: String
+        /// The base of the result links in webhooks, http or https. Default: none, a path
+        optional --public-url url: Url
         /// development, staging or production: development serves /echo and /error and
         /// allows private targets. Default: production
         optional --env name: Environment
@@ -185,6 +188,7 @@ impl Serve {
             shutdown_timeout,
             retention_hours,
             trace_url,
+            public_url,
             ca_file,
             env,
             allow_targets,
@@ -211,6 +215,7 @@ impl Serve {
         take(shutdown_timeout, "IRISQO_SHUTDOWN_TIMEOUT", &var)?;
         take(retention_hours, "IRISQO_RETENTION_HOURS", &var)?;
         take(trace_url, "IRISQO_TRACE_URL", &var)?;
+        take(public_url, "IRISQO_PUBLIC_URL", &var)?;
         take(ca_file, "IRISQO_CA_FILE", &var)?;
         take(env, "IRISQO_ENV", &var)?;
         take(allow_targets, "IRISQO_ALLOW_TARGETS", &var)?;
@@ -241,6 +246,7 @@ impl Serve {
             max_body_size: self.max_body_size.unwrap_or(d.max_body_size),
             api_tokens: self.api_token,
             trace_url: self.trace_url.filter(|url| url.contains("{trace_id}")),
+            public_url: self.public_url,
             ca_file: self.ca_file,
             allow_targets: self.allow_targets.unwrap_or(d.allow_targets),
             no_migrate: self.no_migrate,

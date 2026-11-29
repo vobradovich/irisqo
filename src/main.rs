@@ -5,7 +5,7 @@ use irisqo::{
     AppState,
     cli::Command,
     db::{self, setup},
-    models::{DbOptions, Options},
+    models::{DbOptions, Options, Role},
     otel::{self, Telemetry},
     services,
 };
@@ -48,13 +48,21 @@ async fn serve(options: Options) {
 
     let state = AppState::new(options).await;
     let roles = state.options.effective_roles();
-    tracing::info!(environment = %state.options.environment, %roles, "starting");
+    tracing::info!(instance_id = %state.instance_id, environment = %state.options.environment, %roles, "starting");
     if roles.serves_clients()
         && state.options.api_tokens.is_none()
         && !state.options.environment.is_development()
     {
         tracing::warn!(
             "no --api-token (IRISQO_API_TOKEN): the API is open to anyone who reaches it"
+        );
+    }
+    if roles.contains(Role::Worker)
+        && state.options.worker.signing_keys.is_none()
+        && !state.options.environment.is_development()
+    {
+        tracing::warn!(
+            "no --signing-key (IRISQO_SIGNING_KEY): webhooks go unsigned, and Standard Webhooks libraries refuse them"
         );
     }
     otel::metrics::register_pool_metrics(&state.pool);

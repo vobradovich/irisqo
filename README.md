@@ -11,7 +11,7 @@ calling <strong>your</strong> services.</p>
 <p align="center">
   <a href="https://github.com/vobradovich/irisqo/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/vobradovich/irisqo/ci.yml?style=for-the-badge"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue?style=for-the-badge"></a>
-  <img alt="Postgres" src="https://img.shields.io/badge/Postgres-16%2B-336791?style=for-the-badge&logo=postgresql&logoColor=white">
+  <img alt="Postgres" src="https://img.shields.io/badge/Postgres-14%E2%80%9318-336791?style=for-the-badge&logo=postgresql&logoColor=white">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-orange?style=for-the-badge&logo=rust&logoColor=white">
 </p>
 
@@ -21,7 +21,7 @@ calling <strong>your</strong> services.</p>
   <a href="#api">API</a> ·
   <a href="#ui">UI</a> ·
   <a href="#running">Running</a> ·
-  <a href="docs/sql.md">SQL enqueue</a>
+  <a href="#docs">Docs</a>
 </strong></p>
 
 <p align="center"><a href="docs/screenshots/jobs.png"><img src="docs/screenshots/jobs.png" alt="irisqo UI: the queue stats and the jobs by state" width="900"></a></p>
@@ -71,7 +71,7 @@ The first start creates the schema. On a small builder (a 2 GiB VM) add `--build
 
 ### Design
 
-- Postgres Backend
+- Postgres Backend: 14–18
 - Claim with `FOR UPDATE SKIP LOCKED`
 - KISS
 - DRY: outbox in Postgres, not reimplemented in every service
@@ -89,18 +89,30 @@ The first start creates the schema. On a small builder (a 2 GiB VM) add `--build
 - [x] Transactional enqueue: `enqueue_v1(job jsonb)` in the service transaction ([docs/sql.md](docs/sql.md))
 - [x] Flow keys: per-key concurrency, rate, pause; undeclared keys default to 1; no order guarantee; `PUT /api/v1/flows/{id}`, Flows UI
 - [x] Server-rendered UI (htmx, Pico CSS, no CDN)
-- [x] OpenTelemetry (traces, metrics, logs over OTLP)
+- [x] OpenTelemetry (traces, metrics, logs over OTLP), Prometheus `/metrics`
 - [x] SSRF protections, bearer auth, `problem+json` errors
+- [x] Callbacks of jobs: `webhook` (Standard Webhooks, signed) and `relay` (the response on to the next service, `Irisqo-Signature`) ([docs/callbacks.md](docs/callbacks.md))
+- [x] Roles: `--roles api,ui,worker,scheduler,retention` scale the parts apart; Docker image
+- [x] Migrations by the built-in migrator, or as a deploy step (`irisqo migrations run`)
 
 #### Planned
 
-- [ ] Flow keys: per-host limit and metrics
-- [ ] Named schedules: run now, miss policy
-- [ ] Callbacks / `then` as child jobs (`parent_id`)
-- [ ] Signed deliveries (`Irisqo-Signature`, HMAC, key rotation)
-- [ ] Run modes: `irisqo serve` / `irisqo worker`; Docker image, Helm chart
-- [ ] SDKs generated from the OpenAPI description
-- [ ] Batches (`POST /api/v1/jobs/batch`: an array in one transaction), bulk actions, richer search, optional partitioning for large histories
+- [ ] Per-host limit of the targets
+- [ ] Schedules: run now
+- [ ] Batches (`POST /api/v1/jobs/batch`: an array in one transaction)
+- [ ] Bulk actions (cancel, retry, delete by a filter)
+- [ ] Retention per class of jobs
+- [ ] Helm chart
+- [ ] .NET SDK
+
+### Docs
+
+- [JSON v1](docs/json-v1.md): the job, its retry, callback and schedule
+- [SQL](docs/sql.md): the schema and transactional enqueue (`enqueue_v1`)
+- [Callbacks](docs/callbacks.md): `webhook` and `relay`, signatures, delivery
+- [Flow control v1](docs/flow-control-v1.md): flows, concurrency and rate
+- [Migrations](docs/migrations.md): runs, privileges, poolers
+- [Problems](docs/problems.md): the errors of the API
 
 
 ## API
@@ -117,7 +129,7 @@ GET {{host}}/to/https://postman-echo.com/get
 Response Headers
 - `irisqo-job-id` - this is the ID of the request job
 - `irisqo-schedule-id` - ID of the new schedule
-- `irisqo-key` - the key of the job: `_key` as given, or `{schedule-id}-{unix secs}` for a schedule run (with `_key`, the schedule id is `_key`).
+- `irisqo-key` - the key of the job: `_key` as given, or `{schedule-id}-{ulid}` for a schedule run (with `_key`, the schedule id is `_key`).
 
 ### Headers
 The target gets only the body headers (`Content-Type`, `Content-Encoding`, `Content-Language`) and the
@@ -316,6 +328,7 @@ IRISQO_DB_URL=postgres://user:pass@localhost/irisqo cargo run --release -- --hel
 | `--timeout` / `--max-timeout` | 3000 / 300000 | default and max request timeout, ms |
 | `--retention-hours` | 168 | processed jobs older than this are deleted, `0` keeps them; a schedule paused for longer goes with its cancelled run and cannot be resumed |
 | `--trace-url` | — | UI link to a trace, `{trace_id}` is replaced |
+| `--public-url` | — | the address the receivers of the callbacks reach irisqo at: a webhook links the result of its job with it (`data.result.url`), else with the path, see [Callbacks](docs/callbacks.md) |
 | `--shutdown-timeout` | 20 | s the running jobs get to finish on shutdown; keep it under the orchestrator grace period (30 s in Kubernetes) |
 | `--api-token` | — | bearer tokens of the API, comma separated, see [Authentication](#authentication) |
 | `--allow-targets` | — | private addresses and networks a job may call anyway, see [Targets](#targets) |

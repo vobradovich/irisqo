@@ -39,6 +39,51 @@ use utoipa::OpenApi;
 )]
 pub struct ApiDoc;
 
+/// The endpoint of a receiver of `webhook` callbacks, for a server generator: `docs/webhook.yaml`.
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "irisqo webhook receiver",
+        description = "The endpoint that gets the webhooks of irisqo (Standard Webhooks): \
+            its path is any `callback.url`. See docs/callbacks.md."
+    ),
+    paths(receive_webhook),
+    components(schemas(CallbackWebhook)),
+    modifiers(&NoContact)
+)]
+pub struct WebhookDoc;
+
+/// The contact that utoipa takes from the authors of the package is not the receiver's.
+struct NoContact;
+
+impl utoipa::Modify for NoContact {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        openapi.info.contact = None;
+    }
+}
+
+/// A webhook of irisqo: `irisqo.job.completed`, `irisqo.job.failed` or `irisqo.job.cancelled`.
+#[utoipa::path(
+    post,
+    path = "/irisqo-webhook",
+    operation_id = "receive_irisqo_webhook",
+    tag = "webhooks",
+    params(
+        ("webhook-id" = String, Header,
+            description = "The key of the callback job, the same on every retry: drop duplicates by it"),
+        ("webhook-timestamp" = i64, Header,
+            description = "Unix seconds of this delivery: refuse one too far from now"),
+        ("webhook-signature" = Option<String>, Header,
+            description = "`v1,<base64>` per signing key, separated by a space; absent without --signing-key"),
+    ),
+    request_body(content = CallbackWebhook, content_type = "application/json"),
+    responses(
+        (status = 204, description = "Received; any 2xx is a delivery, anything else is retried"),
+    )
+)]
+#[allow(dead_code)] // described, never served: the receiver serves it
+fn receive_webhook() {}
+
 pub fn routes() -> Router {
     Router::new().route("/openapi.json", get(|| async { Json(ApiDoc::openapi()) }))
 }
@@ -46,6 +91,21 @@ pub fn routes() -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `docs/webhook.yaml` is the description of [`WebhookDoc`]; `UPDATE_SPEC=1` writes it.
+    #[test]
+    fn the_webhook_spec_is_up_to_date() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/webhook.yaml");
+        let spec = WebhookDoc::openapi().to_yaml().expect("yaml");
+        if std::env::var_os("UPDATE_SPEC").is_some() {
+            std::fs::write(path, &spec).expect("write");
+        }
+        let written = std::fs::read_to_string(path).unwrap_or_default();
+        assert!(
+            written == spec,
+            "docs/webhook.yaml is stale: UPDATE_SPEC=1 cargo test"
+        );
+    }
 
     #[test]
     fn the_description_has_the_job_api() {

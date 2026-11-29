@@ -56,6 +56,8 @@ pub struct Options {
     /// Link to a trace in the UI: `{trace_id}` is replaced, e.g.
     /// `http://localhost:5080/web/traces?trace_id={trace_id}`.
     pub trace_url: Option<String>,
+    /// The base of `data.result.url` in webhooks; `None`: a path.
+    pub public_url: Option<url::Url>,
     /// PEM file with CA certificates to trust when calling the targets, besides the system
     /// store (`rustls` feature only). Postgres has `sslrootcert` in its URL.
     pub ca_file: Option<std::path::PathBuf>,
@@ -80,6 +82,7 @@ impl Options {
             max_body_size: DEFAULT_MAX_BODY_SIZE,
             api_tokens: None,
             trace_url: None,
+            public_url: None,
             ca_file: None,
             allow_targets: AllowTargets::default(),
             no_migrate: false,
@@ -124,6 +127,17 @@ impl Options {
             && !url.contains("{trace_id}")
         {
             return Err(ConfigError::new("trace_url must contain {trace_id}"));
+        }
+        if let Some(url) = &self.public_url
+            && !(matches!(url.scheme(), "http" | "https")
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.username().is_empty()
+                && url.password().is_none())
+        {
+            return Err(ConfigError::new(
+                "public_url must be an http or https URL without a query, a fragment or a user",
+            ));
         }
         Ok(())
     }
@@ -414,6 +428,17 @@ fn a_setting_that_cannot_work_is_named() {
     assert!(bad(|o| o.worker.workers = 0).contains("worker.workers"));
     assert!(bad(|o| o.worker.timeout = o.worker.max_timeout + 1).contains("max_timeout"));
     assert!(bad(|o| o.trace_url = Some("http://t/".into())).contains("{trace_id}"));
+    for url in [
+        "ftp://irisqo.example",
+        "https://irisqo.example/?a=1",
+        "https://irisqo.example/#a",
+        "https://user:pass@irisqo.example",
+    ] {
+        let mut options = Options::new("postgres://localhost/irisqo");
+        options.public_url = Some(url.parse().unwrap());
+        let err = options.validate().expect_err(url).to_string();
+        assert!(err.contains("public_url"), "{url}");
+    }
 }
 
 #[test]

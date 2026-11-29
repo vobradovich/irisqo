@@ -111,6 +111,11 @@ async fn a_webhook_on_completed(pool: PgPool) -> anyhow::Result<()> {
     assert_eq!(body["data"]["job"]["id"], id);
     assert_eq!(body["data"]["job"]["key"], "order-42");
     assert_eq!(body["data"]["result"]["meta"]["status_code"], 200);
+    // no --public-url: the link to the result is a path
+    assert_eq!(
+        body["data"]["result"]["url"],
+        format!("/api/v1/jobs/{id}/result")
+    );
 
     // a callback has no callback, and the job is unchanged
     assert_eq!(callbacks(&pool, callback).await.len(), 0);

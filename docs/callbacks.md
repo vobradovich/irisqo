@@ -142,8 +142,9 @@ body, only the headers (see `relay`).
 ### Body
 
 The body says what happened (`type`, `timestamp`), which job it happened to (`data.job`), and
-how its last attempt ended (`data.result`). `result` is the same JSON that
-`GET /api/v1/jobs/{id}/result` gives.
+how its last attempt ended (`data.result`). `result` has the `meta` of
+`GET /api/v1/jobs/{id}/result`, not the headers and the body of the response: the receiver
+reads them there, at `result.url` (when the job got a response).
 
 ```jsonc
 // irisqo.job.completed
@@ -164,8 +165,7 @@ how its last attempt ended (`data.result`). `result` is the same JSON that
         "result": "http", "status_code": 201, "version": "HTTP/1.1",
         "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "span_id": "00f067aa0ba902b7"
       },
-      "headers": { "content-type": "application/json" },
-      "body": "eyJvcmRlcl9pZCI6N30="        // base64
+      "url": "https://irisqo.example/api/v1/jobs/42/result"   // with --public-url; else the path
     }
   }
 }
@@ -176,24 +176,24 @@ how its last attempt ended (`data.result`). `result` is the same JSON that
 { "type": "irisqo.job.failed", "timestamp": "…",
   "data": { "job": { "id": 42, "attempt": 5, … },
             "result": { "meta": { "result": "http", "status_code": 503, … },
-                        "headers": { "retry-after": "2" }, "body": "YnVzeQ==" } } }
+                        "url": "…/api/v1/jobs/42/result" } } }
 
 // irisqo.job.failed: no response
 { "type": "irisqo.job.failed", "timestamp": "…",
   "data": { "job": { "id": 42, "attempt": 5, … },
-            "result": { "meta": { "result": "timeout", … }, "headers": null, "body": "" } } }
+            "result": { "meta": { "result": "timeout", … } } } }
 
 // irisqo.job.failed: a 2xx response with a body over the limit
 { "type": "irisqo.job.failed", "timestamp": "…",
   "data": { "job": { "id": 42, "attempt": 0, … },
             "result": { "meta": { "result": "http", "status_code": 200,
                                   "error": "response too large: 300 bytes, the limit is 100", … },
-                        "headers": { … }, "body": "" } } }
+                        "url": "…/api/v1/jobs/42/result" } } }
 
 // irisqo.job.cancelled
 { "type": "irisqo.job.cancelled", "timestamp": "…",
   "data": { "job": { "id": 42, "attempt": 1, … },
-            "result": { "meta": { "result": "cancelled" }, "headers": null, "body": "" } } }
+            "result": { "meta": { "result": "cancelled" } } } }
 ```
 
 | `type` | `data.result.meta.result` |
@@ -202,9 +202,18 @@ how its last attempt ended (`data.result`). `result` is the same JSON that
 | `irisqo.job.failed` | `http` (not 2xx, or a body over the limit: `meta.error` says so), `timeout`, `error` (no response: connection, blocked target...; the text is in `meta.error`) |
 | `irisqo.job.cancelled` | `cancelled` |
 
-- `data.result.headers` holds every response header; `null` without a response.
-- `data.result.body` is the response body in base64; `""` without one, and for a body over the
-  limit (the status and the headers are kept).
+- The headers and the body of the response are at `data.result.url`, which is
+  `GET /api/v1/jobs/{id}/result` of the job, while the job is kept (`--retention-hours`); a body
+  over the limit is not kept (the status and the headers are). The link is there only when the
+  job got a response (`meta.result` is `http`): a timeout, an error, a cancel or a `noop` job
+  have nothing more to read, and no link.
+- `data.result.url` is `--public-url` (`IRISQO_PUBLIC_URL`) and the path:
+  `https://irisqo.example/api/v1/jobs/42/result`. Without the option it is the path alone,
+  `/api/v1/jobs/42/result`, for the receiver to put after the address of irisqo it knows. The
+  option is the address the receivers reach irisqo at, a path included behind a proxy
+  (`https://example.com/irisqo`); irisqo cannot know it itself.
+- The link is in the body, so it is signed. The receiver still sends its API token only to an
+  address of irisqo it knows itself, not to any URL of a body: check the start of the link.
 - `data.result.meta.trace_id` / `span_id` are the trace of the last attempt; a cancelled job
   has none.
 - Fields of `data.job` that do not apply are left out (`key`, `schedule_id`, and `method`,
@@ -343,8 +352,11 @@ names differ.
   the callback is made: a retry has a new time and a new signature. A receiver should refuse a
   time that is too far from its own (five minutes, say), and keep the keys it has seen for as
   long.
-- **The signature is not required.** Without `--signing-key` the key and the time are sent, the
-  signature header is not. In production a key is recommended.
+- **The signature is not required, but without it this is not Standard Webhooks.** Without
+  `--signing-key` the key and the time are sent, the signature header is not: the body and the
+  headers have the form of the standard, and its libraries refuse such a delivery (they need
+  `webhook-signature`). Check it by hand then, or with a secret header of `callback.headers`.
+  A worker outside development warns about it at start. In production a key is recommended.
 - A `webhook` receiver checks it with any Standard Webhooks library. A `relay` receiver does
   the same by hand: the recipe above, with the `Irisqo-*` names.
 - Only callbacks are signed. The deliveries of the other jobs are not.
@@ -357,8 +369,9 @@ names differ.
   instance records no outcome (the job is released and runs again), so it makes no callback;
   the attempt that ends the job does.
 - **At least once.** A callback can arrive twice. Use `webhook-id` (`Irisqo-Job-Key` in
-  `relay`), or the job (`data.job.id`, `Irisqo-Parent-Id`) with the type and the attempt, to
-  drop duplicates.
+  `relay`) to drop duplicates: it is the same on every retry and unique across deployments.
+  The id of the job (`data.job.id`, `Irisqo-Parent-Id`) is not: two deployments of irisqo
+  can give the same ids.
 - **Its own retries.** A callback that fails is retried with its policy and ends `failed` like
   any job. It does not change the status of the job that made it.
 - **Its own defaults.** A callback is retried hard and for long, as the standard asks, and not
@@ -400,6 +413,10 @@ Other cases:
   `limit` is the last one.
 - OpenAPI: the `callback_*` fields of the job request; the body of a `webhook` is the
   `CallbackWebhook` schema, for receivers in the SDKs.
+- [`webhook.yaml`](webhook.yaml): the endpoint of a receiver (OpenAPI 3.1), its headers and its
+  body, for a server generator (`openapi-generator`, `oapi-codegen`...): put the path of your
+  `callback.url` in place of `/irisqo-webhook`. A test keeps it up to date
+  (`UPDATE_SPEC=1 cargo test` writes it).
 
 ### Job list
 
@@ -431,15 +448,17 @@ the callbacks.
   `callback.headers` / `Irisqo-Callback-*`.
 - `relay` sends the response body and its three body headers, plus `callback.headers` and the
   `Irisqo-*` delivery headers; no other header of the response leaves irisqo.
-- `webhook` sends the whole result in the body, response headers included (`Set-Cookie` too):
-  the receiver of a callback sees what irisqo saw. Point it at a service you trust, and sign.
+- `webhook` sends the `meta` of the result, no header or body of the response: a receiver that
+  needs them reads `data.result.url` with a token of the API, after it checks that the link
+  starts with the address of irisqo it knows.
+- `webhook` sends the URL of the job whole, its query included (`data.job.url`): a secret in
+  the query of a target (`?api_key=…`) reaches the receiver. Put secrets of a target in its
+  headers, which are not sent.
 - The values of `callback.headers` are never given back by the API or the UI, except the open
   ones; they are not written to the log.
 
 ## Limits
 
 - A response body over `--max-response-size` (`IRISQO_MAX_RESPONSE_SIZE`, 64 KiB by default)
-  fails the job and no body is kept (see Success), so a body that reaches a callback always
-  fits: up to that size in `relay`, about a third more in a `webhook` (the same body in base64).
-  The standard advises small payloads, about 20 KB: keep the limit low when the receiver of a
-  `webhook` is strict.
+  fails the job and no body is kept (see Success), so a body that `relay` sends always fits.
+  A `webhook` carries no body of the response and stays small, as the standard advises.

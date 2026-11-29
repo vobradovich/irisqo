@@ -1,0 +1,206 @@
+openapi: 3.1.0
+info:
+  title: irisqo webhook receiver
+  description: 'The endpoint that gets the webhooks of irisqo (Standard Webhooks): its path is any `callback.url`. See docs/callbacks.md.'
+  license:
+    name: MIT
+    identifier: MIT
+  version: 0.3.0
+paths:
+  /irisqo-webhook:
+    post:
+      tags:
+      - webhooks
+      summary: 'A webhook of irisqo: `irisqo.job.completed`, `irisqo.job.failed` or `irisqo.job.cancelled`.'
+      operationId: receive_irisqo_webhook
+      parameters:
+      - name: webhook-id
+        in: header
+        description: 'The key of the callback job, the same on every retry: drop duplicates by it'
+        required: true
+        schema:
+          type: string
+      - name: webhook-timestamp
+        in: header
+        description: 'Unix seconds of this delivery: refuse one too far from now'
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: webhook-signature
+        in: header
+        description: '`v1,<base64>` per signing key, separated by a space; absent without --signing-key'
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CallbackWebhook'
+        required: true
+      responses:
+        '204':
+          description: Received; any 2xx is a delivery, anything else is retried
+components:
+  schemas:
+    CallbackType:
+      type: string
+      description: 'The type of an event that can make a callback: how a job ended.'
+      enum:
+      - irisqo.job.completed
+      - irisqo.job.failed
+      - irisqo.job.cancelled
+    CallbackWebhook:
+      type: object
+      description: The body of a `webhook` callback, as Standard Webhooks has it.
+      required:
+      - type
+      - timestamp
+      - data
+      properties:
+        data:
+          $ref: '#/components/schemas/WebhookData'
+        timestamp:
+          type: string
+          format: date-time
+          description: When the outcome was recorded.
+        type:
+          $ref: '#/components/schemas/CallbackType'
+    HttpResponseMeta:
+      type: object
+      required:
+      - status_code
+      - version
+      properties:
+        error:
+          type:
+          - string
+          - 'null'
+          description: |-
+            A failure that the status does not tell (the response is kept, the job is not done): the
+            text of it, as `error` of a result that has no response.
+        status_code:
+          type: integer
+          format: int32
+          example: 200
+          minimum: 0
+        version:
+          type: string
+          example: HTTP/1.1
+    JobResultMeta:
+      allOf:
+      - $ref: '#/components/schemas/JobResultType'
+      - type: object
+        properties:
+          span_id:
+            type:
+            - string
+            - 'null'
+          trace_id:
+            type:
+            - string
+            - 'null'
+            description: Trace and span of the attempt that produced the result.
+    JobResultType:
+      oneOf:
+      - type: object
+        required:
+        - result
+        properties:
+          result:
+            type: string
+            enum:
+            - none
+      - type: object
+        required:
+        - result
+        properties:
+          result:
+            type: string
+            enum:
+            - cancelled
+      - type: object
+        required:
+        - result
+        properties:
+          result:
+            type: string
+            enum:
+            - timeout
+      - type: object
+        required:
+        - error
+        - result
+        properties:
+          error:
+            type: string
+          result:
+            type: string
+            enum:
+            - error
+      - allOf:
+        - $ref: '#/components/schemas/HttpResponseMeta'
+        - type: object
+          required:
+          - result
+          properties:
+            result:
+              type: string
+              enum:
+              - http
+    WebhookData:
+      type: object
+      required:
+      - job
+      - result
+      properties:
+        job:
+          $ref: '#/components/schemas/WebhookJob'
+        result:
+          $ref: '#/components/schemas/WebhookResult'
+          description: 'How the last attempt ended: the `meta` of `GET /api/v1/jobs/{id}/result`, and its URL.'
+    WebhookJob:
+      type: object
+      required:
+      - id
+      - attempt
+      properties:
+        attempt:
+          type: integer
+          format: int32
+          description: The last attempt, from 0.
+        id:
+          type: integer
+          format: int64
+        key:
+          type:
+          - string
+          - 'null'
+        method:
+          type:
+          - string
+          - 'null'
+        schedule_id:
+          type:
+          - string
+          - 'null'
+        url:
+          type:
+          - string
+          - 'null'
+    WebhookResult:
+      type: object
+      required:
+      - meta
+      properties:
+        meta:
+          $ref: '#/components/schemas/JobResultMeta'
+        url:
+          type:
+          - string
+          - 'null'
+          description: '`GET /api/v1/jobs/{id}/result` after `--public-url`, or the path alone; only with a response.'
+          example: https://irisqo.example/api/v1/jobs/42/result
