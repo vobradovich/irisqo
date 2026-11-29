@@ -216,6 +216,7 @@ the first; one that is not there runs when the clock jumps over it; a frequent r
 `0 * * * *`) runs at the times the clock shows.
 
 All endpoints, with their fields and responses, are in the OpenAPI description: `GET {{host}}/api/v1/openapi.json`.
+The same description is checked in as [docs/openapi.yaml](docs/openapi.yaml), the contract the SDKs are generated from (`UPDATE_SPEC=1 cargo test` refreshes it); `irisqo openapi` prints it as JSON.
 
 ### Errors
 Errors are `application/problem+json` ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)).

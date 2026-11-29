@@ -1,5 +1,5 @@
 //! The description of the API (OpenAPI 3.1) at `GET /api/v1/openapi.json`: the SDKs are generated
-//! from it.
+//! from it, checked in as `docs/openapi.yaml` (`irisqo openapi` prints it as JSON).
 
 use super::{job_request::JobRequest, jobs};
 use crate::features::{callbacks::CallbackWebhook, flows, history, instances, results, schedules};
@@ -9,7 +9,11 @@ use utoipa::OpenApi;
 
 #[derive(OpenApi)]
 #[openapi(
-    info(title = "irisqo", description = "Jobs and schedules over HTTP."),
+    info(
+        title = "irisqo",
+        description = "Jobs and schedules over HTTP.",
+        contact(name = "irisqo", url = "https://irisqo.dev")
+    ),
     paths(
         jobs::create,
         jobs::list,
@@ -45,22 +49,13 @@ pub struct ApiDoc;
     info(
         title = "irisqo webhook receiver",
         description = "The endpoint that gets the webhooks of irisqo (Standard Webhooks): \
-            its path is any `callback.url`. See docs/callbacks.md."
+            its path is any `callback.url`. See docs/callbacks.md.",
+        contact(name = "irisqo", url = "https://irisqo.dev")
     ),
     paths(receive_webhook),
-    components(schemas(CallbackWebhook)),
-    modifiers(&NoContact)
+    components(schemas(CallbackWebhook))
 )]
 pub struct WebhookDoc;
-
-/// The contact that utoipa takes from the authors of the package is not the receiver's.
-struct NoContact;
-
-impl utoipa::Modify for NoContact {
-    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
-        openapi.info.contact = None;
-    }
-}
 
 /// A webhook of irisqo: `irisqo.job.completed`, `irisqo.job.failed` or `irisqo.job.cancelled`.
 #[utoipa::path(
@@ -92,19 +87,32 @@ pub fn routes() -> Router {
 mod tests {
     use super::*;
 
-    /// `docs/webhook.yaml` is the description of [`WebhookDoc`]; `UPDATE_SPEC=1` writes it.
-    #[test]
-    fn the_webhook_spec_is_up_to_date() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/webhook.yaml");
-        let spec = WebhookDoc::openapi().to_yaml().expect("yaml");
+    /// `UPDATE_SPEC=1` writes `spec` to `docs/{file}`; otherwise the file must already hold it.
+    fn check_spec(file: &str, spec: &str) {
+        let path = format!("{}/docs/{file}", env!("CARGO_MANIFEST_DIR"));
         if std::env::var_os("UPDATE_SPEC").is_some() {
-            std::fs::write(path, &spec).expect("write");
+            std::fs::write(&path, spec).expect("write");
         }
-        let written = std::fs::read_to_string(path).unwrap_or_default();
+        let written = std::fs::read_to_string(&path).unwrap_or_default();
         assert!(
             written == spec,
-            "docs/webhook.yaml is stale: UPDATE_SPEC=1 cargo test"
+            "docs/{file} is stale: UPDATE_SPEC=1 cargo test"
         );
+    }
+
+    /// `docs/webhook.yaml` is the description of [`WebhookDoc`].
+    #[test]
+    fn the_webhook_spec_is_up_to_date() {
+        check_spec(
+            "webhook.yaml",
+            &WebhookDoc::openapi().to_yaml().expect("yaml"),
+        );
+    }
+
+    /// `docs/openapi.yaml` is the description of [`ApiDoc`], the contract of the SDKs.
+    #[test]
+    fn the_api_spec_is_up_to_date() {
+        check_spec("openapi.yaml", &ApiDoc::openapi().to_yaml().expect("yaml"));
     }
 
     #[test]
