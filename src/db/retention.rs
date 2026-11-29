@@ -3,26 +3,29 @@
 
 use std::time::Duration;
 
-use crate::models::Error;
+use crate::models::{CallbackType, Error};
 use sqlx::{Pool, Postgres};
 
-/// Deletes up to `limit` jobs processed more than `older_than` ago;
+/// Deletes up to `limit` jobs that ended as `end` more than `older_than` ago;
 /// their `processed` and `history` rows go with them (ON DELETE CASCADE).
 /// A job retried or deleted by a user (its `processed` or `jobs` row locked) is skipped, never waited for.
 pub async fn purge_processed(
     pool: &Pool<Postgres>,
+    end: CallbackType,
     older_than: Duration,
     limit: i32,
 ) -> Result<u64, Error> {
+    // `= ANY(ARRAY(...))`, not `IN (...)`: a generic plan of `IN` reads all of `jobs` per batch
     const SQL: &str = "
-    DELETE FROM jobs WHERE id IN (
+    DELETE FROM jobs WHERE id = ANY(ARRAY(
         SELECT j.id FROM processed AS p INNER JOIN jobs AS j ON j.id = p.id
-        WHERE p.at < now() - $1 ORDER BY p.at LIMIT $2
+        WHERE p.at < now() - $1 AND p.status = $3 ORDER BY p.at LIMIT $2
         FOR UPDATE OF j, p SKIP LOCKED
-    )";
+    ))";
     let res = sqlx::query(SQL)
         .bind(older_than)
         .bind(limit)
+        .bind(end.status())
         .execute(pool)
         .await?;
     Ok(res.rows_affected())

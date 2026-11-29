@@ -103,7 +103,7 @@ CREATE TABLE processed (
     headers     jsonb NULL,
     body        bytea NULL
 );
-CREATE INDEX ix_processed_at        ON processed (at);
+CREATE INDEX ix_processed_status_at ON processed (status, at);
 CREATE INDEX ix_processed_status_id ON processed (status, id DESC);
 
 CREATE TABLE history (

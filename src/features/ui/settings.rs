@@ -8,7 +8,7 @@ use askama_web::WebTemplate;
 use axum::extract::State;
 
 use super::Nav;
-use crate::models::{AppState, Options};
+use crate::models::{AppState, Options, Period};
 
 /// One read-only field of the page.
 pub struct Field {
@@ -101,6 +101,15 @@ fn duration(d: Duration) -> String {
     }
 }
 
+/// A retention period; `None` keeps the class forever.
+fn retention(label: &'static str, period: Option<Duration>) -> Field {
+    let hint = match period {
+        None => "Kept forever.",
+        Some(_) => "0 keeps them forever.",
+    };
+    Field::new(label, Period(period).to_string()).hint(hint)
+}
+
 fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{} set", if n == 1 { "" } else { "s" })
 }
@@ -111,11 +120,6 @@ impl SettingsView {
         let scheduler = &options.scheduler;
         let tokens = options.api_tokens.as_ref().map_or(0, |t| t.count());
         let keys = worker.signing_keys.as_ref().map_or(0, |k| k.count());
-        let retention = match scheduler.retention_hours {
-            0 => "0 keeps everything.".to_owned(),
-            h if h.is_multiple_of(24) => format!("{} days; 0 keeps everything.", h / 24),
-            _ => "0 keeps everything.".to_owned(),
-        };
         SettingsView {
             port: options.port.to_string(),
             environment: options.environment.as_str(),
@@ -162,7 +166,8 @@ impl SettingsView {
                     .hint(kib(worker.max_response_size)),
                 Field::new("Max body size", bytes(options.max_body_size))
                     .hint(kib(options.max_body_size)),
-                Field::new("Retention", format!("{} h", scheduler.retention_hours)).hint(retention),
+                retention("Retention", options.retention.jobs),
+                retention("Retention of failed", options.retention.failed),
                 Field::new(
                     "Public URL",
                     options

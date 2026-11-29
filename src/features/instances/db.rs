@@ -105,7 +105,9 @@ pub async fn list_view(
         SELECT instance_id,
             count(*) FILTER (WHERE status = 'completed') AS completed_24h,
             count(*) FILTER (WHERE status = 'failed') AS failed_24h
-        FROM processed WHERE at > now() - interval '24 hours' GROUP BY instance_id
+        FROM processed
+        WHERE status IN ('completed', 'failed') AND at > now() - interval '24 hours'
+        GROUP BY instance_id
     )
     SELECT i.instance_id, i.version, i.roles, i.stopped_at, i.seen_at,
         coalesce(e.processing, 0) AS processing,

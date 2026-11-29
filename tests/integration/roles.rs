@@ -53,7 +53,14 @@ async fn the_heartbeat_writes_the_effective_roles(pool: PgPool) -> anyhow::Resul
     for (args, expected) in [
         (&["--roles", "worker,ui"][..], vec!["ui", "worker"]),
         (
-            &["--roles", "scheduler,retention", "--retention-hours", "0"][..],
+            &[
+                "--roles",
+                "scheduler,retention",
+                "--retention",
+                "0",
+                "--retention-failed",
+                "0",
+            ][..],
             vec!["scheduler"],
         ),
         (

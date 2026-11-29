@@ -18,8 +18,8 @@ pub use job::deserialize_uri_of;
 pub use job::parse_method;
 pub use jobretry::JobRetry;
 pub use options::{
-    CLAIM_LEASE, ConfigError, DbOptions, HEARTBEAT_INTERVAL, INSTANCE_EXPIRE, Options, Role, Roles,
-    SchedulerOptions, WorkerOptions,
+    CLAIM_LEASE, ConfigError, DbOptions, HEARTBEAT_INTERVAL, INSTANCE_EXPIRE, Options, Period,
+    RetentionOptions, Role, Roles, SchedulerOptions, WorkerOptions,
 };
 pub(crate) use options::{DEFAULT_SCHEMA, check_schema};
 pub use problem::Problem;

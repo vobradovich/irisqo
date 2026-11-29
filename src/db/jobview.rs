@@ -342,12 +342,14 @@ pub struct RecentStats {
 }
 
 pub async fn recent_stats(pool: &Pool<Postgres>) -> Result<RecentStats, Error> {
+    // all the statuses: lets the index (status, at) serve `at`
     const SQL: &str = "
     SELECT
         count(*) FILTER (WHERE status = 'failed') AS failed_24h,
         count(*) AS processed_24h,
         (SELECT count(*) FROM instances WHERE stopped_at IS NULL) AS instances
-    FROM processed WHERE at > now() - interval '24 hours'";
+    FROM processed
+    WHERE status IN ('completed', 'failed', 'cancelled') AND at > now() - interval '24 hours'";
     let stats = sqlx::query_as::<_, RecentStats>(SQL)
         .fetch_one(pool)
         .await?;
