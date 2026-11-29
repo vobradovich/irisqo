@@ -44,7 +44,7 @@ pub struct Metrics {
     pub locks_expired: Counter<u64>,
     /// `irisqo.instances.expired`: instances declared dead (their jobs released)
     pub instances_expired: Counter<u64>,
-    /// `irisqo.retention.deleted` {kind: jobs | schedules | instances}
+    /// `irisqo.retention.deleted` {kind: completed | cancelled | failed | schedules | instances}
     pub retention_deleted: Counter<u64>,
     /// `irisqo.queue.depth` {state: scheduled | enqueued | processing}
     pub queue_depth: Gauge<u64>,

@@ -69,6 +69,7 @@ pub struct Options {
     pub roles: Roles,
     pub worker: WorkerOptions,
     pub scheduler: SchedulerOptions,
+    pub retention: RetentionOptions,
 }
 
 impl Options {
@@ -89,15 +90,16 @@ impl Options {
             roles: Roles::default(),
             worker: WorkerOptions::default(),
             scheduler: SchedulerOptions::default(),
+            retention: RetentionOptions::default(),
         }
     }
 
-    /// The roles this process really runs: `retention` needs `scheduler.retention_hours` above zero.
+    /// The roles this process really runs: `retention` needs a retention period.
     #[must_use]
     pub fn effective_roles(&self) -> Roles {
         self.roles
             .iter()
-            .filter(|&role| role != Role::Retention || self.scheduler.retention_hours > 0)
+            .filter(|&role| role != Role::Retention || self.retention.retains())
             .collect()
     }
 
@@ -105,7 +107,7 @@ impl Options {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.effective_roles().is_empty() {
             return Err(ConfigError::new(
-                "no role to run: roles is empty, or only retention while retention_hours is 0",
+                "no role to run: roles is empty, or only retention while every retention period is 0",
             ));
         }
         if self.db.url.is_empty() {
@@ -156,7 +158,7 @@ pub enum Role {
     /// Moves the due jobs to the queue, releases the stuck locks and the jobs of dead instances,
     /// records the metrics of the queue. At least one instance of the cluster must have it.
     Scheduler,
-    /// Deletes what is older than `retention_hours`; with `0` it is not run.
+    /// Deletes what is older than its retention period; without one it is not run.
     Retention,
 }
 
@@ -304,8 +306,6 @@ pub struct SchedulerOptions {
     pub poll_interval: Duration,
     /// Max jobs moved from `scheduled` to `enqueued` by one statement.
     pub prefetch: u16,
-    /// Processed jobs older than this are deleted; `0` keeps them forever.
-    pub retention_hours: u32,
 }
 
 impl Default for SchedulerOptions {
@@ -313,7 +313,72 @@ impl Default for SchedulerOptions {
         Self {
             poll_interval: Duration::from_secs(1),
             prefetch: 1000,
-            retention_hours: 7 * 24,
+        }
+    }
+}
+
+/// What the `retention` role deletes, and after how long.
+#[derive(Debug, Clone)]
+pub struct RetentionOptions {
+    /// The `completed` and `cancelled` jobs, and the stopped instances; `None` keeps them.
+    pub jobs: Option<Duration>,
+    /// The `failed` jobs (the dead letters); `None` keeps them.
+    pub failed: Option<Duration>,
+}
+
+impl RetentionOptions {
+    /// A period is set: the `retention` role has something to do.
+    #[must_use]
+    pub fn retains(&self) -> bool {
+        self.jobs.is_some() || self.failed.is_some()
+    }
+}
+
+impl Default for RetentionOptions {
+    fn default() -> Self {
+        Self {
+            jobs: Some(Duration::from_secs(7 * 86_400)),
+            failed: Some(Duration::from_secs(30 * 86_400)),
+        }
+    }
+}
+
+/// A period as people write it: `7d`, `2d10h`, `90m`, `1w`, `P7D`; days are 24 hours, months
+/// and years are refused (their length varies), zero is `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Period(pub Option<Duration>);
+
+impl FromStr for Period {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        if text == "0" {
+            return Ok(Period(None));
+        }
+        let span: jiff::Span = text
+            .parse()
+            .map_err(|err| format!("{text:?} is not a period like 7d or 2d10h: {err}"))?;
+        let signed = span
+            .to_duration(jiff::SpanRelativeTo::days_are_24_hours())
+            .map_err(|err| format!("{text:?}: {err}"))?;
+        let duration = Duration::try_from(signed).map_err(|_| format!("{text:?} is negative"))?;
+        Ok(Period((!duration.is_zero()).then_some(duration)))
+    }
+}
+
+impl fmt::Display for Period {
+    /// `7d`, `2d 10h`, `1h 30m`; `0` for none.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(duration) = self.0 else {
+            return f.write_str("0");
+        };
+        let round = jiff::SpanRound::new()
+            .largest(jiff::Unit::Day)
+            .relative(jiff::SpanRelativeTo::days_are_24_hours());
+        match jiff::Span::try_from(duration).and_then(|span| span.round(round)) {
+            Ok(span) => write!(f, "{span:#}"),
+            Err(_) => write!(f, "{} s", duration.as_secs()),
         }
     }
 }
@@ -466,11 +531,39 @@ fn roles_are_parsed_by_name() {
 fn retention_runs_only_with_a_retention_time() {
     let mut options = Options::new("postgres://localhost/irisqo");
     assert!(options.effective_roles().contains(Role::Retention));
-    options.scheduler.retention_hours = 0;
+    options.retention.jobs = None;
+    assert!(
+        options.effective_roles().contains(Role::Retention),
+        "the failed jobs are still purged"
+    );
+    options.retention.failed = None;
     assert!(!options.effective_roles().contains(Role::Retention));
     options.validate().expect("the others still run");
 
     options.roles = "retention".parse().expect("roles");
     let err = options.validate().expect_err("nothing to run");
     assert!(err.to_string().contains("no role"), "{err}");
+}
+
+#[test]
+fn periods_are_parsed_as_people_write_them() {
+    let hours = |h: u64| Ok(Period(Some(Duration::from_secs(h * 3600))));
+    assert_eq!("7d".parse(), hours(168));
+    assert_eq!("2d10h".parse(), hours(58));
+    assert_eq!(" 2d 10h ".parse(), hours(58));
+    assert_eq!("1w".parse(), hours(168));
+    assert_eq!("P30D".parse(), hours(720));
+    assert_eq!("0".parse(), Ok(Period(None)));
+    assert_eq!(
+        "0d".parse(),
+        Ok(Period(None)),
+        "a zero period is none, never purge-all"
+    );
+    for bad in ["", "7", "-1d", "1mo", "1y", "1.5d", "seven days"] {
+        assert!(bad.parse::<Period>().is_err(), "{bad:?}");
+    }
+    let period = |secs| Period(Some(Duration::from_secs(secs))).to_string();
+    assert_eq!(period(58 * 3600), "2d 10h");
+    assert_eq!(period(30 * 86_400), "30d");
+    assert_eq!(Period(None).to_string(), "0");
 }

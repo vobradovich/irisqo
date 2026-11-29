@@ -7,8 +7,8 @@ use dotenvy::dotenv;
 use url::Url;
 
 use crate::models::{
-    AllowTargets, ApiTokens, DEFAULT_SCHEMA, DbOptions, Environment, Options, Roles,
-    SchedulerOptions, SigningKeys, WorkerOptions, check_schema,
+    AllowTargets, ApiTokens, DEFAULT_SCHEMA, DbOptions, Environment, Options, Period,
+    RetentionOptions, Roles, SchedulerOptions, SigningKeys, WorkerOptions, check_schema,
 };
 
 // Generates `Irisqo` and its commands `Serve`, `Run`, `Sql` and `Openapi`: the flags as given, all optional.
@@ -50,8 +50,11 @@ xflags::xflags! {
         /// Seconds the running jobs get to finish on shutdown, then they are released
         /// (keep it under the orchestrator grace period, 30 s in Kubernetes). Default: 20
         optional --shutdown-timeout n: u64
-        /// Keep processed jobs for this many hours, 0 keeps them forever. Default: 168 (7 days)
-        optional --retention-hours n: u32
+        /// How long the completed and cancelled jobs (and the stopped instances) are kept:
+        /// 7d, 2d10h, 12h; 0 keeps them forever. Default: 7d
+        optional --retention period: Period
+        /// How long the failed jobs (the dead letters) are kept, 0 keeps them forever. Default: 30d
+        optional --retention-failed period: Period
         /// PEM file with CA certificates to trust, besides the system store (SSL_CERT_FILE and
         /// SSL_CERT_DIR are honoured) when calling the targets. For Postgres use
         /// `?sslmode=verify-full&sslrootcert=/path` in the URL. Default: none
@@ -76,7 +79,7 @@ xflags::xflags! {
         /// Do not create the schema or run the migrations: apply them first with `irisqo migrations run`.
         optional --no-migrate
         /// What this process does, comma separated: api, ui, worker, scheduler, retention
-        /// (retention needs --retention-hours above 0). The probes are always served. At least one
+        /// (retention needs --retention or --retention-failed). The probes are always served. At least one
         /// process of the cluster needs the scheduler. Default: all of them
         optional --roles list: Roles
         }
@@ -194,7 +197,8 @@ impl Serve {
             timeout,
             max_timeout,
             shutdown_timeout,
-            retention_hours,
+            retention,
+            retention_failed,
             trace_url,
             public_url,
             ca_file,
@@ -221,7 +225,8 @@ impl Serve {
         take(timeout, "IRISQO_TIMEOUT", &var)?;
         take(max_timeout, "IRISQO_MAX_TIMEOUT", &var)?;
         take(shutdown_timeout, "IRISQO_SHUTDOWN_TIMEOUT", &var)?;
-        take(retention_hours, "IRISQO_RETENTION_HOURS", &var)?;
+        take(retention, "IRISQO_RETENTION", &var)?;
+        take(retention_failed, "IRISQO_RETENTION_FAILED", &var)?;
         take(trace_url, "IRISQO_TRACE_URL", &var)?;
         take(public_url, "IRISQO_PUBLIC_URL", &var)?;
         take(ca_file, "IRISQO_CA_FILE", &var)?;
@@ -280,7 +285,10 @@ impl Serve {
             scheduler: SchedulerOptions {
                 poll_interval: d.scheduler.poll_interval,
                 prefetch: d.scheduler.prefetch,
-                retention_hours: self.retention_hours.unwrap_or(d.scheduler.retention_hours),
+            },
+            retention: RetentionOptions {
+                jobs: self.retention.map_or(d.retention.jobs, |p| p.0),
+                failed: self.retention_failed.map_or(d.retention.failed, |p| p.0),
             },
         };
         options.validate()?;
@@ -388,6 +396,7 @@ mod tests {
             "IRISQO_MAX_BODY_SIZE" => Some("131072".to_owned()),
             "IRISQO_MAX_RESPONSE_SIZE" => Some("10485760".to_owned()),
             "IRISQO_MAX_TIMEOUT" => Some("1000".to_owned()),
+            "IRISQO_RETENTION_FAILED" => Some("2d10h".to_owned()),
             "IRISQO_ENV" => Some("dev".to_owned()),
             _ => None,
         };
@@ -398,6 +407,10 @@ mod tests {
         assert_eq!(serve.max_response_size, Some(10_485_760));
         assert_eq!(serve.max_timeout, Some(1000));
         assert_eq!(serve.env, Some(Environment::Development));
+        assert_eq!(
+            serve.retention_failed,
+            Some(Period(Some(Duration::from_secs(58 * 3600))))
+        );
         assert_eq!(serve.workers, None);
 
         let mut bad = self::serve(&[]).expect("options");
@@ -439,10 +452,8 @@ mod tests {
         assert_eq!(defaults.port, expected.port);
         assert_eq!(defaults.worker.workers, expected.worker.workers);
         assert_eq!(defaults.worker.timeout, expected.worker.timeout);
-        assert_eq!(
-            defaults.scheduler.retention_hours,
-            expected.scheduler.retention_hours
-        );
+        assert_eq!(defaults.retention.jobs, expected.retention.jobs);
+        assert_eq!(defaults.retention.failed, expected.retention.failed);
 
         // forgiving: lowered, raised, ignored
         let options = serve(&[
@@ -493,9 +504,24 @@ mod tests {
             roles(&["--roles", "http"], None).is_err(),
             "http is two roles now"
         );
-        let err =
-            roles(&["--roles", "retention", "--retention-hours", "0"], None).expect_err("none");
+        let err = roles(
+            &[
+                "--roles",
+                "retention",
+                "--retention",
+                "0",
+                "--retention-failed",
+                "0",
+            ],
+            None,
+        )
+        .expect_err("none");
         assert!(err.contains("no role"), "{err}");
+        assert_eq!(
+            roles(&["--roles", "retention", "--retention", "0"], None),
+            Ok("retention".to_owned()),
+            "the other periods still run"
+        );
 
         let err = serve(&["--db-url", "postgres://x", "--db-schema", "Bad"])
             .expect("flags")

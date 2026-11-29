@@ -69,22 +69,16 @@ impl SchedulerService {
     async fn enqueue_due(&self) {
         let state = &self.app_state;
         let limit = i32::from(state.options.scheduler.prefetch.max(1));
-        let total = drain_batches(
-            state,
-            "enqueue_scheduled",
-            limit,
-            usize::MAX,
-            || async move {
-                // each batch is committed on its own: its jobs are claimable before the next one
-                db::jobqueue::enqueue_scheduled(&state.pool, &state.instance_id, limit)
-                    .await
-                    .inspect(|&queued| {
-                        if queued > 0 {
-                            state.wake_workers();
-                        }
-                    })
-            },
-        )
+        let total = drain_batches(state, "enqueue_scheduled", limit, None, || async move {
+            // each batch is committed on its own: its jobs are claimable before the next one
+            db::jobqueue::enqueue_scheduled(&state.pool, &state.instance_id, limit)
+                .await
+                .inspect(|&queued| {
+                    if queued > 0 {
+                        state.wake_workers();
+                    }
+                })
+        })
         .await;
         if total > 0 {
             debug!({ instance_id = state.instance_id, total }, "enqueued scheduled jobs");

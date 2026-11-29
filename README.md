@@ -94,6 +94,7 @@ The first start creates the schema. On a small builder (a 2 GiB VM) add `--build
 - [x] Callbacks of jobs: `webhook` (Standard Webhooks, signed) and `relay` (the response on to the next service, `Irisqo-Signature`) ([docs/callbacks.md](docs/callbacks.md))
 - [x] Roles: `--roles api,ui,worker,scheduler,retention` scale the parts apart; Docker image
 - [x] Migrations by the built-in migrator, or as a deploy step (`irisqo migrations run`)
+- [x] Retention per class: `--retention` for the completed and cancelled jobs, `--retention-failed` for the dead letters
 
 #### Planned
 
@@ -101,7 +102,6 @@ The first start creates the schema. On a small builder (a 2 GiB VM) add `--build
 - [ ] Schedules: run now
 - [ ] Batches (`POST /api/v1/jobs/batch`: an array in one transaction)
 - [ ] Bulk actions (cancel, retry, delete by a filter)
-- [ ] Retention per class of jobs
 - [ ] Helm chart
 - [ ] .NET SDK
 
@@ -199,7 +199,7 @@ GET    {{host}}/api/v1/jobs/{id}/history          its history
 POST   {{host}}/api/v1/jobs/{id}/cancel           a pending job ends as cancelled (409 when running or done)
 POST   {{host}}/api/v1/jobs/{id}/retry            a processed job runs once more (409 when pending or running)
 DELETE {{host}}/api/v1/jobs/{id}
-POST   {{host}}/api/v1/schedules/{id}/pause       no more runs, the pending one is cancelled (kept for --retention-hours)
+POST   {{host}}/api/v1/schedules/{id}/pause       no more runs, the pending one is cancelled (kept for --retention)
 POST   {{host}}/api/v1/schedules/{id}/resume      the next run is scheduled
 PUT    {{host}}/api/v1/schedules/{id}             declare a schedule (a new one, or replace its rule and job): the fields of a job and cron | interval, tz, until
 DELETE {{host}}/api/v1/schedules/{id}
@@ -327,7 +327,8 @@ IRISQO_DB_URL=postgres://user:pass@localhost/irisqo cargo run --release -- --hel
 | `--no-wake` | — | a job queued by the API, the UI or the scheduler of this process does not wake its worker: it waits for the next poll (fewer, larger claims, a delay up to `--max-interval`) |
 | `--prefetch` | 4 | jobs a worker holds and runs at once; in flight in all: `workers x prefetch` (64 by default), one fetch takes that many |
 | `--timeout` / `--max-timeout` | 3000 / 300000 | default and max request timeout, ms |
-| `--retention-hours` | 168 | processed jobs older than this are deleted, `0` keeps them; a schedule paused for longer goes with its cancelled run and cannot be resumed |
+| `--retention` | 7d | how long a completed or cancelled job is kept (and a stopped instance listed): `7d`, `2d10h`, `12h`; `0` keeps them; a schedule paused for longer goes with its cancelled run and cannot be resumed |
+| `--retention-failed` | 30d | how long a failed job (a dead letter) is kept, `0` keeps them |
 | `--trace-url` | — | UI link to a trace, `{trace_id}` is replaced |
 | `--public-url` | — | the address the receivers of the callbacks reach irisqo at: a webhook links the result of its job with it (`data.result.url`), else with the path, see [Callbacks](docs/callbacks.md) |
 | `--shutdown-timeout` | 20 | s the running jobs get to finish on shutdown; keep it under the orchestrator grace period (30 s in Kubernetes) |
@@ -360,7 +361,7 @@ parts can be scaled apart:
 | `ui` | the pages under `/ui`; they read the database themselves, so `ui` needs no `api` |
 | `worker` | runs the jobs: calls the targets, writes the results, retries, sends the callbacks |
 | `scheduler` | moves due delayed jobs to the queue, releases stuck locks and the jobs of dead instances, records the queue metrics (`irisqo.queue.*`) |
-| `retention` | deletes what is older than `--retention-hours`; with `0` it does not run |
+| `retention` | deletes the jobs older than `--retention` (`--retention-failed` for the failed ones), for up to 30 s a minute; with every period `0` it does not run |
 
 Every process, whatever its roles, serves `/live`, `/ready` and `/metrics` on `--port` and registers
 itself (the Instances page shows the roles it really runs).
@@ -375,7 +376,7 @@ irisqo --roles scheduler,retention       # background, one or two replicas
 
 At least one process of the cluster needs `scheduler`: without it delayed jobs never start, stuck locks are
 not released and the jobs of a dead instance stay with it. Several are safe. An empty or unknown role, or
-only `retention` with `--retention-hours 0`, is an error.
+only `retention` with both `--retention` and `--retention-failed` at `0`, is an error.
 
 ### Migrations
 
@@ -429,7 +430,7 @@ Jobs continue the trace of the request that created them (W3C `traceparent`/`tra
 | `irisqo.queue.lag` | gauge, s | how long the oldest due job has been waiting to start |
 | `irisqo.locks.expired` | counter | jobs released by the lock reaper |
 | `irisqo.instances.expired` | counter | instances declared dead |
-| `irisqo.retention.deleted` | counter | `kind` (`jobs`, `schedules`, `instances`) |
+| `irisqo.retention.deleted` | counter | `kind` (`completed`, `cancelled`, `failed`, `schedules`, `instances`) |
 
 `irisqo.queue.*` describe the whole queue: every instance reports the same values, aggregate them
 with `max`, not `sum`.

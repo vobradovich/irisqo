@@ -203,10 +203,10 @@ reads them there, at `result.url` (when the job got a response).
 | `irisqo.job.cancelled` | `cancelled` |
 
 - The headers and the body of the response are at `data.result.url`, which is
-  `GET /api/v1/jobs/{id}/result` of the job, while the job is kept (`--retention-hours`); a body
-  over the limit is not kept (the status and the headers are). The link is there only when the
-  job got a response (`meta.result` is `http`): a timeout, an error, a cancel or a `noop` job
-  have nothing more to read, and no link.
+  `GET /api/v1/jobs/{id}/result` of the job, while the job is kept (`--retention`,
+  `--retention-failed`); a body over the limit is not kept (the status and the headers are). The
+  link is there only when the job got a response (`meta.result` is `http`): a timeout, an error,
+  a cancel or a `noop` job have nothing more to read, and no link.
 - `data.result.url` is `--public-url` (`IRISQO_PUBLIC_URL`) and the path:
   `https://irisqo.example/api/v1/jobs/42/result`. Without the option it is the path alone,
   `/api/v1/jobs/42/result`, for the receiver to put after the address of irisqo it knows. The

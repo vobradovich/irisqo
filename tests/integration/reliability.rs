@@ -171,14 +171,25 @@ async fn scheduler_enqueues_every_due_job(pool: PgPool) -> anyhow::Result<()> {
 
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn retention_purges_old_data_only(pool: PgPool) -> anyhow::Result<()> {
-    let state = common::state(pool.clone());
+    let state = common::state_with(
+        pool.clone(),
+        &["--retention", "7d", "--retention-failed", "20d"],
+    );
     let addr = common::spawn_app(&state).await;
-    // old and recent processed jobs, plus a pending one
-    common::insert_enqueued(&pool, 3).await;
+    // processed jobs of each class and age, plus a pending one
+    let ids = common::insert_enqueued(&pool, 5).await;
     common::run_enqueued(&state).await;
-    sqlx::query("UPDATE processed SET at = now() - interval '30 days' WHERE id IN (SELECT id FROM processed ORDER BY id LIMIT 2)")
-        .execute(&pool)
-        .await?;
+    let (completed_old, failed_young, failed_old, cancelled_young, recent) =
+        (ids[0], ids[1], ids[2], ids[3], ids[4]);
+    sqlx::query(
+        "UPDATE processed AS p SET status = v.status, at = now() - v.age::interval
+        FROM unnest($1::bigint[], $2::text[], $3::text[]) AS v(id, status, age) WHERE p.id = v.id",
+    )
+    .bind([completed_old, failed_young, failed_old, cancelled_young])
+    .bind(["completed", "failed", "failed", "cancelled"])
+    .bind(["10 days", "10 days", "30 days", "3 days"])
+    .execute(&pool)
+    .await?;
     // a finished schedule whose only run is old
     let response = common::create(&state, addr, &format!("http://{addr}/echo?_interval=60")).await;
     assert_eq!(response.status(), StatusCode::CREATED);
@@ -196,16 +207,20 @@ async fn retention_purges_old_data_only(pool: PgPool) -> anyhow::Result<()> {
         .execute(&pool)
         .await?;
 
-    RetentionService::new(Arc::clone(&state))
-        .purge(Duration::from_secs(7 * 24 * 3600))
-        .await;
+    RetentionService::new(Arc::clone(&state)).purge().await;
 
+    let jobs = || async {
+        sqlx::query_scalar::<_, i64>("SELECT id FROM jobs ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .expect("jobs")
+    };
+    // a failed job outlives a completed one of the same age
     assert_eq!(
-        common::count(&pool, "SELECT count(*) FROM processed").await,
-        1
+        jobs().await,
+        [failed_young, cancelled_young, recent, pending]
     );
-    // the recent processed job and the pending one
-    assert_eq!(common::count(&pool, "SELECT count(*) FROM jobs").await, 2);
+    // the history goes with its job
     assert_eq!(
         common::count(
             &pool,
@@ -223,6 +238,15 @@ async fn retention_purges_old_data_only(pool: PgPool) -> anyhow::Result<()> {
         1
     );
     assert_eq!(common::processed_status(&pool, pending).await, None);
+
+    // the cancelled jobs go by --retention; 0 keeps the failed ones
+    RetentionService::new(common::state_with(
+        pool.clone(),
+        &["--retention", "2d", "--retention-failed", "0"],
+    ))
+    .purge()
+    .await;
+    assert_eq!(jobs().await, [failed_young, recent, pending]);
     Ok(())
 }
 

@@ -202,7 +202,7 @@ CREATE TABLE processed (
     headers     jsonb NULL,
     body        bytea NULL
 );
-CREATE INDEX ix_processed_at        ON processed (at);               -- retention
+CREATE INDEX ix_processed_status_at ON processed (status, at);       -- retention per class
 CREATE INDEX ix_processed_status_id ON processed (status, id DESC);  -- UI tabs
 ```
 

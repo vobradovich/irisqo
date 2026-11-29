@@ -1,16 +1,24 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use tokio::{select, time};
 use tracing::{debug, error, info};
 
 use opentelemetry::KeyValue;
 
-use crate::{db, models::AppState, otel::metrics::metrics, services::drain_batches};
+use crate::{
+    db,
+    models::{AppState, CallbackType},
+    otel::metrics::metrics,
+    services::drain_batches,
+};
 
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60);
 const PURGE_BATCH: i32 = 1000;
-/// Per run, so that a big backlog is purged gradually.
-const MAX_BATCHES: usize = 100;
+/// Per class and run: a backlog is caught up over the next runs and does not hold back the others.
+const CLASS_BUDGET: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub struct RetentionService {
@@ -24,13 +32,19 @@ impl RetentionService {
 
     pub async fn run(&self) {
         let instance_id = &self.app_state.instance_id;
-        let hours = self.app_state.options.scheduler.retention_hours;
-        if hours == 0 {
+        let retention = &self.app_state.options.retention;
+        if !retention.retains() {
             info!({ instance_id }, "disabled");
             return;
         }
-        let retention = Duration::from_secs(u64::from(hours) * 3600);
-        info!({ instance_id, retention_secs = retention.as_secs() }, "start");
+        info!(
+            {
+                instance_id,
+                jobs_secs = retention.jobs.map(|d| d.as_secs()),
+                failed_secs = retention.failed.map(|d| d.as_secs()),
+            },
+            "start"
+        );
         let mut interval = time::interval(RETENTION_INTERVAL);
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
@@ -39,48 +53,55 @@ impl RetentionService {
                 () = self.app_state.shutdown_token.cancelled() => break,
                 _ = interval.tick() => {},
             );
-            self.purge(retention).await;
+            self.purge().await;
         }
         info!({ instance_id }, "stop");
     }
 
-    /// Deletes everything older than `retention`.
-    pub async fn purge(&self, retention: Duration) {
-        let instance_id = &self.app_state.instance_id;
-        let pool = &self.app_state.pool;
-        let jobs = drain_batches(
-            &self.app_state,
-            "purge_processed",
-            PURGE_BATCH,
-            MAX_BATCHES,
-            || db::retention::purge_processed(pool, retention, PURGE_BATCH),
-        )
-        .await;
-        // schedules lose their last jobs only when jobs are purged
-        let schedules = if jobs > 0 {
-            db::retention::purge_schedules(pool)
-                .await
-                .inspect_err(|err| error!({ instance_id }, "purge_schedules error {:?}", err))
-                .unwrap_or_default()
-        } else {
-            0
-        };
-        let instances = db::retention::purge_instances(pool, retention)
-            .await
-            .inspect_err(|err| error!({ instance_id }, "purge_instances error {:?}", err))
-            .unwrap_or_default();
-        let deleted = &metrics().retention_deleted;
-        for (kind, count) in [
-            ("jobs", jobs),
-            ("schedules", schedules),
-            ("instances", instances),
+    /// Deletes what is older than the retention period of its class; `None` keeps the class.
+    pub async fn purge(&self) {
+        let state = &self.app_state;
+        let instance_id = &state.instance_id;
+        let pool = &state.pool;
+        let retention = &state.options.retention;
+        let mut counts = Vec::new();
+        for (end, period) in [
+            (CallbackType::Completed, retention.jobs),
+            (CallbackType::Cancelled, retention.jobs),
+            (CallbackType::Failed, retention.failed),
         ] {
-            if count > 0 {
-                deleted.add(count, &[KeyValue::new("kind", kind)]);
+            if let Some(period) = period {
+                let deadline = Some(Instant::now() + CLASS_BUDGET);
+                let count = drain_batches(state, "purge_processed", PURGE_BATCH, deadline, || {
+                    db::retention::purge_processed(pool, end, period, PURGE_BATCH)
+                })
+                .await;
+                counts.push((end.status(), count));
             }
         }
-        if jobs + schedules + instances > 0 {
-            debug!({ instance_id, jobs, schedules, instances }, "purged");
+        let jobs: u64 = counts.iter().map(|&(_, count)| count).sum();
+        // schedules lose their last jobs only when jobs are purged
+        if jobs > 0 {
+            let count = db::retention::purge_schedules(pool)
+                .await
+                .inspect_err(|err| error!({ instance_id }, "purge_schedules error {:?}", err))
+                .unwrap_or_default();
+            counts.push(("schedules", count));
+        }
+        if let Some(period) = retention.jobs {
+            let count = db::retention::purge_instances(pool, period)
+                .await
+                .inspect_err(|err| error!({ instance_id }, "purge_instances error {:?}", err))
+                .unwrap_or_default();
+            counts.push(("instances", count));
+        }
+        let deleted = &metrics().retention_deleted;
+        counts.retain(|&(_, count)| count > 0);
+        for &(kind, count) in &counts {
+            deleted.add(count, &[KeyValue::new("kind", kind)]);
+        }
+        if !counts.is_empty() {
+            debug!({ instance_id, ?counts }, "purged");
         }
     }
 }
