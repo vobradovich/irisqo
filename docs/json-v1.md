@@ -118,6 +118,12 @@ A request that irisqo makes when the job reaches its outcome. See [callbacks.md]
 
 A schedule that would never run is refused.
 
+Every run is a new job with the key `{id}-{ULID}`: the schedule id and a new lowercase ULID, up
+to 282 characters (the limit of 1 to 255 is for a key the client sets).
+
+The runs missed while irisqo was down are not made up: the waiting run starts once, late, and the
+next one is the first time of the rule after it.
+
 `PUT /api/v1/schedules/{id}` takes the same body: the path `id` is the `key`, and `cron` or
 `interval` is required. An invalid id is the error of `id`.
 

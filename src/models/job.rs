@@ -24,7 +24,7 @@ pub struct JobRow {
     pub body: Option<Vec<u8>>,
     pub schedule_id: Option<String>,
     pub key: Option<String>,
-    /// The job that made this one: a job with a parent is a callback.
+    /// The job this one derives from; only callbacks have one today.
     #[serde(skip_serializing_if = "Option::is_none")]
     // not in what the claim returns: the runner does not need it
     #[sqlx(default)]

@@ -91,6 +91,8 @@ pub async fn drop_schema(pool: &Pool<Postgres>, schema: &str) {
 /// in it, under the session lock of sqlx: a transaction pooler breaks it (see `docs/migrations.md`).
 pub async fn migrate_schema(pool: &Pool<Postgres>, db: &DbOptions) {
     let mut migrator = MIGRATOR;
+    // migrations only add: an older binary starts on a newer schema
+    migrator.set_ignore_missing(true);
     if db.create_schema {
         // valid (`Options::validate`), quoted all the same: sqlx inserts it as it is
         migrator.create_schema(format!("\"{}\"", db.schema));

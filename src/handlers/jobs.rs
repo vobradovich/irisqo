@@ -59,7 +59,7 @@ pub(crate) async fn create(
 #[derive(serde::Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub(crate) struct JobsFilter {
-    /// The job whose callbacks are listed.
+    /// The job whose children are listed (callbacks today).
     parent_id: i64,
     /// The id of the last job of the previous page: the page starts after it.
     after: Option<i64>,
@@ -68,7 +68,7 @@ pub(crate) struct JobsFilter {
     limit: Option<i64>,
 }
 
-/// The callbacks of a job (`parent_id`), oldest first, the jobs as `GET /jobs/{id}` gives them.
+/// The children of a job (`parent_id`; callbacks today), oldest first, as `GET /jobs/{id}` gives them.
 /// A page with fewer jobs than `limit` is the last one; otherwise the next page is the one
 /// `after` the last job of this one.
 #[utoipa::path(
@@ -77,7 +77,7 @@ pub(crate) struct JobsFilter {
     operation_id = "list_jobs",
     tag = "jobs",
     params(JobsFilter),
-    responses((status = 200, description = "The callbacks of the job", body = Vec<JobRow>))
+    responses((status = 200, description = "The children of the job", body = Vec<JobRow>))
 )]
 pub(crate) async fn list(
     State(state): State<Arc<AppState>>,

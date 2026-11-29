@@ -3,6 +3,8 @@
 How irisqo limits how many jobs of one key run at once and how fast they start. Tables and SQL:
 [`sql.md`](sql.md); job fields: [`json-v1.md`](json-v1.md).
 
+> **Beta.** Flow control is new: its design and logic may change in a later release.
+
 ## Flows
 
 A **flow** is a key on a job, `flow_key`. It limits concurrency and start rate; it **promises no order**.

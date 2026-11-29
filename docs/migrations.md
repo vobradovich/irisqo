@@ -39,7 +39,8 @@ IRISQO_DB_URL=postgres://user:pass@pooler/db irisqo --db-schema irisqo --no-migr
 2. `CREATE SCHEMA IF NOT EXISTS`, unless `--no-create-schema`.
 3. Creates `_sqlx_migrations` when missing.
 4. Fails if a recorded migration differs from the binary's (`… was previously applied but has been
-   modified`) or is missing in it (`… was previously applied but is missing in the resolved migrations`).
+   modified`). One the binary does not have is skipped: a newer version applied it ([Versions and
+   rollback](#versions-and-rollback)).
 5. Applies each new migration in its own transaction; one that fails rolls back and stops the run.
 6. Releases the lock.
 
@@ -54,9 +55,12 @@ SELECT version, description, installed_on, success FROM irisqo._sqlx_migrations 
 The migrations only go forward: a new version adds migrations and never changes old ones (until the
 first release, `0001_init.sql` is still edited in place).
 
-An older version that starts with migrations on a newer database stops at once (step 4). Start it with
-`--no-migrate`: it works if the newer migrations kept the schema compatible, otherwise restore a backup
-taken before the upgrade.
+An older version on a newer database skips the migrations it does not know and starts, so an old pod
+restarted during a rollout, or a rollback to the previous image, works. It runs if the newer migrations
+kept the schema compatible, otherwise restore a backup taken before the upgrade.
+
+So the migrations only add: nothing is dropped or renamed in the release that stops using it. One release
+adds the new column, table or function and uses both, the next one drops the old.
 
 ## Privileges
 
@@ -167,7 +171,6 @@ declared as `development`. It never drops `public` and is refused with `--no-cre
 | The start or `migrations run` hangs | another run holds the lock, or a lock stays behind in a `transaction` pool | wait, or [release it](#not-through-a-transaction-pool) |
 | `permission denied for database` | the role may not create schemas | [`--no-create-schema`](#privileges) |
 | `… has been modified` | migrated by a build with another version of that migration | development: `--recreate`; otherwise the binary of the same release |
-| `… is missing in the resolved migrations` | an older version on a newer database | the newer version, or [`--no-migrate`](#versions-and-rollback) |
 | `relation "jobs" does not exist` | a pooler dropped `options` | [Connection poolers](#connection-poolers) |
 | `prepared statement "sqlx_s_1" already exists` (or `does not exist`) | a `transaction` pool without named prepared statements | turn them on, [Connection poolers](#connection-poolers) |
 | `duplicate key value violates unique constraint` when several instances start | migrations through a pooler that drops the lock (Odyssey, Supavisor) | restart them; run the migrations as a deploy step |

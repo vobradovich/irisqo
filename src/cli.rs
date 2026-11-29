@@ -15,6 +15,8 @@ use crate::models::{
 xflags::xflags! {
     /// Queue of asynchronous HTTP requests with delays, retries and schedules.
     cmd irisqo {
+        /// Prints the version and exits.
+        optional -V,--version
         /// Runs the API, the UI, the workers and the scheduler. The command when none is given.
         default cmd serve {
         /// API Port number. Default: 8102
@@ -143,6 +145,10 @@ impl Command {
     pub fn load() -> Command {
         dotenv().ok();
         let cli = Irisqo::from_env_or_exit();
+        if cli.version {
+            println!("irisqo {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
         let var = |name: &str| std::env::var(name).ok();
         let loaded = match cli.subcommand {
             IrisqoCmd::Serve(mut serve) => serve
@@ -612,5 +618,13 @@ mod tests {
             IrisqoCmd::Openapi(_)
         ));
         assert!(parse(&["openapi", "--db-url", "postgres://x"]).is_err());
+    }
+
+    #[test]
+    fn version_is_a_flag_of_its_own() {
+        let parse = |args: &[&str]| Irisqo::from_vec(args.iter().map(Into::into).collect());
+        assert!(parse(&["--version"]).expect("args").version);
+        assert!(parse(&["-V"]).expect("args").version);
+        assert!(!parse(&[]).expect("args").version);
     }
 }

@@ -107,9 +107,9 @@ async fn serve(options: Options) {
     if let Err(err) = killed.map_err(irisqo::models::Error::from).flatten() {
         tracing::error!("db::instances::kill error {:?}", err);
     }
+    tracing::info!("shutdown");
     // Flush the spans, metrics and logs still in the batches
     telemetry.shutdown();
-    eprintln!("->> SHUTDOWN")
 }
 
 /// Serves what the roles of the instance serve (the probes always) until shutdown.

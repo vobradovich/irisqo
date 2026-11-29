@@ -1,5 +1,5 @@
 //! Postgres over TLS: `sslmode=require` and `verify-full` against a container with a certificate
-//! of a private CA. Needs `podman` or `docker` (the test is skipped without), the image
+//! of a private CA. Needs a running `docker` or `podman` (the test is skipped without), the image
 //! `postgres:16` and a free local port.
 
 use std::{
@@ -28,10 +28,11 @@ impl Drop for Container {
     }
 }
 
+/// `info`, not `--version`: a stopped podman machine still has a version.
 fn engine() -> Option<&'static str> {
-    ["podman", "docker"].into_iter().find(|e| {
+    ["docker", "podman"].into_iter().find(|e| {
         Command::new(e)
-            .arg("--version")
+            .arg("info")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -42,7 +43,7 @@ fn engine() -> Option<&'static str> {
 #[tokio::test]
 async fn postgres_over_tls_with_a_private_ca() {
     let Some(engine) = engine() else {
-        eprintln!("skipped: neither podman nor docker");
+        eprintln!("skipped: no running docker or podman");
         return;
     };
 

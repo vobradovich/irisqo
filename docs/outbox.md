@@ -126,7 +126,7 @@ CREATE SCHEMA irisqo AUTHORIZATION irisqo;
 GRANT USAGE ON SCHEMA irisqo TO shop;
 GRANT SELECT, INSERT ON irisqo.jobs TO shop;
 GRANT INSERT ON irisqo.enqueued, irisqo.waiting, irisqo.scheduled, irisqo.history TO shop;
-GRANT USAGE ON ALL SEQUENCES IN SCHEMA irisqo TO shop;  -- the defaults of the ids
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA irisqo TO shop;  -- history_seq, the default of history.seq
 ```
 
 The migrations grant nothing ([Privileges](migrations.md#privileges)): check the grants after an upgrade.

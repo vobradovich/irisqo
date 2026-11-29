@@ -103,12 +103,12 @@ impl Options {
             .collect()
     }
 
-    /// Size of the service pool: what the services of the roles hold at most, plus 2 spare.
+    /// Size of the service pool: what the services of the roles and the promoter hold at most, plus 1 spare.
     #[must_use]
     pub fn service_connections(&self) -> u32 {
+        let roles = self.effective_roles();
         // every role is spelled out: a new one cannot be left out of the pool
-        let services: u32 = self
-            .effective_roles()
+        let services: u32 = roles
             .iter()
             .map(|role| match role {
                 Role::Worker => 2,    // claim, completer
@@ -117,8 +117,10 @@ impl Options {
                 Role::Api | Role::Ui => 0,
             })
             .sum();
-        // heartbeat 1, spare 2
-        services + 1 + 2
+        // the promoter, a task of the processes that make its keys (`services::run`)
+        let promoter = u32::from(roles.contains(Role::Worker) || roles.serves_clients());
+        // heartbeat 1, spare 1 (the `/ready` probe)
+        services + promoter + 1 + 1
     }
 
     /// Size of the HTTP pool: what `db.connections` leaves after the services, 0 when nothing.
@@ -595,11 +597,11 @@ fn the_service_pool_is_sized_by_the_roles() {
         options.roles = roles.parse().expect("roles");
         options.service_connections()
     };
-    // heartbeat 1 and spare 2 always
+    // heartbeat 1 and spare 1 always, the promoter 1 with worker, api or ui
     assert_eq!(services("api,ui"), 3);
     assert_eq!(services("worker"), 5);
-    assert_eq!(services("scheduler"), 5);
-    assert_eq!(services("retention"), 4);
+    assert_eq!(services("scheduler"), 4);
+    assert_eq!(services("retention"), 3);
     assert_eq!(services("api,ui,worker,scheduler,retention"), 8);
     let mut options = Options::new("postgres://localhost/irisqo");
     options.db.connections = 32;

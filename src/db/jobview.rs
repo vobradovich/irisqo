@@ -199,7 +199,7 @@ pub struct JobView {
     #[sqlx(json)]
     pub meta: JobMeta,
     pub schedule_id: Option<String>,
-    /// The job that made this one: a job with a parent is a callback.
+    /// The job this one derives from; only callbacks have one today.
     pub parent_id: Option<i64>,
     pub key: Option<String>,
     pub created_at: DateTime<Utc>,
