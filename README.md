@@ -320,7 +320,7 @@ IRISQO_DB_URL=postgres://user:pass@localhost/irisqo cargo run --release -- --hel
 | `--port` | 8102 | API port |
 | `--workers` | 16 | worker tasks; each holds and runs up to `--prefetch` jobs at once |
 | `--db-url` | — | Postgres URL, `postgres://user:pass@host/db`; better `IRISQO_DB_URL`: a flag shows in `ps`. Required |
-| `--db-connections` | 32 | pool size per instance, keep the sum over instances below Postgres `max_connections` |
+| `--db-connections` | 32 | connections per instance, keep the sum over instances below Postgres `max_connections`. The background services take 3 + worker 2 + scheduler 2 + retention 1 of them (8 with every role), API and UI the rest |
 | `--db-schema` | irisqo | Postgres schema of the tables and functions, created when missing; `IRISQO_DB_SCHEMA` |
 | `--interval` | 200 | ms before the first re-poll of an empty queue; the pause doubles with each empty poll and starts over when a claim finds jobs |
 | `--max-interval` | 1000 | ms, longest pause between polls of an empty queue |
@@ -420,8 +420,8 @@ Jobs continue the trace of the request that created them (W3C `traceparent`/`tra
 | `http.server.request.duration` | histogram, s | `http.request.method`, `http.route`, `http.response.status_code` |
 | `http.server.active_requests` | up-down counter | `http.request.method` |
 | `http.client.request.duration` | histogram, s | `http.request.method`, `server.address`, `server.port`, `http.response.status_code`, `error.type` |
-| `db.client.connection.count` | gauge | `db.client.connection.state` (`idle`, `used`) |
-| `db.client.connection.max` | gauge | |
+| `db.client.connection.count` | gauge | `db.client.connection.pool.name` (`http`, `services`), `db.client.connection.state` (`idle`, `used`) |
+| `db.client.connection.max` | gauge | `db.client.connection.pool.name` |
 | `irisqo.jobs.created` | counter | `job.type` (`immediate`, `delayed`, `scheduled`) |
 | `irisqo.job.attempt.duration` | histogram, s | `job.outcome` (`completed`, `failed`, `retry`) |
 | `irisqo.job.queue.duration` | histogram, s | `job.flow` (`none`, `declared`, `undeclared`): from due to claimed |

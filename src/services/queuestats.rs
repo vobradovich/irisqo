@@ -27,7 +27,7 @@ pub async fn run(app_state: &AppState) {
 }
 
 pub async fn record(app_state: &AppState) {
-    let Ok(stats) = db::stats::queue_stats(&app_state.pool)
+    let Ok(stats) = db::stats::queue_stats(&app_state.service_pool)
         .await
         .inspect_err(|err| {
             error!(

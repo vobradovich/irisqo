@@ -229,7 +229,7 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
     if !retries.is_empty() {
         let total = retries.len() as u64;
         _ = write_with_retry(write_pauses(), || {
-            db::jobqueue::retry_many(&app_state.pool, instance_id, &retries)
+            db::jobqueue::retry_many(&app_state.service_pool, instance_id, &retries)
         })
         .await
         .inspect(|&affected| {
@@ -242,7 +242,7 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
     if !plain.is_empty() {
         let total = plain.len() as u64;
         _ = write_with_retry(write_pauses(), || {
-            results::processed_many(&app_state.pool, plain.iter().map(Completion::row), instance_id)
+            results::processed_many(&app_state.service_pool, plain.iter().map(Completion::row), instance_id)
         })
         .await
             .inspect(|&affected| {
@@ -546,7 +546,7 @@ async fn processed_scheduled(app_state: &AppState, completion: &Completion) -> R
     let job_id = entry.id;
     let next_at = schedule_next_at(app_state, schedule_id.as_deref()).await?;
     // Result and next schedule run are written atomically
-    let mut tx = app_state.pool.begin().await?;
+    let mut tx = app_state.service_pool.begin().await?;
     let affected =
         results::processed(&mut *tx, entry, instance_id, result, callback.as_deref()).await?;
     if affected == 0 {
@@ -580,7 +580,8 @@ async fn schedule_next_at(
     let Some(schedule_id) = schedule_id else {
         return Ok(None);
     };
-    let Some(row) = features::schedules::get_by_id(&app_state.pool, schedule_id).await? else {
+    let Some(row) = features::schedules::get_by_id(&app_state.service_pool, schedule_id).await?
+    else {
         return Ok(None);
     };
     let Ok(schedule) = JobSchedule::from_row(&row.rule, &row.tz, row.until).inspect_err(|err| {

@@ -39,7 +39,7 @@ impl SchedulerService {
     /// One pass; every step runs (and logs its error) on its own.
     pub async fn tick(&self) {
         let instance_id = &self.app_state.instance_id;
-        let pool = &self.app_state.pool;
+        let pool = &self.app_state.service_pool;
         trace!({ instance_id }, "tick");
         _ = db::instances::kill_expired(pool, INSTANCE_EXPIRE, instance_id)
             .await
@@ -71,7 +71,7 @@ impl SchedulerService {
         let limit = i32::from(state.options.scheduler.prefetch.max(1));
         let total = drain_batches(state, "enqueue_scheduled", limit, None, || async move {
             // each batch is committed on its own: its jobs are claimable before the next one
-            db::jobqueue::enqueue_scheduled(&state.pool, &state.instance_id, limit)
+            db::jobqueue::enqueue_scheduled(&state.service_pool, &state.instance_id, limit)
                 .await
                 .inspect(|&queued| {
                     if queued > 0 {

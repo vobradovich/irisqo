@@ -103,6 +103,32 @@ impl Options {
             .collect()
     }
 
+    /// Size of the service pool: what the services of the roles hold at most, plus 2 spare.
+    #[must_use]
+    pub fn service_connections(&self) -> u32 {
+        // every role is spelled out: a new one cannot be left out of the pool
+        let services: u32 = self
+            .effective_roles()
+            .iter()
+            .map(|role| match role {
+                Role::Worker => 2,    // claim, completer
+                Role::Scheduler => 2, // scheduler, queuestats
+                Role::Retention => 1,
+                Role::Api | Role::Ui => 0,
+            })
+            .sum();
+        // heartbeat 1, spare 2
+        services + 1 + 2
+    }
+
+    /// Size of the HTTP pool: what `db.connections` leaves after the services, 0 when nothing.
+    #[must_use]
+    pub fn http_connections(&self) -> u32 {
+        self.db
+            .connections
+            .saturating_sub(self.service_connections())
+    }
+
     /// The first setting that cannot work.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.effective_roles().is_empty() {
@@ -114,8 +140,11 @@ impl Options {
             return Err(ConfigError::new("the database URL is empty"));
         }
         check_schema(&self.db.schema)?;
-        if self.db.connections == 0 {
-            return Err(ConfigError::new("db.connections must be at least 1"));
+        if self.http_connections() == 0 {
+            let services = self.service_connections();
+            return Err(ConfigError::new(format!(
+                "db.connections must be above {services}: the services of the roles take {services}, HTTP needs at least 1"
+            )));
         }
         if self.worker.workers == 0 {
             return Err(ConfigError::new("worker.workers must be at least 1"));
@@ -490,6 +519,7 @@ fn a_setting_that_cannot_work_is_named() {
     assert!(bad(|o| o.db.url.clear()).contains("database URL"));
     assert!(bad(|o| o.db.schema = "Public".into()).contains("schema"));
     assert!(bad(|o| o.db.connections = 0).contains("db.connections"));
+    assert!(bad(|o| o.db.connections = 8).contains("above 8"));
     assert!(bad(|o| o.worker.workers = 0).contains("worker.workers"));
     assert!(bad(|o| o.worker.timeout = o.worker.max_timeout + 1).contains("max_timeout"));
     assert!(bad(|o| o.trace_url = Some("http://t/".into())).contains("{trace_id}"));
@@ -543,6 +573,24 @@ fn retention_runs_only_with_a_retention_time() {
     options.roles = "retention".parse().expect("roles");
     let err = options.validate().expect_err("nothing to run");
     assert!(err.to_string().contains("no role"), "{err}");
+}
+
+#[test]
+fn the_service_pool_is_sized_by_the_roles() {
+    let services = |roles: &str| {
+        let mut options = Options::new("postgres://localhost/irisqo");
+        options.roles = roles.parse().expect("roles");
+        options.service_connections()
+    };
+    // heartbeat 1 and spare 2 always
+    assert_eq!(services("api,ui"), 3);
+    assert_eq!(services("worker"), 5);
+    assert_eq!(services("scheduler"), 5);
+    assert_eq!(services("retention"), 4);
+    assert_eq!(services("api,ui,worker,scheduler,retention"), 8);
+    let mut options = Options::new("postgres://localhost/irisqo");
+    options.db.connections = 32;
+    assert_eq!(options.http_connections(), 24);
 }
 
 #[test]

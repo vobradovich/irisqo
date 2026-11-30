@@ -152,6 +152,7 @@ async fn postgres_over_tls_with_a_private_ca() {
             "localhost",
             &format!("sslmode=verify-full&sslrootcert={ca_path}"),
         )),
+        1,
         "tls-test",
     )
     .await;

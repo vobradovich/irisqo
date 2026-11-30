@@ -90,8 +90,6 @@ xflags::xflags! {
                 /// Postgres connection URL, postgres://user:pass@host/db (better set by IRISQO_DB_URL: a flag
                 /// shows in ps). Required.
                 optional --db-url url: String
-                /// Max db connections. Default: 32
-                optional --db-connections n: u32
                 /// Postgres schema of the tables and functions, created when missing. Default: irisqo
                 optional --db-schema name: String
                 /// The schema exists: do not create it (a role without CREATE on the database).
@@ -300,7 +298,6 @@ impl Run {
     /// Fills the options not given on the command line from `var("IRISQO_<OPTION>")`.
     pub fn fill_from(&mut self, var: impl Fn(&str) -> Option<String>) -> Result<(), String> {
         take(&mut self.db_url, "IRISQO_DB_URL", &var)?;
-        take(&mut self.db_connections, "IRISQO_DB_CONNECTIONS", &var)?;
         take(&mut self.db_schema, "IRISQO_DB_SCHEMA", &var)?;
         take(&mut self.env, "IRISQO_ENV", &var)?;
         Ok(())
@@ -311,7 +308,6 @@ impl Run {
     pub fn into_command(self) -> Result<Command, String> {
         let url = self.db_url.ok_or("--db-url or IRISQO_DB_URL must be set")?;
         let mut options = Options::new(url);
-        options.db.connections = self.db_connections.unwrap_or(options.db.connections);
         options.db.schema = self.db_schema.unwrap_or(options.db.schema);
         options.db.create_schema = !self.no_create_schema;
         options.environment = self.env.unwrap_or(options.environment);

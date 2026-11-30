@@ -74,7 +74,11 @@ pub struct AppState {
     /// What the instance was started with; it does not change.
     pub options: Options,
     pub instance_id: String,
+    /// API, UI and probes: whatever `db.connections` leaves to them.
     pub pool: Pool<Postgres>,
+    /// Background services (heartbeat, worker, scheduler, retention): sized by
+    /// [`Options::service_connections`], so that HTTP cannot starve them.
+    pub service_pool: Pool<Postgres>,
     pub client: Client<HttpsConnector<HttpConnector<GuardedResolver>>, Full<Bytes>>,
     /// The addresses a job may call, from `options.environment` and `options.allow_targets`;
     /// the resolver of `client` holds the same policy.
@@ -96,22 +100,39 @@ impl AppState {
     pub async fn new(options: Options) -> Arc<AppState> {
         options.validate().expect("invalid options");
         let instance_id = new_instance_id();
-        let pool = setup::connect(&options.db, &instance_id).await;
+        let pool = setup::connect(&options.db, options.http_connections(), &instance_id).await;
         // with --no-migrate the schema and the migrations are `irisqo migrations run`'s job
         if !options.no_migrate {
             setup::migrate_schema(&pool, &options.db).await;
         }
         warn_on_clock_skew(&pool).await;
+        let service_pool =
+            setup::connect(&options.db, options.service_connections(), &instance_id).await;
 
-        Self::with_pool(pool, instance_id, options)
+        Self::with_pools(pool, service_pool, instance_id, options)
     }
 
-    /// Builds the state on top of an already connected (and migrated) pool.
+    /// Builds the state on top of an already connected (and migrated) pool, shared by HTTP and
+    /// the services.
     ///
     /// # Panics
     /// On options that [`Options::validate`] refuses.
     #[must_use]
     pub fn with_pool(pool: Pool<Postgres>, instance_id: String, options: Options) -> Arc<AppState> {
+        Self::with_pools(pool.clone(), pool, instance_id, options)
+    }
+
+    /// Builds the state on top of already connected (and migrated) pools.
+    ///
+    /// # Panics
+    /// On options that [`Options::validate`] refuses.
+    #[must_use]
+    pub fn with_pools(
+        pool: Pool<Postgres>,
+        service_pool: Pool<Postgres>,
+        instance_id: String,
+        options: Options,
+    ) -> Arc<AppState> {
         options.validate().expect("invalid options");
         let targets = Arc::new(TargetPolicy::new(
             options.environment,
@@ -125,6 +146,7 @@ impl AppState {
             options,
             instance_id,
             pool,
+            service_pool,
             client: Client::builder(TokioExecutor::new()).build::<_, Full<Bytes>>(https),
             targets,
             shutdown_token: CancellationToken::new(),
