@@ -243,8 +243,9 @@ at each claim by the class of the flow.
 
 ### enqueue_v1
 
-`enqueue_v1(job jsonb) RETURNS bigint`: enqueues inside the caller's transaction (embedded mode) and returns the
-job id. `job` is a JSON object, the same fields as `POST /api/v1/jobs` but the schedule (`cron`, `interval`, `tz`, `until`).
+`enqueue_v1(job jsonb) RETURNS bigint`: enqueues inside the caller's transaction (the outbox,
+[`outbox.md`](outbox.md)) and returns the job id. `job` is a JSON object, the same fields as `POST /api/v1/jobs`
+but the schedule (`cron`, `interval`, `tz`, `until`).
 A field that is not known is refused, of the job, its callback or a retry policy: a typo is an error,
 not a default.
 

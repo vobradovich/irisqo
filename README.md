@@ -17,6 +17,7 @@ calling <strong>your</strong> services.</p>
 
 <p align="center"><strong>
   <a href="#quick-start">Quick start</a> ·
+  <a href="#outbox-embedded-mode">Outbox</a> ·
   <a href="#features">Features</a> ·
   <a href="#api">API</a> ·
   <a href="#ui">UI</a> ·
@@ -69,6 +70,21 @@ docker run -p 127.0.0.1:8102:8102 -e IRISQO_DB_URL=postgres://user:pass@host/iri
 
 The first start creates the schema. On a small builder (a 2 GiB VM) add `--build-arg CARGO_BUILD_JOBS=2`.
 
+### Outbox (embedded mode)
+
+irisqo in the service's own database is a ready transactional outbox for HTTP: the transaction that changes
+the order also queues the request, and irisqo delivers it, at least once.
+
+```sql
+BEGIN;
+INSERT INTO orders (id, item) VALUES (42, 'book');
+SELECT irisqo.enqueue_v1('{"url": "https://billing.internal/orders/42", "key": "order-42"}');
+COMMIT;  -- a ROLLBACK takes the job with it
+```
+
+What it gives and what it does not (order), the rights, sidecar or deployment: [docs/outbox.md](docs/outbox.md).
+Runnable with `docker compose up`: [examples/outbox](examples/outbox/docker-compose.yml).
+
 ### Design
 
 - Postgres Backend: 14–18
@@ -86,7 +102,7 @@ The first start creates the schema. On a small builder (a 2 GiB VM) add `--build
 - [x] Schedules: interval and cron, time zones, `until`; declared by `PUT /api/v1/schedules/{id}`, or by a job with `cron` or `interval` (`POST /api/v1/jobs`, `/to/`), whose `key` is the id
 - [x] Proxy enqueue via `/to/{url}`, idempotency with `_key`
 - [x] Jobs and schedules API (cancel, retry); a job as JSON (`POST /api/v1/jobs`), described by OpenAPI (`/api/v1/openapi.json`)
-- [x] Transactional enqueue: `enqueue_v1(job jsonb)` in the service transaction ([docs/sql.md](docs/sql.md))
+- [x] A transactional outbox (embedded mode): `enqueue_v1(job jsonb)` in the service transaction, irisqo in the service database ([docs/outbox.md](docs/outbox.md))
 - [x] Flow keys: per-key concurrency, rate, pause; undeclared keys default to 1; no order guarantee; `PUT /api/v1/flows/{id}`, Flows UI
 - [x] Server-rendered UI (htmx, Pico CSS, no CDN)
 - [x] OpenTelemetry (traces, metrics, logs over OTLP), Prometheus `/metrics`
@@ -109,6 +125,7 @@ The first start creates the schema. On a small builder (a 2 GiB VM) add `--build
 
 - [JSON v1](docs/json-v1.md): the job, its retry, callback and schedule
 - [SQL](docs/sql.md): the schema and transactional enqueue (`enqueue_v1`)
+- [Outbox](docs/outbox.md): a transactional outbox in the service database (embedded mode); what it gives, order, rights, sidecar or deployment
 - [Callbacks](docs/callbacks.md): `webhook` and `relay`, signatures, delivery
 - [Flow control v1](docs/flow-control-v1.md): flows, concurrency and rate
 - [Migrations](docs/migrations.md): runs, privileges, poolers
