@@ -1,0 +1,75 @@
+# irisqo as an outbox (docs/outbox.md): the schema irisqo lives in the service's database, the service
+# enqueues with enqueue_v1 in its own transaction, irisqo only runs the jobs.
+#
+#   docker compose up -d                # or podman compose; the first build takes a few minutes
+#   docker compose logs receiver        # one request: order 1; order 2 was rolled back with its job
+#   docker compose exec postgres psql -U postgres -d shop -c 'SELECT id, status FROM irisqo.processed'
+#   open http://localhost:8102/ui
+#   docker compose down -v
+services:
+  postgres:  # the service's database
+    image: postgres:18
+    environment:
+      POSTGRES_PASSWORD: shop
+      POSTGRES_DB: shop
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d shop"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:  # the deploy step: creates the schema irisqo and exits
+    build: ../..
+    command: [migrations, run]
+    environment:
+      IRISQO_DB_URL: postgres://postgres:shop@postgres/shop
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  service:  # stands for the service: psql runs two transactions, one commits, one rolls back
+    image: postgres:18
+    command: [psql, -v, ON_ERROR_STOP=1, -f, /service.sql]
+    environment:
+      PGHOST: postgres
+      PGUSER: postgres
+      PGPASSWORD: shop
+      PGDATABASE: shop
+    volumes:
+      - ./service.sql:/service.sql:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  irisqo:  # runs the jobs: a sidecar or a deployment of its own
+    build: ../..
+    command: [--roles, "worker,scheduler,retention", --no-migrate]
+    environment:
+      IRISQO_DB_URL: postgres://postgres:shop@postgres/shop
+      IRISQO_ALLOW_TARGETS: 172.30.42.10  # the receiver: private addresses are refused otherwise
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  ui:  # the UI of the queue, on this host only (no --api-token)
+    build: ../..
+    command: [--roles, ui, --no-migrate]
+    environment:
+      IRISQO_DB_URL: postgres://postgres:shop@postgres/shop
+    ports:
+      - "127.0.0.1:8102:8102"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  receiver:  # the service's endpoint the job calls; a stock echo server that logs every request
+    image: mendhak/http-https-echo:39
+    networks:
+      default:
+        ipv4_address: 172.30.42.10
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.42.0/24
