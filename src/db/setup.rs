@@ -14,8 +14,8 @@ use crate::models::DbOptions;
 /// add its schema.
 const MIGRATOR: Migrator = sqlx::migrate!("./sql/migrations");
 
-/// A pool whose connections see the tables of the schema first.
-pub async fn connect(db: &DbOptions, app_name: &str) -> Pool<Postgres> {
+/// A pool of `connections` whose connections see the tables of the schema first.
+pub async fn connect(db: &DbOptions, connections: u32, app_name: &str) -> Pool<Postgres> {
     let conn = PgConnectOptions::from_str(&db.url)
         .expect("Unable to parse the database URL")
         .application_name(app_name)
@@ -24,7 +24,7 @@ pub async fn connect(db: &DbOptions, app_name: &str) -> Pool<Postgres> {
         // PgBouncer refuses it, and since Postgres 12 the default (1) is exact already
         .extra_float_digits(None);
     PgPoolOptions::new()
-        .max_connections(db.connections)
+        .max_connections(connections)
         .acquire_timeout(Duration::from_secs(10))
         .after_connect(|conn, _meta| Box::pin(refuse_read_only(conn)))
         .connect_with(conn)

@@ -177,6 +177,43 @@ async fn a_read_only_session_is_refused(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// HTTP cannot starve the services: with the HTTP pool taken the heartbeat still beats.
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn the_services_have_their_own_pool(pool: PgPool) -> anyhow::Result<()> {
+    let url = common::database_url(&pool);
+    let args = [
+        "--env",
+        "development",
+        "--db-url",
+        url.as_str(),
+        "--db-connections",
+        "9",
+    ];
+    let options = irisqo::cli::options_from_args(args.map(Into::into).to_vec())
+        .map_err(anyhow::Error::msg)?;
+    let state = irisqo::models::AppState::new(options).await;
+    assert_eq!(state.pool.options().get_max_connections(), 1);
+    assert_eq!(state.service_pool.options().get_max_connections(), 8);
+
+    let _taken = state.pool.acquire().await?;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let beat = tokio::spawn({
+        let (state, stop) = (Arc::clone(&state), stop.clone());
+        async move { irisqo::services::heartbeat::run(&state, stop).await }
+    });
+    // well below the 10 s an acquire from the taken HTTP pool would wait
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.cancel();
+    beat.await?;
+
+    let seen: i64 = sqlx::query_scalar("SELECT count(*) FROM instances WHERE instance_id = $1")
+        .bind(&state.instance_id)
+        .fetch_one(&state.service_pool)
+        .await?;
+    assert_eq!(seen, 1, "the heartbeat wrote through the service pool");
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn scheduler_enqueues_every_due_job(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state(pool.clone());
@@ -1040,7 +1077,7 @@ async fn a_role_without_create_migrates_an_existing_schema(pool: PgPool) -> anyh
     let mut db = irisqo::models::DbOptions::new(url.to_string());
     db.schema = "given".to_owned();
 
-    let creating = setup::connect(&db, "test").await;
+    let creating = setup::connect(&db, 1, "test").await;
     let refused = tokio::spawn({
         let db = db.clone();
         async move { setup::migrate_schema(&creating, &db).await }
@@ -1055,7 +1092,7 @@ async fn a_role_without_create_migrates_an_existing_schema(pool: PgPool) -> anyh
     );
 
     db.create_schema = false;
-    let existing = setup::connect(&db, "test").await;
+    let existing = setup::connect(&db, 1, "test").await;
     setup::migrate_schema(&existing, &db).await;
     existing.close().await;
 

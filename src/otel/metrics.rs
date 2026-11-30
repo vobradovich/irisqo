@@ -145,35 +145,41 @@ pub fn metrics() -> &'static Metrics {
 }
 
 /// `db.client.connection.count` {db.client.connection.state: idle | used} and
-/// `db.client.connection.max` of the pool, observed at every export.
-pub fn register_pool_metrics(pool: &Pool<Postgres>) {
+/// `db.client.connection.max` of each pool by `db.client.connection.pool.name`, observed at every export.
+pub fn register_pool_metrics(observed: Vec<(&'static str, Pool<Postgres>)>) {
     let meter = global::meter("irisqo");
-    let observed = pool.clone();
+    let observed_max = observed.clone();
     meter
         .u64_observable_gauge("db.client.connection.count")
         .with_unit("{connection}")
         .with_description("Connections of the pool, by state")
         .with_callback(move |observer| {
-            let size = u64::from(observed.size());
-            let idle = u64::try_from(observed.num_idle()).unwrap_or(u64::MAX);
-            observer.observe(idle, &[pool_attr(), state_attr("idle")]);
-            observer.observe(
-                size.saturating_sub(idle),
-                &[pool_attr(), state_attr("used")],
-            );
+            for (name, pool) in &observed {
+                let size = u64::from(pool.size());
+                let idle = u64::try_from(pool.num_idle()).unwrap_or(u64::MAX);
+                observer.observe(idle, &[pool_attr(name), state_attr("idle")]);
+                observer.observe(
+                    size.saturating_sub(idle),
+                    &[pool_attr(name), state_attr("used")],
+                );
+            }
         })
         .build();
-    let max = u64::from(pool.options().get_max_connections());
     meter
         .u64_observable_gauge("db.client.connection.max")
         .with_unit("{connection}")
         .with_description("Max connections of the pool")
-        .with_callback(move |observer| observer.observe(max, &[pool_attr()]))
+        .with_callback(move |observer| {
+            for (name, pool) in &observed_max {
+                let max = u64::from(pool.options().get_max_connections());
+                observer.observe(max, &[pool_attr(name)]);
+            }
+        })
         .build();
 }
 
-fn pool_attr() -> KeyValue {
-    KeyValue::new("db.client.connection.pool.name", "irisqo")
+fn pool_attr(name: &'static str) -> KeyValue {
+    KeyValue::new("db.client.connection.pool.name", name)
 }
 
 fn state_attr(state: &'static str) -> KeyValue {

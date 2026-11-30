@@ -45,7 +45,7 @@ async fn main() {
 /// `irisqo migrations run`: creates the schema (dropping it first with `--recreate`) and runs the migrations.
 async fn migrate(db: &DbOptions, recreate: bool) {
     let schema = db.schema.as_str();
-    let pool = setup::connect(db, "irisqo migrations run").await;
+    let pool = setup::connect(db, 1, "irisqo migrations run").await;
     if recreate {
         tracing::warn!(schema, "--recreate: dropping the schema with all its data");
         setup::drop_schema(&pool, schema).await;
@@ -77,7 +77,10 @@ async fn serve(options: Options) {
             "no --signing-key (IRISQO_SIGNING_KEY): webhooks go unsigned, and Standard Webhooks libraries refuse them"
         );
     }
-    otel::metrics::register_pool_metrics(&state.pool);
+    otel::metrics::register_pool_metrics(vec![
+        ("http", state.pool.clone()),
+        ("services", state.service_pool.clone()),
+    ]);
     // The heartbeat outlives the other services: it stops only once the workers are done.
     let heartbeat_stop = CancellationToken::new();
     let heartbeat = tokio::spawn({
@@ -98,7 +101,7 @@ async fn serve(options: Options) {
     // All workers have finished their jobs: release whatever is still locked by this instance.
     let killed = time::timeout(
         KILL_TIMEOUT,
-        db::instances::kill(&state.pool, &state.instance_id),
+        db::instances::kill(&state.service_pool, &state.instance_id),
     )
     .await;
     if let Err(err) = killed.map_err(irisqo::models::Error::from).flatten() {

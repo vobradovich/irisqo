@@ -27,7 +27,6 @@ IRISQO_DB_URL=postgres://user:pass@pooler/db irisqo --db-schema irisqo --no-migr
 | Option | Default | |
 |---|---|---|
 | `--db-url` | — | required; better `IRISQO_DB_URL`, a flag shows in `ps` |
-| `--db-connections` | 32 | pool size; the migrations use one connection |
 | `--db-schema` | irisqo | the schema to create and migrate |
 | `--no-create-schema` | — | the schema exists, see [Privileges](#privileges) |
 | `--recreate` | — | **drops the schema with all its data** first, see [Development](#development) |

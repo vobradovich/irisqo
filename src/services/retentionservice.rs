@@ -62,7 +62,7 @@ impl RetentionService {
     pub async fn purge(&self) {
         let state = &self.app_state;
         let instance_id = &state.instance_id;
-        let pool = &state.pool;
+        let pool = &state.service_pool;
         let retention = &state.options.retention;
         let mut counts = Vec::new();
         for (end, period) in [

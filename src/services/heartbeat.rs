@@ -18,7 +18,7 @@ pub async fn run(app_state: &AppState, stop: CancellationToken) {
     info!({ instance_id }, "start");
     let mut interval = time::interval(HEARTBEAT_INTERVAL);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-    let pool = &app_state.pool;
+    let pool = &app_state.service_pool;
     let roles = app_state.options.effective_roles().names();
     loop {
         select!(

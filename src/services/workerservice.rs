@@ -77,7 +77,7 @@ impl WorkerService {
 
         while !app_state.shutdown_token.is_cancelled() {
             let jobs = db::jobqueue::fetch_job_with_attempt(
-                &app_state.pool,
+                &app_state.service_pool,
                 instance_id,
                 i32::try_from(batch).unwrap_or(i32::MAX),
                 None,
@@ -152,11 +152,7 @@ async fn run_worker(
     info!({ instance_id, idx, per_worker }, "run_worker");
     let state: &AppState = app_state;
     let done_tx = &done_tx;
-    // Ends when the channel is closed and drained and all in-flight jobs are done.
-    // Each job sends its own result: a job waiting for room in the completer's channel must
-    // not stop the others. (`buffer_unordered` + an await in `for_each` stops polling them:
-    // a stopped job that holds a pool connection keeps it, the completer cannot get one to
-    // make room, and all of them wait until the completer's write gives up.)
+    // each job sends its own result: one waiting for the completer's channel must not stall the others
     rx.for_each_concurrent(per_worker, |entry| async move {
         // the completer outlives the workers: send fails only if it panicked
         _ = done_tx
