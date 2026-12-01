@@ -57,7 +57,8 @@ xflags::xflags! {
         optional --retention-failed period: Period
         /// PEM file with CA certificates to trust, besides the system store (SSL_CERT_FILE and
         /// SSL_CERT_DIR are honoured) when calling the targets. For Postgres use
-        /// `?sslmode=verify-full&sslrootcert=/path` in the URL. Default: none
+        /// `?sslmode=verify-full&sslrootcert=/path` in the URL. The default `rustls` build only.
+        /// Default: none
         optional --ca-file path: PathBuf
         /// UI link to a trace, `{trace_id}` is replaced. Default: none (the id is shown)
         optional --trace-url template: String
