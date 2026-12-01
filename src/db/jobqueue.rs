@@ -336,6 +336,7 @@ pub async fn fetch_job_with_attempt(
     prefetch: i32,
     shares: Option<ClaimShares>,
 ) -> Result<Vec<JobWithAttempt>, Error> {
+    // a new signature goes to `setup::require_schema` as well
     let sql = if shares.is_some() {
         "SELECT * FROM claim_v1($2, $1, $3, $4, $5)"
     } else {

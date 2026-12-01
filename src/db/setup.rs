@@ -7,8 +7,9 @@ use sqlx::{
     migrate::Migrator,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
+use tokio::time::{self, Instant};
 
-use crate::models::DbOptions;
+use crate::models::{DbOptions, Error};
 
 /// The migrations of `sql/migrations`, embedded in the binary; a const, so that each run can
 /// add its schema.
@@ -42,6 +43,38 @@ pub async fn refuse_read_only(conn: &mut PgConnection) -> Result<(), sqlx::Error
         return Err(sqlx::Error::Configuration("the server is read-only".into()));
     }
     Ok(())
+}
+
+/// Refuses a schema without `claim_v1` as `jobqueue::fetch_job_with_attempt` calls it: not migrated, or older.
+/// Not `_sqlx_migrations`: `migrations_sql` does not create it.
+pub async fn require_schema(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let migrated: bool = sqlx::query_scalar(
+        "SELECT to_regprocedure('claim_v1(text,integer,interval,integer,integer)') IS NOT NULL",
+    )
+    .fetch_one(conn)
+    .await?;
+    if !migrated {
+        return Err(sqlx::Error::Configuration(
+            "the schema has no claim_v1: run the migrations".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Runs `query` within `limit`, the wait for a connection included: a frozen server would hold it
+/// for ever. A timed-out connection is closed: sqlx would ping it back into the pool and hang.
+pub async fn bounded<T>(
+    pool: &Pool<Postgres>,
+    limit: Duration,
+    query: impl AsyncFnOnce(&mut PgConnection) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let deadline = Instant::now() + limit;
+    let mut conn = time::timeout_at(deadline, pool.acquire()).await??;
+    let res = time::timeout_at(deadline, query(&mut conn)).await;
+    if res.is_err() {
+        conn.close_on_drop();
+    }
+    res?
 }
 
 /// Drops the schema with everything in it. The caller checks the environment: this is for

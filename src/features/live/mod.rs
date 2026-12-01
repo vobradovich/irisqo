@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -9,7 +9,8 @@ use axum::{
 };
 use sqlx::{Pool, Postgres};
 
-use crate::models::{AppState, Error, Problem, Role};
+use crate::db::setup;
+use crate::models::{AppState, Error, Role};
 use crate::otel::prometheus;
 
 /// `/live`, `/ready` and `/metrics`: every instance serves them, whatever its roles.
@@ -62,14 +63,26 @@ async fn metrics() -> Response {
     }
 }
 
-async fn ready(State(state): State<Arc<AppState>>) -> Result<StatusCode, Problem> {
-    select_one(&state.pool).await?;
-    Ok(StatusCode::OK)
+/// Shorter than the pools' 10 s `acquire_timeout`.
+const READY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 200 when both pools reach a writable server with the current schema, else 503.
+async fn ready(State(state): State<Arc<AppState>>) -> StatusCode {
+    match tokio::try_join!(check(&state.pool), check(&state.service_pool)) {
+        Ok(_) => StatusCode::OK,
+        Err(err) => {
+            tracing::warn!("/ready: not ready: {err}");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
 }
 
-async fn select_one(pool: &Pool<Postgres>) -> Result<(), Error> {
-    _ = sqlx::query("SELECT 1").fetch_one(pool).await?;
-    Ok(())
+async fn check(pool: &Pool<Postgres>) -> Result<(), Error> {
+    setup::bounded(pool, READY_TIMEOUT, async |conn| {
+        setup::refuse_read_only(conn).await?;
+        Ok(setup::require_schema(conn).await?)
+    })
+    .await
 }
 
 #[cfg(test)]

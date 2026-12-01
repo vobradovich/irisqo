@@ -364,7 +364,8 @@ parts can be scaled apart:
 | `retention` | deletes the jobs older than `--retention` (`--retention-failed` for the failed ones), for up to 30 s a minute; with every period `0` it does not run |
 
 Every process, whatever its roles, serves `/live`, `/ready` and `/metrics` on `--port` and registers
-itself (the Instances page shows the roles it really runs).
+itself (the Instances page shows the roles it really runs). `/ready` is 503 while the database is
+read-only, unmigrated or silent for 2 s.
 
 ```bash
 irisqo                                   # all in one (the default)
