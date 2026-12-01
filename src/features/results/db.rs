@@ -1,6 +1,6 @@
 use crate::{
     features::results::job_result::JobResultRow,
-    models::{Error, JobCreate, JobEntry},
+    models::{Error, JobCreate},
 };
 use sqlx::{Pool, Postgres, types::Json};
 
@@ -9,7 +9,7 @@ use super::JobResult;
 pub async fn get_by_id(pool: &Pool<Postgres>, job_id: i64) -> Result<Option<JobResultRow>, Error> {
     // a cancelled job has no response: its result is derived, not stored
     const SQL: &str = "
-    SELECT id, coalesce(outcome, '{\"result\": \"cancelled\"}'::jsonb) AS meta, headers, body
+    SELECT id, attempt, coalesce(outcome, '{\"result\": \"cancelled\"}'::jsonb) AS meta, headers, body
     FROM processed
     WHERE id = $1 AND (outcome IS NOT NULL OR status = 'cancelled')";
     let job = sqlx::query_as::<_, JobResultRow>(SQL)
@@ -24,7 +24,7 @@ pub async fn get_by_id(pool: &Pool<Postgres>, job_id: i64) -> Result<Option<JobR
 /// outcome, in the same statement.
 pub async fn processed<'e, E>(
     executor: E,
-    entry: JobEntry,
+    job_id: i64,
     instance_id: &str,
     job_result: &JobResult,
     callback: Option<&JobCreate>,
@@ -34,7 +34,7 @@ where
 {
     processed_many(
         executor,
-        std::iter::once((entry, job_result, callback)),
+        std::iter::once((job_id, job_result, callback)),
         instance_id,
     )
     .await
@@ -50,7 +50,7 @@ pub async fn processed_many<'a, 'e, E, I>(
 ) -> Result<u64, Error>
 where
     E: sqlx::Executor<'e, Database = Postgres>,
-    I: IntoIterator<Item = (JobEntry, &'a JobResult, Option<&'a JobCreate>)>,
+    I: IntoIterator<Item = (i64, &'a JobResult, Option<&'a JobCreate>)>,
     I::IntoIter: ExactSizeIterator,
 {
     // A batch may hold a stale attempt next to the current one, so `a` matches (id, attempt).
@@ -103,9 +103,9 @@ where
     let mut cb_headers = Vec::with_capacity(n);
     let mut cb_bodies = Vec::with_capacity(n);
     let mut cb_keys = Vec::with_capacity(n);
-    for (entry, result, callback) in items {
-        ids.push(entry.id);
-        retries.push(entry.attempt);
+    for (id, result, callback) in items {
+        ids.push(id);
+        retries.push(result.attempt);
         statuses.push(result.processed_status());
         metas.push(Json(&result.meta));
         headers.push(Json(&result.headers));

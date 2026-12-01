@@ -776,7 +776,6 @@ async fn claimed_with_a_stale_attempt(
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn a_stale_attempt_in_a_batch_of_results_is_skipped(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state(pool.clone());
-    let result = irisqo::features::results::JobResult::default();
     for stale_first in [true, false] {
         common::insert_enqueued(&pool, 2).await;
         let [current, stale, k] = claimed_with_a_stale_attempt(&state).await;
@@ -785,9 +784,10 @@ async fn a_stale_attempt_in_a_batch_of_results_is_skipped(pool: PgPool) -> anyho
         } else {
             [current, stale, k]
         };
+        let results = batch.map(|entry| irisqo::features::results::JobResult::none(entry.attempt));
         let written = irisqo::features::results::processed_many(
             &pool,
-            batch.map(|entry| (entry, &result, None)),
+            batch.iter().zip(&results).map(|(e, r)| (e.id, r, None)),
             &state.instance_id,
         )
         .await?;

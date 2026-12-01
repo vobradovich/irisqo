@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use super::JobResult;
 
+const ATTEMPT_HEADER: &str = "irisqo-attempt";
+
 pub fn routes(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/jobs/{id}/result", get(result_by_id))
@@ -17,7 +19,7 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// The result of the last attempt of a job: how it ended, the response headers and body.
+/// The result of the last attempt of a job: the attempt, how it ended, the response headers and body.
 #[utoipa::path(
     get,
     path = "/api/v1/jobs/{id}/result",
@@ -41,7 +43,7 @@ pub(crate) async fn result_by_id(
 }
 
 /// The response of the target as it came: its status, the body and the `content-*` headers;
-/// `204` when the job did not get an HTTP response.
+/// `204` when the job did not get an HTTP response. The attempt is in `irisqo-attempt`.
 #[utoipa::path(
     get,
     path = "/api/v1/jobs/{id}/result/raw",
@@ -49,8 +51,10 @@ pub(crate) async fn result_by_id(
     tag = "jobs",
     params(("id" = i64, Path, description = "The id of the job")),
     responses(
-        (status = "default", description = "The status of the target's response, its body and `content-*` headers", content_type = "*/*"),
-        (status = 204, description = "The job did not get an HTTP response"),
+        (status = "default", description = "The status of the target's response, its body and `content-*` headers", content_type = "*/*",
+            headers(("irisqo-attempt" = i32, description = "The attempt of the result"))),
+        (status = 204, description = "The job did not get an HTTP response",
+            headers(("irisqo-attempt" = i32, description = "The attempt of the result"))),
         (status = 404, description = "No result (the job is not processed yet)", body = Problem, content_type = "application/problem+json"),
     )
 )]
@@ -62,5 +66,6 @@ pub(crate) async fn result_by_id_raw(
         .await?
         .map(JobResult::from);
     let job_result = job_result.ok_or(Error::ResultNotFound(id))?;
-    Ok(job_result.into_response())
+    let attempt = job_result.attempt.to_string();
+    Ok(([(ATTEMPT_HEADER, attempt)], job_result).into_response())
 }

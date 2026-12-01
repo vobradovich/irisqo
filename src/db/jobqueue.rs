@@ -373,11 +373,10 @@ pub async fn fetch_job_with_attempt(
                     tracing::error!("unreadable job without an id: {err:?}");
                     continue;
                 };
-                let entry = JobEntry { id, attempt };
                 tracing::error!(job_id = id, "unreadable job: {err:?}");
-                let result = JobResult::from(Error::from(err));
+                let result = JobResult::failed(attempt, Error::from(err));
                 // if this fails too, the job stays claimed (the reaper frees it); the batch goes on
-                _ = results::processed(pool, entry, instance_id, &result, None)
+                _ = results::processed(pool, id, instance_id, &result, None)
                     .await
                     .inspect_err(|err| {
                         tracing::error!(job_id = id, "result of an unreadable job: {err:?}");
@@ -489,8 +488,7 @@ pub async fn cancel(
             key: source.key.as_deref(),
             schedule_id: source.schedule_id.as_deref(),
             meta: &meta,
-            attempt: 0,
-            result: &JobResult::cancelled(),
+            result: &JobResult::cancelled(0),
             trace: None,
         }
         // no response, no link

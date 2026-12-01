@@ -8,8 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{CallbackType, Error};
 
-#[derive(Debug, Clone, Default, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct JobResult {
+    /// The attempt that produced the result.
+    pub attempt: i32,
     pub meta: JobResultMeta,
     pub headers: Option<HashMap<String, String>>,
     /// The body of the response, base64 (`/result/raw` gives the bytes as they are).
@@ -26,6 +28,7 @@ fn serialize_base64<S: serde::Serializer>(body: &Bytes, serializer: S) -> Result
 #[derive(sqlx::FromRow)]
 pub struct JobResultRow {
     pub id: i64,
+    pub attempt: i32,
     #[sqlx(json)]
     pub meta: JobResultMeta,
     #[sqlx(json(nullable))]
@@ -36,6 +39,7 @@ pub struct JobResultRow {
 impl From<JobResultRow> for JobResult {
     fn from(value: JobResultRow) -> Self {
         JobResult {
+            attempt: value.attempt,
             meta: value.meta,
             headers: value.headers,
             body: value.body.map_or(Bytes::new(), Bytes::from),
@@ -87,12 +91,14 @@ pub struct HttpResponseMeta {
 
 impl JobResult {
     pub(crate) fn http(
+        attempt: i32,
         status_code: hyper::StatusCode,
         version: hyper::Version,
         headers: Option<HashMap<String, String>>,
         body: Bytes,
     ) -> JobResult {
         JobResult {
+            attempt,
             meta: JobResultMeta {
                 result: JobResultType::Http(HttpResponseMeta {
                     status_code,
@@ -125,12 +131,42 @@ impl JobResult {
     }
 
     /// A job cancelled while it waited: no response, no trace.
-    pub fn cancelled() -> JobResult {
-        Self::with_type(JobResultType::Cancelled)
+    pub fn cancelled(attempt: i32) -> JobResult {
+        Self::with_type(attempt, JobResultType::Cancelled)
     }
 
-    fn with_type(result: JobResultType) -> JobResult {
+    /// A `noop` job: done, nothing to keep.
+    pub fn none(attempt: i32) -> JobResult {
+        Self::with_type(attempt, JobResultType::None)
+    }
+
+    /// The failure of an attempt: the response it got, or the error.
+    pub fn failed(attempt: i32, err: Error) -> JobResult {
+        match err {
+            Error::Timeout(_) => Self::with_type(attempt, JobResultType::Timeout),
+            Error::ClientError(res) | Error::ServerError(res) => *res,
+            Error::JobNotFound(_)
+            | Error::ResultNotFound(_)
+            | Error::ScheduleNotFound(_)
+            | Error::FlowNotFound(_)
+            | Error::DbError(_)
+            | Error::IoError(_)
+            | Error::HttpError(_)
+            | Error::HyperError(_)
+            | Error::HyperClientError(_)
+            | Error::InvalidParams(_)
+            | Error::BlockedTarget(_) => Self::with_type(
+                attempt,
+                JobResultType::Error {
+                    error: err.to_string(),
+                },
+            ),
+        }
+    }
+
+    fn with_type(attempt: i32, result: JobResultType) -> JobResult {
         JobResult {
+            attempt,
             meta: JobResultMeta {
                 result,
                 trace_id: None,
@@ -214,28 +250,6 @@ impl JobResult {
     }
 }
 
-impl From<Error> for JobResult {
-    fn from(value: Error) -> Self {
-        match value {
-            Error::Timeout(_) => JobResult::with_type(JobResultType::Timeout),
-            Error::ClientError(res) | Error::ServerError(res) => *res,
-            Error::JobNotFound(_)
-            | Error::ResultNotFound(_)
-            | Error::ScheduleNotFound(_)
-            | Error::FlowNotFound(_)
-            | Error::DbError(_)
-            | Error::IoError(_)
-            | Error::HttpError(_)
-            | Error::HyperError(_)
-            | Error::HyperClientError(_)
-            | Error::InvalidParams(_)
-            | Error::BlockedTarget(_) => JobResult::with_type(JobResultType::Error {
-                error: value.to_string(),
-            }),
-        }
-    }
-}
-
 impl IntoResponse for JobResult {
     fn into_response(self) -> axum::response::Response {
         if let JobResultType::Http(meta) = self.meta.result {
@@ -302,6 +316,7 @@ fn retry_after_parse() {
 #[test]
 fn a_response_that_is_too_large_is_a_failure_with_its_status() {
     let result = JobResult::http(
+        0,
         StatusCode::OK,
         hyper::Version::HTTP_11,
         Some(HashMap::from([("etag".into(), "x".into())])),
