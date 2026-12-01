@@ -1,5 +1,5 @@
 {% import "ui/partials/copy.html" as c -%}
-<div id="schedules" class="table-wrap"{% if live %} hx-get="/ui/schedules/table" hx-trigger="every 2s" hx-swap="outerMorph"{% endif %} hx-target:inherited="this" hx-swap:inherited="outerHTML">
+<div id="schedules" class="table-wrap" tabindex="0" role="region" aria-label="Schedules"{% if live %} hx-get="/ui/schedules/table" hx-trigger="every 2s" hx-swap="outerMorph"{% endif %} hx-target:inherited="this" hx-swap:inherited="outerHTML">
   {% if rows.is_empty() %}
   <p class="empty">No schedules. Create one from <a href="/ui/jobs/new">New job</a> with Repeat.</p>
   {% else %}

@@ -1,5 +1,5 @@
 {% import "ui/partials/copy.html" as c -%}
-<div id="flows" class="table-wrap"{% if list.live %} hx-get="{{ list.table_href }}" hx-trigger="every 2s" hx-swap="outerMorph"{% endif %} hx-target:inherited="this" hx-swap:inherited="outerMorph">
+<div id="flows" class="table-wrap" tabindex="0" role="region" aria-label="Flows"{% if list.live %} hx-get="{{ list.table_href }}" hx-trigger="every 2s" hx-swap="outerMorph"{% endif %} hx-target:inherited="this" hx-swap:inherited="outerMorph">
   {% if list.rows.is_empty() %}
   <p class="empty">{{ list.empty }}</p>
   {% else %}
