@@ -1790,3 +1790,93 @@ async fn enqueue_v1_body_is_a_string_or_json(pool: PgPool) -> anyhow::Result<()>
     );
     Ok(())
 }
+
+/// Runs `work` while another transaction (a cancel, a session stuck in a failover) holds a row it
+/// touches: it must finish without waiting for that row.
+async fn without_waiting<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(3), work)
+        .await
+        .expect("waited for a locked row")
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_claim_skips_a_flow_job_locked_by_another_transaction(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let locked = enqueue_in_flow(&pool, "a").await;
+    let free = enqueue_in_flow(&pool, "b").await;
+    let mut lock = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM enqueued WHERE id = $1 FOR UPDATE")
+        .bind(locked)
+        .execute(&mut *lock)
+        .await?;
+
+    let jobs = without_waiting(common::fetch(&state, 10)).await;
+    let ids: Vec<i64> = jobs.iter().map(|j| j.job.id).collect();
+    assert_eq!(ids, [free]);
+
+    // left in the queue for the next claim
+    lock.rollback().await?;
+    let jobs = common::fetch(&state, 10).await;
+    let ids: Vec<i64> = jobs.iter().map(|j| j.job.id).collect();
+    assert_eq!(ids, [locked]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_lease_counts_from_the_claim_not_from_its_transaction(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    common::insert_enqueued(&pool, 1).await;
+    enqueue_in_flow(&pool, "a").await;
+    // a claim that waited 1 s inside its transaction: both parts still get the full 30 s
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_sleep(1)").execute(&mut *tx).await?;
+    let claimed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM claim_v1('i', 10, interval '30 seconds', 100, 100)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(claimed, 2);
+    let least: f64 =
+        sqlx::query_scalar("SELECT min(extract(epoch FROM until - now()))::float8 FROM claimed")
+            .fetch_one(&mut *tx)
+            .await?;
+    assert!(least >= 30.9, "{least}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_locked_lease_is_skipped_and_the_others_are_renewed(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    common::insert_enqueued(&pool, 2).await;
+    let jobs = common::fetch(&state, 10).await;
+    state
+        .held
+        .add(jobs.iter().map(|j| irisqo::models::JobEntry {
+            id: j.job.id,
+            attempt: j.attempt,
+        }));
+    let (ids, attempts) = state.held.columns();
+    let mut lock = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM claimed WHERE id = $1 FOR UPDATE")
+        .bind(ids[0])
+        .execute(&mut *lock)
+        .await?;
+
+    let renewed = without_waiting(db::jobqueue::renew_leases(
+        &pool,
+        &state.instance_id,
+        &ids,
+        &attempts,
+    ))
+    .await?;
+    assert_eq!(renewed, 1);
+
+    // the next beat renews it
+    lock.rollback().await?;
+    let renewed = db::jobqueue::renew_leases(&pool, &state.instance_id, &ids, &attempts).await?;
+    assert_eq!(renewed, 2);
+    Ok(())
+}

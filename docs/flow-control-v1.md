@@ -115,10 +115,11 @@ waits about (ready names / batch) claims, not behind every name before it in the
 
 ### One statement claims the chosen jobs
 
-After both flow functions chose ids, one statement deletes them from `enqueued`, writes `history`, inserts them into
-`claimed` with the lease `now() + p_lease`, moves `next_at` of every rate-limited flow by the number of its starts,
-and returns the jobs (`priority DESC`, `attempt`, `id`). The advisory locks are held until the claim commits, so no
-other claim fills the same free place.
+After both flow functions chose ids, one statement deletes them from `enqueued` (`SKIP LOCKED`: the claim never
+waits), writes `history`, inserts them into `claimed` with the lease `clock_timestamp() + p_lease`, moves `next_at` of
+every rate-limited flow by the number of its starts, and returns the jobs (`priority DESC`, `attempt`, `id`). The
+cursor is written last. The advisory locks are held until the claim commits, so no other claim fills the same free
+place.
 
 ## Rate (GCRA)
 

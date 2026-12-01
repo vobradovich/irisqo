@@ -178,13 +178,14 @@ CREATE INDEX ix_claimed_instance_id ON claimed (instance_id, id);  -- id: lookup
 not read all the jobs of the instance (the planner picked this index over the primary key and filtered ~1000 rows a
 lookup).
 
-`until` is the lease of the claim. The claim sets it to `now() + p_lease` (30 s), and the heartbeat of the holder renews
-it every 5 s for the jobs the worker still holds: from the claim (in its channel or running) to the write of their
-outcome, by `(id, attempt)`. The lock reaper of the scheduler releases a job whose lease has ended (`attempt + 1`, so a
-late result is rejected); it knows no timeouts. A job is released ≤ 30 s after its holder stopped holding it: the
-process died, the write of the outcome failed, or the answer of the claim never came, so the worker never had it.
-A long job, or one waiting behind long jobs, is renewed for as long as it is held. `until` has no index: `claimed` is
-small and the reaper reads it whole, and the renewal is a HOT update.
+`until` is the lease of the claim. The claim sets it to `clock_timestamp() + p_lease` (30 s from the claim, not from the
+start of its transaction), and the heartbeat of the holder renews it every 5 s for the jobs the worker still holds: from
+the claim (in its channel or running) to the write of their outcome, by `(id, attempt)`. The lock reaper of the
+scheduler releases a job whose lease has ended (`attempt + 1`, so a late result is rejected); it knows no timeouts. A
+job is released ≤ 30 s after its holder stopped holding it: the process died, the write of the outcome failed, or the
+answer of the claim never came, so the worker never had it. A long job, or one waiting behind long jobs, is renewed for
+as long as it is held. The renewal skips a locked row (`SKIP LOCKED`), a later beat renews it. `until` has no index:
+`claimed` is small and the reaper reads it whole, and the renewal is a HOT update.
 
 ### 4. processed: finished
 
@@ -283,7 +284,7 @@ Only the format is checked, not the target (no DNS, no private-address check). N
 `claim_v1(p_instance_id text, p_limit int, p_lease interval, p_flow_share int DEFAULT 25, p_declared_share int DEFAULT
 50) RETURNS TABLE (id, meta, headers, body, schedule_id, key, attempt, waited, flow_declared)`: claims up to `p_limit`
 jobs for a worker, `enqueued` -> `claimed`, and returns them with the columns of `jobs` that a worker needs (one call,
-one transaction). Each claim has the lease `now() + p_lease` (`claimed.until`). `waited` is the seconds from
+one transaction). Each claim has the lease `clock_timestamp() + p_lease` (`claimed.until`). `waited` is the seconds from
 `enqueued.at` to the claim; `flow_declared` is `true` for a declared flow, `false` for an undeclared one and `NULL`
 without a flow. The service records them as `irisqo.job.queue.duration` (`job.flow`: `declared`, `undeclared`, `none`).
 
@@ -301,9 +302,10 @@ before the first `ANALYZE` of `enqueued` the planner took `EXISTS` for a seq sca
 job has a flow (8 ms for 200 000). `jit` is off: the planner overestimates the flow part and JIT compilation took about
 250 ms per call.
 
-Each part is one statement after its checks: it deletes the rows from `enqueued`, writes `history`, inserts into
-`claimed` and returns the jobs (`priority DESC`, `attempt`, `id`); the flow part also moves `next_at` of a rate-limited
-flow. The jobs without a flow keep their own one-statement function: they are the fast path of most claims.
+Each part is one statement after its checks: it deletes the rows from `enqueued` (`SKIP LOCKED`: a claim never waits),
+writes `history`, inserts into `claimed` and returns the jobs (`priority DESC`, `attempt`, `id`); the flow part also
+moves `next_at` of a rate-limited flow. The jobs without a flow keep their own one-statement function: they are the fast
+path of most claims.
 
 ### claim_plain_v1
 
@@ -360,7 +362,7 @@ each locked name, again only when it has no row in `flows` and no job in `claime
 the steps moves the name to the declared part. `o_after` is where the walk stopped: the last locked name when the places
 ran out, otherwise the last name looked at (`p_flow_cursor` when there was none). So an empty claim moves on too, and a free
 name behind many busy ones is reached within a few claims. `claim_flow_v1` reads `p_flow_cursor` from `instances.flow_cursor`
-of the instance and writes `o_after` back when it moved: each instance keeps its own, so a name waits about (ready names
+of the instance and writes `o_after` back last, when it moved: each instance keeps its own, so a name waits about (ready names
 / batch) claims, not behind the names before it in the alphabet. An instance without a row walks from the start every
 time. In
 `ready` the `NOT EXISTS` checks carry `OFFSET 0`: without it the planner turns them into an anti join that hashes the
