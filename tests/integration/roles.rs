@@ -87,3 +87,14 @@ async fn the_heartbeat_writes_the_effective_roles(pool: PgPool) -> anyhow::Resul
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn ready_wants_the_schema(pool: PgPool) -> anyhow::Result<()> {
+    assert_eq!(status(&pool, "worker", "/ready").await, 200);
+    // not migrated, or an older schema
+    sqlx::query("DROP FUNCTION claim_v1(text,integer,interval,integer,integer)")
+        .execute(&pool)
+        .await?;
+    assert_eq!(status(&pool, "worker", "/ready").await, 503);
+    Ok(())
+}
