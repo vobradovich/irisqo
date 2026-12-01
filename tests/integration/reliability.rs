@@ -752,6 +752,99 @@ async fn retries_are_written_in_one_batch(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Claims `J` and `K`, then gives `J` a next attempt as the reaper would: returns the current
+/// attempt of `J`, its stale one and `K`.
+async fn claimed_with_a_stale_attempt(
+    state: &irisqo::models::AppState,
+) -> [irisqo::models::JobEntry; 3] {
+    use irisqo::models::JobEntry;
+    let jobs = common::fetch(state, 10).await;
+    assert_eq!(jobs.len(), 2);
+    let (j, k) = (jobs[0].job.id, jobs[1].job.id);
+    sqlx::query("UPDATE claimed SET attempt = attempt + 1 WHERE id = $1")
+        .bind(j)
+        .execute(&state.service_pool)
+        .await
+        .expect("next attempt");
+    [
+        JobEntry { id: j, attempt: 1 },
+        JobEntry { id: j, attempt: 0 },
+        JobEntry { id: k, attempt: 0 },
+    ]
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_stale_attempt_in_a_batch_of_results_is_skipped(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let result = irisqo::features::results::JobResult::default();
+    for stale_first in [true, false] {
+        common::insert_enqueued(&pool, 2).await;
+        let [current, stale, k] = claimed_with_a_stale_attempt(&state).await;
+        let batch = if stale_first {
+            [stale, current, k]
+        } else {
+            [current, stale, k]
+        };
+        let written = irisqo::features::results::processed_many(
+            &pool,
+            batch.map(|entry| (entry, &result, None)),
+            &state.instance_id,
+        )
+        .await?;
+        assert_eq!(written, 2, "stale first: {stale_first}");
+        let processed: Vec<(i64, i32)> =
+            sqlx::query_as("SELECT id, attempt FROM processed WHERE id = ANY($1) ORDER BY id")
+                .bind([current.id, k.id])
+                .fetch_all(&pool)
+                .await?;
+        assert_eq!(processed, [(current.id, 1), (k.id, 0)]);
+        let outcomes: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM history WHERE id = $1 AND attempt = 1")
+                .bind(current.id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(outcomes, 1);
+        assert_eq!(
+            common::count(&pool, "SELECT count(*) FROM claimed").await,
+            0
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_stale_attempt_in_a_batch_of_retries_is_skipped(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let at = chrono::Utc::now() + chrono::Duration::seconds(60);
+    for stale_first in [true, false] {
+        common::insert_enqueued(&pool, 2).await;
+        let [current, stale, k] = claimed_with_a_stale_attempt(&state).await;
+        // the stale attempt asks for `enqueued`, the current one for `scheduled`
+        let (stale, current) = ((stale, None, "stale"), (current, Some(at), "current"));
+        let batch = if stale_first {
+            retries(&[stale, current, (k, None, "k")])
+        } else {
+            retries(&[current, stale, (k, None, "k")])
+        };
+        let moved = db::jobqueue::retry_many(&pool, &state.instance_id, &batch).await?;
+        assert_eq!(moved, 2, "stale first: {stale_first}");
+        let rows: Vec<(i64, i32, bool)> = sqlx::query_as(
+            "SELECT id, attempt, false FROM enqueued UNION ALL SELECT id, attempt, true FROM scheduled ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(rows, [(current.0.id, 2, true), (k.id, 1, false)]);
+        assert_eq!(
+            common::history(&pool, current.0.id).await.pop(),
+            Some(("retried".into(), Some("current".into())))
+        );
+        sqlx::query("TRUNCATE enqueued, scheduled")
+            .execute(&pool)
+            .await?;
+    }
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn a_flow_gives_the_highest_priority_first_then_new_before_retried(
     pool: PgPool,

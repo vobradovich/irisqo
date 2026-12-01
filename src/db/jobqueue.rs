@@ -229,25 +229,26 @@ pub async fn retry_many(
     instance_id: &str,
     retries: &Retries,
 ) -> Result<u64, Error> {
+    // `a` matches (id, attempt) as `results::processed_many` does
     const SQL: &str = "
     WITH input AS (
         SELECT * FROM unnest($2::bigint[], $3::int[], $4::timestamptz[], $5::text[]) AS t(id, attempt, at, message)
     ), a AS (
         DELETE FROM claimed AS c
         WHERE c.id = ANY($2::bigint[]) AND c.instance_id = $1
-          AND c.attempt = ($3::int[])[array_position($2::bigint[], c.id)]
-        RETURNING c.id, c.attempt + 1 AS attempt, c.flow_key, c.priority
+          AND c.attempt = ANY(ARRAY(SELECT ($3::int[])[p] FROM unnest(array_positions($2::bigint[], c.id)) AS p))
+        RETURNING c.id, c.attempt, c.flow_key, c.priority
     ), e AS (
         INSERT INTO enqueued(id, attempt, flow_key, priority)
-        SELECT a.id, a.attempt, a.flow_key, a.priority FROM a INNER JOIN input AS i ON i.id = a.id
+        SELECT a.id, a.attempt + 1, a.flow_key, a.priority FROM a INNER JOIN input AS i USING (id, attempt)
         WHERE i.at IS NULL
     ), s AS (
         INSERT INTO scheduled(id, at, attempt, flow_key, priority)
-        SELECT a.id, i.at, a.attempt, a.flow_key, a.priority FROM a INNER JOIN input AS i ON i.id = a.id
+        SELECT a.id, i.at, a.attempt + 1, a.flow_key, a.priority FROM a INNER JOIN input AS i USING (id, attempt)
         WHERE i.at IS NOT NULL
     )
     INSERT INTO history(id, attempt, kind, instance_id, message)
-    SELECT a.id, a.attempt, 'retried', $1, i.message FROM a INNER JOIN input AS i ON i.id = a.id";
+    SELECT a.id, a.attempt + 1, 'retried', $1, i.message FROM a INNER JOIN input AS i USING (id, attempt)";
     let res = sqlx::query(SQL)
         .bind(instance_id)
         .bind(&retries.ids)
