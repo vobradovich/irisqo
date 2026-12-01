@@ -46,7 +46,7 @@ paths:
         required: true
       responses:
         '204':
-          description: Received; any 2xx is a delivery, anything else is retried
+          description: Received; any 2xx is a delivery. 408, 425, 429, 5xx and no response are retried; any other status fails the callback at once
 components:
   schemas:
     CallbackType:

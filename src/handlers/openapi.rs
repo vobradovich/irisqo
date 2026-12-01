@@ -5,7 +5,7 @@ use super::{job_request::JobRequest, jobs};
 use crate::features::{callbacks::CallbackWebhook, flows, history, instances, results, schedules};
 use crate::models::{JobCreateRow, ParamError, Problem};
 use axum::{Json, Router, routing::get};
-use utoipa::OpenApi;
+use utoipa::{Modify, OpenApi};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -39,9 +39,29 @@ use utoipa::OpenApi;
         results::http::result_by_id,
         results::http::result_by_id_raw,
     ),
-    components(schemas(JobRequest, JobCreateRow, ParamError, Problem, CallbackWebhook))
+    components(schemas(JobRequest, JobCreateRow, ParamError, Problem, CallbackWebhook)),
+    modifiers(&ApiToken),
+    // `()`: no token is needed without --api-token
+    security((), ("api_token" = []))
 )]
 pub struct ApiDoc;
+
+/// `Authorization: Bearer <token>` of `--api-token`.
+struct ApiToken;
+
+impl Modify for ApiToken {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+        let scheme = HttpBuilder::new()
+            .scheme(HttpAuthScheme::Bearer)
+            .description(Some("--api-token; required only when it is set"))
+            .build();
+        openapi
+            .components
+            .get_or_insert_default()
+            .add_security_scheme("api_token", SecurityScheme::Http(scheme));
+    }
+}
 
 /// The endpoint of a receiver of `webhook` callbacks, for a server generator: `docs/webhook.yaml`.
 #[derive(OpenApi)]
@@ -73,7 +93,8 @@ pub struct WebhookDoc;
     ),
     request_body(content = CallbackWebhook, content_type = "application/json"),
     responses(
-        (status = 204, description = "Received; any 2xx is a delivery, anything else is retried"),
+        (status = 204, description = "Received; any 2xx is a delivery. 408, 425, 429, 5xx and no \
+            response are retried; any other status fails the callback at once"),
     )
 )]
 #[allow(dead_code)] // described, never served: the receiver serves it

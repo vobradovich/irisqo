@@ -121,6 +121,27 @@ impl JobRetry {
         deserializer.deserialize_option(Policy)
     }
 
+    /// The schema of what [`Self::deserialize_optional`] takes: the object, its text or null.
+    pub fn request_schema() -> utoipa::openapi::Schema {
+        use utoipa::{
+            ToSchema,
+            openapi::schema::{ObjectBuilder, OneOfBuilder, Ref, Type},
+        };
+        let text = ObjectBuilder::new()
+            .schema_type(Type::String)
+            .description(Some(Self::RULE))
+            .examples(["5|exponential|2", "none"]);
+        let policy = OneOfBuilder::new()
+            .description(Some(
+                "The policy, the object or its text; `none` is no retries. \
+                 Absent: no retries for a job, the default of a callback.",
+            ))
+            .item(Ref::from_schema_name(Self::name()))
+            .item(text)
+            .item(ObjectBuilder::new().schema_type(Type::Null));
+        utoipa::openapi::Schema::OneOf(policy.build())
+    }
+
     pub const fn count(self) -> u16 {
         match self {
             JobRetry::Fixed { count, .. }
