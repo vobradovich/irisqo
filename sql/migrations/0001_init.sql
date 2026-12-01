@@ -480,7 +480,7 @@ BEGIN
         UNION ALL
         SELECT wrap.flow_key, 2 FROM wrap WHERE wrap.flow_key <= p_flow_cursor
     ), seen AS (
-        SELECT n.flow_key, n.pass FROM names n LIMIT p_limit * 4
+        SELECT n.flow_key, n.pass FROM names n LIMIT greatest(p_limit * 4, 256)
     ), ready AS MATERIALIZED (
         SELECT s.flow_key, s.pass
         FROM seen s

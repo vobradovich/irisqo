@@ -354,20 +354,19 @@ concurrency` for the `k`-th job of the flow, and the `p_limit` lowest ranks win.
 to `concurrency` within one claim: with 100 and 10 free and 64 places, 59 and 5. The weight is `concurrency` for now.
 
 `claim_undeclared_ids_v1(p_limit int, p_flow_cursor text, OUT o_ids bigint[], OUT o_after text)` walks the distinct waiting
-names (index skip scan on `ix_enqueued_flow`, one probe per name) in turn: first after `p_flow_cursor`, then from the start up
-to `p_flow_cursor`. It looks at `p_limit * 4` names at most (`seen`): a name whose job runs is passed over, and thousands of
-busy names made a claim walk them all (65 ms for 10 000 instead of 2 ms). `ready` keeps the names without a row in
-`flows` and without a job in `claimed`; the walk is lazy and stops after `p_limit` locked names. Step 2 takes one job of
-each locked name, again only when it has no row in `flows` and no job in `claimed`: a declaration that commits between
-the steps moves the name to the declared part. `o_after` is where the walk stopped: the last locked name when the places
-ran out, otherwise the last name looked at (`p_flow_cursor` when there was none). So an empty claim moves on too, and a free
-name behind many busy ones is reached within a few claims. `claim_flow_v1` reads `p_flow_cursor` from `instances.flow_cursor`
-of the instance and writes `o_after` back last, when it moved: each instance keeps its own, so a name waits about (ready names
-/ batch) claims, not behind the names before it in the alphabet. An instance without a row walks from the start every
-time. In
-`ready` the `NOT EXISTS` checks carry `OFFSET 0`: without it the planner turns them into an anti join that hashes the
-whole walk, reads every name and loses the order. The function runs with `enable_seqscan` off: the planner scanned the
-small `flows` once per name (150 ms for 10 000 names instead of 50 ms).
+names (index skip scan on `ix_enqueued_flow`, one probe per name) in turn: first after `p_flow_cursor`, then from the start
+up to `p_flow_cursor`. It looks at `greatest(p_limit * 4, 256)` names at most (`seen`): a name whose job runs is passed over,
+and thousands of busy names made a claim walk them all (65 ms for 10 000 instead of 2 ms). `ready` keeps the names without a
+row in `flows` and without a job in `claimed`; the walk is lazy and stops after `p_limit` locked names. Step 2 takes one job
+of each locked name, again only when it has no row in `flows` and no job in `claimed`: a declaration that commits between the
+steps moves the name to the declared part. `o_after` is where the walk stopped: the last locked name when the places ran out,
+otherwise the last name looked at (`p_flow_cursor` when there was none). So an empty claim moves on too, and a free name
+behind many busy ones is reached within a few claims. `claim_flow_v1` reads `p_flow_cursor` from `instances.flow_cursor` of
+the instance and writes `o_after` back last, when it moved: each instance keeps its own, so a name waits about (ready names /
+batch) claims, not behind the names before it in the alphabet. An instance without a row walks from the start every time. In
+`ready` the `NOT EXISTS` checks carry `OFFSET 0`: without it the planner turns them into an anti join that hashes the whole
+walk, reads every name and loses the order. The function runs with `enable_seqscan` off: the planner scanned the small
+`flows` once per name (150 ms for 10 000 names instead of 50 ms).
 
 ### Why the jobs are returned by the claim
 

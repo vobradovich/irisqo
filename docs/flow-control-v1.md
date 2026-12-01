@@ -99,10 +99,10 @@ A declared flow is **ready** when it is not paused, has a free start by its rate
 ### Undeclared flows
 
 1. The distinct waiting names are walked over `ix_enqueued_flow` (one index probe per name) **from a cursor**: first
-   the names after it, then from the start up to it. A claim looks at 4 names per place at most (256 for a batch of
-   64), so its cost does not grow with the number of busy names. A name is kept when it has no row in `flows` and no
-   job in `claimed`. The walk is lazy and tries `pg_try_advisory_xact_lock` on each kept name until it holds one per
-   place; a name locked by another claim is skipped and the walk goes on.
+   the names after it, then from the start up to it. A claim looks at 4 names per place, 256 at least, so its cost
+   does not grow with the number of busy names. A name is kept when it has no row in `flows` and no job in `claimed`.
+   The walk is lazy and tries `pg_try_advisory_xact_lock` on each kept name until it holds one per place; a name
+   locked by another claim is skipped and the walk goes on.
 2. A new statement takes the head job of each locked name (`priority DESC`, `attempt`, `id`), again only when the name
    has no row in `flows` and no job in `claimed`.
 
