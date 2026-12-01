@@ -100,6 +100,7 @@ pub struct JobCallback {
         default,
         deserialize_with = "JobRetry::deserialize_optional"
     )]
+    #[schema(schema_with = JobRetry::request_schema)]
     pub retry: Option<JobRetry>,
     /// Milliseconds; the default of a callback when absent.
     #[serde(skip_serializing_if = "Option::is_none", default)]

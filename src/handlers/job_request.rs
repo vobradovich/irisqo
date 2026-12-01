@@ -47,6 +47,7 @@ pub struct JobRequest {
     pub(crate) url: Uri,
     /// The retry policy, the object or its text (`5|exponential|2`); no retries when absent.
     #[serde(default, deserialize_with = "JobRetry::deserialize_optional")]
+    #[schema(schema_with = JobRetry::request_schema)]
     pub(crate) retry: Option<JobRetry>,
     /// Milliseconds; `--timeout` when absent.
     #[schema(value_type = Option<u32>, minimum = 1)]
@@ -60,7 +61,7 @@ pub struct JobRequest {
     #[schema(value_type = Option<HashMap<String, String>>)]
     pub(crate) headers: Option<HashMap<String, String>>,
     /// A string is sent as it is, any other JSON value as JSON text (`content-type` defaults to JSON).
-    #[schema(value_type = Option<Object>)]
+    #[schema(value_type = Option<Value>)]
     pub(crate) body: Option<Box<RawValue>>,
     /// Base64 of a binary body, not together with `body`.
     pub(crate) body_base64: Option<String>,

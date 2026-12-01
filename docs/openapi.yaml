@@ -826,8 +826,13 @@ components:
         retry:
           oneOf:
           - $ref: '#/components/schemas/JobRetry'
-            description: The default of a callback when absent (see `features::callbacks`); `"none"` is no retries.
+          - type: string
+            description: must be none, N, N|fixed|S, N|fibonacci|S|M or N|exponential|S|M (M optional)
+            examples:
+            - 5|exponential|2
+            - none
           - type: 'null'
+          description: 'The policy, the object or its text; `none` is no retries. Absent: no retries for a job, the default of a callback.'
         timeout:
           type:
           - integer
@@ -970,9 +975,6 @@ components:
             examples:
             - 1893456000
         body:
-          type:
-          - object
-          - 'null'
           description: A string is sent as it is, any other JSON value as JSON text (`content-type` defaults to JSON).
         body_base64:
           type:
@@ -1042,8 +1044,13 @@ components:
         retry:
           oneOf:
           - $ref: '#/components/schemas/JobRetry'
-            description: The retry policy, the object or its text (`5|exponential|2`); no retries when absent.
+          - type: string
+            description: must be none, N, N|fixed|S, N|fibonacci|S|M or N|exponential|S|M (M optional)
+            examples:
+            - 5|exponential|2
+            - none
           - type: 'null'
+          description: 'The policy, the object or its text; `none` is no retries. Absent: no retries for a job, the default of a callback.'
         timeout:
           type:
           - integer
@@ -1661,3 +1668,11 @@ components:
           - 'null'
           description: '`GET /api/v1/jobs/{id}/result` after `--public-url`, or the path alone; only with a response.'
           example: https://irisqo.example/api/v1/jobs/42/result
+  securitySchemes:
+    api_token:
+      type: http
+      scheme: bearer
+      description: --api-token; required only when it is set
+security:
+- {}
+- api_token: []
