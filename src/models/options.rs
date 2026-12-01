@@ -170,6 +170,12 @@ impl Options {
                 "public_url must be an http or https URL without a query, a fragment or a user",
             ));
         }
+        // native-tls would trust the system store only, and drop the file silently
+        if cfg!(not(feature = "rustls")) && self.ca_file.is_some() {
+            return Err(ConfigError::new(
+                "ca_file needs the rustls feature: a native-tls build trusts the system store only",
+            ));
+        }
         Ok(())
     }
 }
@@ -507,6 +513,13 @@ fn the_defaults_are_valid_and_the_password_is_not_shown() {
     let options = Options::new("postgres://user:s3cr3t@localhost/irisqo");
     options.validate().expect("the defaults work");
     assert!(!format!("{options:?}").contains("s3cr3t"));
+}
+
+#[test]
+fn a_ca_file_needs_rustls() {
+    let mut options = Options::new("postgres://localhost/irisqo");
+    options.ca_file = Some("ca.pem".into());
+    assert_eq!(options.validate().is_err(), cfg!(not(feature = "rustls")));
 }
 
 #[test]

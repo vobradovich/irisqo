@@ -27,23 +27,15 @@ fn https_connector(
 ) -> HttpsConnector<HttpConnector<GuardedResolver>> {
     #[cfg(feature = "rustls")]
     {
-        use rustls::pki_types::{CertificateDer, pem::PemObject};
         // the system store (rustls-native-certs honours SSL_CERT_FILE / SSL_CERT_DIR) and --ca-file
         let mut roots = rustls::RootCertStore::empty();
         let native = rustls_native_certs::load_native_certs();
         roots.add_parsable_certificates(native.certs);
         if let Some(path) = ca_file {
-            let pem =
-                std::fs::read(path).unwrap_or_else(|e| panic!("--ca-file {}: {e}", path.display()));
-            let certs: Vec<_> = CertificateDer::pem_slice_iter(&pem)
-                .collect::<Result<_, _>>()
+            std::fs::read(path)
+                .map_err(|e| e.to_string())
+                .and_then(|pem| add_ca_pem(&mut roots, &pem))
                 .unwrap_or_else(|e| panic!("--ca-file {}: {e}", path.display()));
-            assert!(
-                !certs.is_empty(),
-                "--ca-file {}: no certificate",
-                path.display()
-            );
-            roots.add_parsable_certificates(certs);
         }
         assert!(
             !roots.is_empty(),
@@ -64,8 +56,47 @@ fn https_connector(
     }
     #[cfg(all(feature = "native-tls", not(feature = "rustls")))]
     {
+        // `Options::validate` refuses a `ca_file` here
         let _ = ca_file;
         HttpsConnector::new_with_connector(http)
+    }
+}
+
+/// Adds the certificates of `pem` (`--ca-file`): at least one, and every one usable.
+#[cfg(feature = "rustls")]
+fn add_ca_pem(roots: &mut rustls::RootCertStore, pem: &[u8]) -> Result<(), String> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let found = certs.len();
+    let (added, _) = roots.add_parsable_certificates(certs);
+    if found == 0 || added < found {
+        return Err(format!("{added} of {found} certificates usable"));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "rustls"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ca_file_must_hold_only_usable_certificates() {
+        let usable = |pem: &str| {
+            let mut roots = rustls::RootCertStore::empty();
+            add_ca_pem(&mut roots, pem.as_bytes()).map(|()| roots.len())
+        };
+        let ca = rcgen::generate_simple_self_signed(["ca.test".to_owned()]).expect("cert");
+        let ca = ca.cert.pem();
+        assert_eq!(usable(&ca), Ok(1));
+        // a PEM block that is no certificate
+        let junk = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        assert_eq!(
+            usable(&format!("{ca}{junk}")),
+            Err("1 of 2 certificates usable".into())
+        );
+        assert_eq!(usable(""), Err("0 of 0 certificates usable".into()));
     }
 }
 
