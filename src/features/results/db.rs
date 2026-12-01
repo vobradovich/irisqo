@@ -53,35 +53,35 @@ where
     I: IntoIterator<Item = (JobEntry, &'a JobResult, Option<&'a JobCreate>)>,
     I::IntoIter: ExactSizeIterator,
 {
+    // A batch may hold a stale attempt next to the current one, so `a` matches (id, attempt).
+    // A filter, not a join: with stale stats the planner would rescan the joined side per row.
     const SQL: &str = "
     WITH input AS (
         SELECT * FROM UNNEST($1::bigint[], $2::int[], $3::text[], $4::jsonb[], $5::jsonb[], $6::bytea[], $8::text[],
                              $9::jsonb[], $10::jsonb[], $11::bytea[], $12::text[])
             AS t(id, attempt, status, meta, headers, body, message, cb_meta, cb_headers, cb_body, cb_key)
     ), a AS (
-        -- no join with `input`: with stale stats the planner expects one claimed row and rescans `input` per row
         DELETE FROM claimed AS c
         WHERE c.id = ANY($1::bigint[]) AND c.instance_id = $7
-          AND c.attempt = ($2::int[])[array_position($1::bigint[], c.id)]
-        RETURNING c.id
+          AND c.attempt = ANY(ARRAY(SELECT ($2::int[])[p] FROM unnest(array_positions($1::bigint[], c.id)) AS p))
+        RETURNING c.id, c.attempt
     ), hist AS (
         INSERT INTO history(id, attempt, kind, instance_id, message)
-        SELECT i.id, i.attempt, i.status, $7, i.message FROM input AS i INNER JOIN a ON a.id = i.id
+        SELECT i.id, i.attempt, i.status, $7, i.message FROM input AS i INNER JOIN a USING (id, attempt)
     ), p AS (
         INSERT INTO processed(id, attempt, instance_id, status, outcome, headers, body)
         SELECT i.id, i.attempt, $7, i.status, i.meta, i.headers, i.body
-        FROM input AS i INNER JOIN a ON a.id = i.id
+        FROM input AS i INNER JOIN a USING (id, attempt)
         RETURNING id
     ), cb AS (
         INSERT INTO jobs(meta, headers, body, key, parent_id)
         SELECT i.cb_meta, i.cb_headers, i.cb_body, i.cb_key, i.id
-        FROM input AS i INNER JOIN a ON a.id = i.id
+        FROM input AS i INNER JOIN a USING (id, attempt)
         WHERE i.cb_meta IS NOT NULL
-        RETURNING id, parent_id
+        RETURNING id, parent_id, meta
     ), cbe AS (
         INSERT INTO enqueued(id, flow_key, priority)
-        SELECT cb.id, i.cb_meta->>'flow_key', coalesce((i.cb_meta->>'priority')::int, 0)
-        FROM cb INNER JOIN input AS i ON i.id = cb.parent_id
+        SELECT cb.id, cb.meta->>'flow_key', coalesce((cb.meta->>'priority')::int, 0) FROM cb
     ), cbh AS (
         INSERT INTO history(id, attempt, kind, message)
         SELECT cb.id, 0, 'enqueued', 'callback of #' || cb.parent_id FROM cb
