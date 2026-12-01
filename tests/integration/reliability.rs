@@ -1494,25 +1494,31 @@ async fn hold_one_job_per_flow(pool: &PgPool) {
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
-async fn the_walk_over_busy_undeclared_flows_moves_on_without_a_claim(
+async fn the_walk_over_busy_or_paused_flows_moves_on_without_a_claim(
     pool: PgPool,
 ) -> anyhow::Result<()> {
     let state = common::state(pool.clone());
     irisqo::features::instances::live(&pool, &state.instance_id, &["worker"]).await?;
-    for name in ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"] {
-        insert_in_flow(&pool, name, 2).await;
+    for i in 0..600 {
+        insert_in_flow(&pool, &format!("a{i:03}"), 2).await;
     }
     hold_one_job_per_flow(&pool).await;
+    sqlx::query(
+        "INSERT INTO flows(flow_id, concurrency, paused)
+         SELECT 'a' || lpad(i::text, 3, '0'), 1, true FROM generate_series(0, 598, 2) i",
+    )
+    .execute(&pool)
+    .await?;
     insert_in_flow(&pool, "z", 1).await;
 
-    // a claim of 1 looks at 4 names at most; an empty one still moves the cursor
+    // a claim looks at 256 names at least; an empty one still moves the cursor
     let mut turns = Vec::new();
     for _ in 0..3 {
         let jobs = common::fetch_with(&state, 1, Some(UNDECLARED_FIRST)).await;
         turns.push((jobs.len(), common::flow_cursor(&state).await));
     }
     let turn = |n: usize, after: &str| (n, Some(after.to_owned()));
-    assert_eq!(turns, [turn(0, "a4"), turn(0, "a8"), turn(1, "z")]);
+    assert_eq!(turns, [turn(0, "a255"), turn(0, "a511"), turn(1, "z")]);
     Ok(())
 }
 
