@@ -262,6 +262,7 @@ pub async fn retry_many(
 
 /// Renews by [`CLAIM_LEASE`] the leases of the jobs this instance still holds: `ids` and
 /// `attempts` are the columns of [`crate::models::Held`].
+/// A locked row is skipped: a later beat renews it.
 pub async fn renew_leases(
     db: impl sqlx::PgExecutor<'_>,
     instance_id: &str,
@@ -269,9 +270,12 @@ pub async fn renew_leases(
     attempts: &[i32],
 ) -> Result<u64, Error> {
     const SQL: &str = "
-    UPDATE claimed AS c SET until = now() + $4
-    FROM unnest($2::bigint[], $3::int[]) AS h(id, attempt)
-    WHERE c.id = h.id AND c.attempt = h.attempt AND c.instance_id = $1";
+    UPDATE claimed AS c SET until = clock_timestamp() + $4
+    WHERE c.id = ANY(ARRAY(
+        SELECT h.id FROM claimed AS h
+        INNER JOIN unnest($2::bigint[], $3::int[]) AS u(id, attempt) ON h.id = u.id AND h.attempt = u.attempt
+        WHERE h.instance_id = $1
+        FOR UPDATE OF h SKIP LOCKED))";
     let res = sqlx::query(SQL)
         .bind(instance_id)
         .bind(ids)

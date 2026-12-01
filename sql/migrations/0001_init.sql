@@ -388,7 +388,7 @@ LANGUAGE sql SET search_path FROM CURRENT AS $$
         SELECT b.id, b.attempt, 'claimed', p_instance_id FROM b
     ), c AS (
         INSERT INTO claimed (id, attempt, priority, instance_id, until)
-        SELECT b.id, b.attempt, b.priority, p_instance_id, now() + p_lease FROM b
+        SELECT b.id, b.attempt, b.priority, p_instance_id, clock_timestamp() + p_lease FROM b
     )
     SELECT j.id, j.meta, j.headers, j.body, j.schedule_id, j.key, b.attempt,
            extract(epoch FROM now() - b.at)::float8
@@ -549,34 +549,35 @@ BEGIN
             v_declared := claim_declared_ids_v1(p_limit - cardinality(v_ids));
         END IF;
     END IF;
+    IF cardinality(v_declared) + cardinality(v_ids) > 0 THEN
+        RETURN QUERY
+        WITH b AS (
+            DELETE FROM enqueued
+            WHERE id = ANY(ARRAY(SELECT e.id FROM enqueued AS e WHERE e.id = ANY(v_declared || v_ids)
+                                 FOR UPDATE SKIP LOCKED))
+            RETURNING id, attempt, flow_key, priority, at
+        ), hist AS (
+            INSERT INTO history (id, attempt, kind, instance_id)
+            SELECT b.id, b.attempt, 'claimed', p_instance_id FROM b
+        ), rated AS (
+            UPDATE flows f
+            SET next_at = greatest(f.next_at, now()) + make_interval(secs => f.rate_period::float8 * y.n / f.rate)
+            FROM (SELECT b.flow_key, count(*) AS n FROM b GROUP BY b.flow_key) y
+            WHERE f.flow_id = y.flow_key AND f.rate IS NOT NULL
+        ), c AS (
+            INSERT INTO claimed (id, attempt, flow_key, priority, instance_id, until)
+            SELECT b.id, b.attempt, b.flow_key, b.priority, p_instance_id, clock_timestamp() + p_lease FROM b
+        )
+        SELECT j.id, j.meta, j.headers, j.body, j.schedule_id, j.key, b.attempt,
+               extract(epoch FROM now() - b.at)::float8,
+               b.id = ANY(v_declared)
+        FROM b
+        INNER JOIN jobs AS j ON j.id = b.id
+        ORDER BY b.priority DESC, b.attempt, b.id;
+    END IF;
     IF v_after IS DISTINCT FROM v_before THEN
         UPDATE instances i SET flow_cursor = v_after WHERE i.instance_id = p_instance_id;
     END IF;
-    IF cardinality(v_declared) + cardinality(v_ids) = 0 THEN
-        RETURN;
-    END IF;
-
-    RETURN QUERY
-    WITH b AS (
-        DELETE FROM enqueued WHERE id = ANY(v_declared || v_ids) RETURNING id, attempt, flow_key, priority, at
-    ), hist AS (
-        INSERT INTO history (id, attempt, kind, instance_id)
-        SELECT b.id, b.attempt, 'claimed', p_instance_id FROM b
-    ), rated AS (
-        UPDATE flows f
-        SET next_at = greatest(f.next_at, now()) + make_interval(secs => f.rate_period::float8 * y.n / f.rate)
-        FROM (SELECT b.flow_key, count(*) AS n FROM b GROUP BY b.flow_key) y
-        WHERE f.flow_id = y.flow_key AND f.rate IS NOT NULL
-    ), c AS (
-        INSERT INTO claimed (id, attempt, flow_key, priority, instance_id, until)
-        SELECT b.id, b.attempt, b.flow_key, b.priority, p_instance_id, now() + p_lease FROM b
-    )
-    SELECT j.id, j.meta, j.headers, j.body, j.schedule_id, j.key, b.attempt,
-           extract(epoch FROM now() - b.at)::float8,
-           b.id = ANY(v_declared)
-    FROM b
-    INNER JOIN jobs AS j ON j.id = b.id
-    ORDER BY b.priority DESC, b.attempt, b.id;
 END $$;
 
 CREATE FUNCTION claim_v1(p_instance_id text, p_limit int, p_lease interval,
