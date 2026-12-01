@@ -116,6 +116,27 @@ async fn a_webhook_on_completed(pool: PgPool) -> anyhow::Result<()> {
         body["data"]["result"]["url"],
         format!("/api/v1/jobs/{id}/result")
     );
+    // the result names its attempt
+    let response = common::request(
+        &state,
+        Method::GET,
+        &format!("http://{addr}/api/v1/jobs/{id}/result"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: serde_json::Value = serde_json::from_str(&common::text(response).await)?;
+    assert_eq!(result["attempt"], body["data"]["job"]["attempt"]);
+    assert_eq!(result["meta"]["status_code"], 200);
+    let response = common::request(
+        &state,
+        Method::GET,
+        &format!("http://{addr}/api/v1/jobs/{id}/result/raw"),
+    )
+    .await;
+    assert_eq!(
+        response.headers()["irisqo-attempt"],
+        body["data"]["job"]["attempt"].to_string()
+    );
 
     // a callback has no callback, and the job is unchanged
     assert_eq!(callbacks(&pool, callback).await.len(), 0);

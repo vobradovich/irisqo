@@ -35,7 +35,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 /// Final result of a job attempt, to be written to `processed`.
 #[derive(Debug)]
 pub struct Completion {
-    pub entry: JobEntry,
+    pub job_id: i64,
     pub schedule_id: Option<String>,
     pub result: JobResult,
     /// The callback this outcome makes, built with the outcome and written with it.
@@ -46,8 +46,15 @@ pub struct Completion {
 
 impl Completion {
     /// What `processed_many` writes. A fn, not a closure: the completer's future stays `Send`.
-    fn row(&self) -> (JobEntry, &JobResult, Option<&JobCreate>) {
-        (self.entry, &self.result, self.callback.as_deref())
+    fn row(&self) -> (i64, &JobResult, Option<&JobCreate>) {
+        (self.job_id, &self.result, self.callback.as_deref())
+    }
+
+    fn entry(&self) -> JobEntry {
+        JobEntry {
+            id: self.job_id,
+            attempt: self.result.attempt,
+        }
     }
 }
 
@@ -152,7 +159,7 @@ async fn job_attempt(app_state: &AppState, job_with_attempt: JobWithAttempt) -> 
     let job_id = job.id;
     debug!({ instance_id, job_id, attempt }, "==> run");
     let job_result = match job.meta.sink {
-        JobSink::Noop => Ok(JobResult::default()),
+        JobSink::Noop => Ok(JobResult::none(attempt)),
         JobSink::Http(_) => job_run_http(app_state, &mut job, attempt).await,
     };
     let mut result = match job_result {
@@ -160,7 +167,7 @@ async fn job_attempt(app_state: &AppState, job_with_attempt: JobWithAttempt) -> 
         Err(err) => match retry_or_error(instance_id, entry, &job.meta, err) {
             Ok(retry) => return Outcome::Retry(retry),
             Err(err) => {
-                let result = JobResult::from(err);
+                let result = JobResult::failed(attempt, err);
                 warn!({ instance_id, job_id }, "====> job failed={:?}", &result.meta);
                 result
             }
@@ -171,12 +178,12 @@ async fn job_attempt(app_state: &AppState, job_with_attempt: JobWithAttempt) -> 
     // the callback goes on the attempt's trace and sampling flag, once the result is complete
     let callback = job.meta.callback.as_ref().and_then(|_| {
         let trace = otel::span_traceparent(&span);
-        JobOutcome::of(&job, attempt, &result, trace)
+        JobOutcome::of(&job, &result, trace)
             .callback(app_state.options.public_url.as_ref())
             .map(Box::new)
     });
     Outcome::Done(Completion {
-        entry,
+        job_id,
         wakes: job.meta.flow_key.is_some() || callback.is_some(),
         schedule_id: job.schedule_id,
         result,
@@ -256,7 +263,7 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
             });
     }
     for completion in &scheduled {
-        let job_id = completion.entry.id;
+        let job_id = completion.job_id;
         _ = write_with_retry(write_pauses(), || {
             processed_scheduled(app_state, completion)
         })
@@ -264,7 +271,7 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
         .inspect_err(|err| error!({ instance_id, job_id }, "processed error {:?}", err));
     }
     // written or given up: a job still claimed is released when its lease ends
-    let done = plain.iter().chain(&scheduled).map(|c| c.entry);
+    let done = plain.iter().chain(&scheduled).map(Completion::entry);
     app_state.held.remove(done.chain(retries.entries()));
 }
 
@@ -392,7 +399,7 @@ async fn job_run_http(
         ResponseBody::TooLarge { size } => (Bytes::new(), Some(size)),
     };
     // Result
-    let job_result = JobResult::http(status_code, version, Some(header_hashmap), bytes);
+    let job_result = JobResult::http(attempt, status_code, version, Some(header_hashmap), bytes);
     if status_code.is_server_error() {
         span.record("otel.status_code", "ERROR");
         return Err(Error::ServerError(Box::new(job_result)));
@@ -536,19 +543,18 @@ fn error_type(err: &Error) -> &'static str {
 async fn processed_scheduled(app_state: &AppState, completion: &Completion) -> Result<(), Error> {
     let instance_id = &app_state.instance_id;
     let Completion {
-        entry,
+        job_id,
         schedule_id,
         result,
         callback,
         ..
     } = completion;
-    let entry = *entry;
-    let job_id = entry.id;
+    let job_id = *job_id;
     let next_at = schedule_next_at(app_state, schedule_id.as_deref()).await?;
     // Result and next schedule run are written atomically
     let mut tx = app_state.service_pool.begin().await?;
     let affected =
-        results::processed(&mut *tx, entry, instance_id, result, callback.as_deref()).await?;
+        results::processed(&mut *tx, job_id, instance_id, result, callback.as_deref()).await?;
     if affected == 0 {
         // The lock was lost (lock expired, instance expired, job deleted): nothing to complete or reschedule
         warn!({ instance_id, job_id }, "job is not locked by this attempt, skip");

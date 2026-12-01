@@ -365,7 +365,7 @@ paths:
     get:
       tags:
       - jobs
-      summary: 'The result of the last attempt of a job: how it ended, the response headers and body.'
+      summary: 'The result of the last attempt of a job: the attempt, how it ended, the response headers and body.'
       operationId: get_job_result
       parameters:
       - name: id
@@ -394,7 +394,7 @@ paths:
       - jobs
       summary: |-
         The response of the target as it came: its status, the body and the `content-*` headers;
-        `204` when the job did not get an HTTP response.
+        `204` when the job did not get an HTTP response. The attempt is in `irisqo-attempt`.
       operationId: get_job_result_raw
       parameters:
       - name: id
@@ -407,6 +407,12 @@ paths:
       responses:
         '204':
           description: The job did not get an HTTP response
+          headers:
+            irisqo-attempt:
+              schema:
+                type: integer
+                format: int32
+              description: The attempt of the result
         '404':
           description: No result (the job is not processed yet)
           content:
@@ -415,6 +421,12 @@ paths:
                 $ref: '#/components/schemas/Problem'
         default:
           description: The status of the target's response, its body and `content-*` headers
+          headers:
+            irisqo-attempt:
+              schema:
+                type: integer
+                format: int32
+              description: The attempt of the result
           content:
             '*/*': {}
   /api/v1/jobs/{id}/retry:
@@ -1060,9 +1072,14 @@ components:
     JobResult:
       type: object
       required:
+      - attempt
       - meta
       - body
       properties:
+        attempt:
+          type: integer
+          format: int32
+          description: The attempt that produced the result.
         body:
           type: string
           format: byte

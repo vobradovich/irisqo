@@ -39,8 +39,6 @@ pub struct JobOutcome<'a> {
     pub key: Option<&'a str>,
     pub schedule_id: Option<&'a str>,
     pub meta: &'a JobMeta,
-    /// The last attempt, from 0.
-    pub attempt: i32,
     pub result: &'a JobResult,
     /// The `traceparent` of that attempt, which the callback goes on with; a cancelled job has
     /// none: the trace of the job itself goes on.
@@ -48,13 +46,12 @@ pub struct JobOutcome<'a> {
 }
 
 impl<'a> JobOutcome<'a> {
-    pub fn of(job: &'a JobRow, attempt: i32, result: &'a JobResult, trace: Option<String>) -> Self {
+    pub fn of(job: &'a JobRow, result: &'a JobResult, trace: Option<String>) -> Self {
         JobOutcome {
             id: job.id,
             key: job.key.as_deref(),
             schedule_id: job.schedule_id.as_deref(),
             meta: &job.meta,
-            attempt,
             result,
             trace,
         }
@@ -224,7 +221,7 @@ impl JobOutcome<'_> {
                     schedule_id: self.schedule_id,
                     method,
                     url,
-                    attempt: self.attempt,
+                    attempt: self.result.attempt,
                 },
                 result: WebhookResult {
                     meta: &self.result.meta,
@@ -284,18 +281,12 @@ mod tests {
     }
 
     /// The callback of job 42 (key `order-42`) with `meta` that ended with `result`.
-    fn callback(
-        meta: &JobMeta,
-        attempt: i32,
-        result: &JobResult,
-        trace: Option<String>,
-    ) -> Option<JobCreate> {
+    fn callback(meta: &JobMeta, result: &JobResult, trace: Option<String>) -> Option<JobCreate> {
         JobOutcome {
             id: 42,
             key: Some("order-42"),
             schedule_id: None,
             meta,
-            attempt,
             result,
             trace,
         }
@@ -304,6 +295,7 @@ mod tests {
 
     fn http(status: u16, body: &'static str) -> JobResult {
         JobResult::http(
+            0,
             StatusCode::from_u16(status).unwrap(),
             Version::HTTP_11,
             Some(HashMap::from([
@@ -317,7 +309,7 @@ mod tests {
     #[test]
     fn relay_sends_the_response_on_completed_by_default() {
         let meta = meta(CallbackMode::Relay, None);
-        let spawned = callback(&meta, 0, &http(201, r#"{"id":7}"#), None).expect("completed");
+        let spawned = callback(&meta, &http(201, r#"{"id":7}"#), None).expect("completed");
         let headers = spawned.headers.as_ref().expect("headers");
         assert_eq!(spawned.body.as_ref(), br#"{"id":7}"#);
         assert_eq!(headers["content-type"], "application/json");
@@ -334,22 +326,22 @@ mod tests {
         assert_eq!(spawned.meta.retry, Some(DEFAULT_RETRY));
         assert_eq!(spawned.meta.callback, None);
         // by default nothing else makes a relay
-        assert!(callback(&meta, 0, &http(503, "busy"), None).is_none());
-        assert!(callback(&meta, 0, &JobResult::cancelled(), None).is_none());
+        assert!(callback(&meta, &http(503, "busy"), None).is_none());
+        assert!(callback(&meta, &JobResult::cancelled(0), None).is_none());
     }
 
     #[test]
     fn relay_of_another_type_sends_the_headers_and_no_body() {
         let types = vec![CallbackType::Failed, CallbackType::Cancelled];
         let meta = meta(CallbackMode::Relay, Some(types));
-        assert!(callback(&meta, 0, &http(200, "ok"), None).is_none());
-        let spawned = callback(&meta, 1, &http(503, "busy"), None).expect("failed");
+        assert!(callback(&meta, &http(200, "ok"), None).is_none());
+        let spawned = callback(&meta, &http(503, "busy"), None).expect("failed");
         let headers = spawned.headers.as_ref().expect("headers");
         assert!(spawned.body.is_empty());
         assert_eq!(headers["irisqo-event-type"], "irisqo.job.failed");
         assert_eq!(headers["irisqo-parent-status"], "503");
         assert!(!headers.contains_key("content-type"));
-        let spawned = callback(&meta, 0, &JobResult::cancelled(), None).expect("cancelled");
+        let spawned = callback(&meta, &JobResult::cancelled(0), None).expect("cancelled");
         let headers = spawned.headers.as_ref().expect("headers");
         assert_eq!(headers["irisqo-event-type"], "irisqo.job.cancelled");
         assert!(!headers.contains_key("irisqo-parent-status"));
@@ -363,7 +355,7 @@ mod tests {
             let mut meta = meta(CallbackMode::Relay, None);
             meta.callback.as_mut().expect("callback").headers =
                 Some(HashMap::from([(name.to_owned(), value.to_owned())]));
-            callback(&meta, 0, &http(200, "ok"), None).is_some()
+            callback(&meta, &http(200, "ok"), None).is_some()
         };
         for (name, value) in [
             ("Irisqo-Parent-Id", "999"),
@@ -394,9 +386,13 @@ mod tests {
             (http(200, "ok"), "irisqo.job.completed"),
             (http(503, "busy"), "irisqo.job.failed"),
             (http(302, ""), "irisqo.job.failed"),
-            (JobResult::cancelled(), "irisqo.job.cancelled"),
+            (JobResult::cancelled(0), "irisqo.job.cancelled"),
         ] {
-            let spawned = callback(&meta, 2, &result, None).expect(kind);
+            let result = JobResult {
+                attempt: 2,
+                ..result
+            };
+            let spawned = callback(&meta, &result, None).expect(kind);
             let headers = spawned.headers.as_ref().expect("headers");
             // the headers of the delivery are added when it is sent: none of Irisqo's here
             assert_eq!(headers["content-type"], "application/json");
@@ -410,7 +406,7 @@ mod tests {
             assert_eq!(body["data"]["job"]["attempt"], 2);
         }
         // only the meta of the result: its headers and body are at /result
-        let spawned = callback(&meta, 0, &http(200, "ok"), None).unwrap();
+        let spawned = callback(&meta, &http(200, "ok"), None).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&spawned.body).unwrap();
         assert_eq!(body["data"]["result"]["meta"]["status_code"], 200);
         let result = body["data"]["result"].as_object().unwrap();
@@ -418,8 +414,8 @@ mod tests {
         // and the link to them: a path without --public-url
         assert_eq!(result["url"], "/api/v1/jobs/42/result");
         // no response, nothing to read: no link
-        for no_response in [JobResult::cancelled(), JobResult::default()] {
-            let spawned = callback(&meta, 0, &no_response, None).unwrap();
+        for no_response in [JobResult::cancelled(0), JobResult::none(0)] {
+            let spawned = callback(&meta, &no_response, None).unwrap();
             let body: serde_json::Value = serde_json::from_slice(&spawned.body).unwrap();
             assert!(body["data"]["result"].get("url").is_none());
         }
@@ -443,21 +439,21 @@ mod tests {
     fn a_callback_goes_on_the_trace_of_the_attempt_with_its_flags() {
         let meta = meta(CallbackMode::Webhook, None);
         let attempt = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00".to_owned();
-        let spawned = callback(&meta, 0, &http(200, "ok"), Some(attempt.clone())).unwrap();
+        let spawned = callback(&meta, &http(200, "ok"), Some(attempt.clone())).unwrap();
         // not sampled stays not sampled
         assert_eq!(spawned.meta.traceparent, Some(attempt));
         // with no trace of the attempt (a cancel) the one of the job goes on
         let mut of_the_job = self::meta(CallbackMode::Webhook, None);
         of_the_job.traceparent =
             Some("00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01".into());
-        let spawned = callback(&of_the_job, 0, &http(200, "ok"), None).unwrap();
+        let spawned = callback(&of_the_job, &http(200, "ok"), None).unwrap();
         assert_eq!(spawned.meta.traceparent, of_the_job.traceparent);
     }
 
     #[test]
     fn the_types_filter_a_webhook() {
         let meta = meta(CallbackMode::Webhook, Some(vec![CallbackType::Failed]));
-        assert!(callback(&meta, 0, &http(200, "ok"), None).is_none());
-        assert!(callback(&meta, 0, &http(500, ""), None).is_some());
+        assert!(callback(&meta, &http(200, "ok"), None).is_none());
+        assert!(callback(&meta, &http(500, ""), None).is_some());
     }
 }
