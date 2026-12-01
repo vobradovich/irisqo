@@ -1,5 +1,5 @@
 {% import "ui/partials/copy.html" as c -%}
-<div id="instances" class="table-wrap"{% if list.live %} hx-get="{{ list.table_href }}" hx-trigger="every 5s" hx-swap="outerMorph"{% endif %}>
+<div id="instances" class="table-wrap" tabindex="0" role="region" aria-label="Instances"{% if list.live %} hx-get="{{ list.table_href }}" hx-trigger="every 5s" hx-swap="outerMorph"{% endif %}>
   {% if list.rows.is_empty() %}
   <p class="empty">{{ list.empty }}</p>
   {% else %}

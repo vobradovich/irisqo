@@ -55,7 +55,7 @@
         {% for (name, value) in job.headers %}<dt>{{ name }}</dt><dd>{{ value }}</dd>{% endfor %}
       </dl>
       {% endif %}
-      <h3 class="with-copy">Body · {{ job.body_size }} B{% if job.body_size > 0 %}{{ c::copy_next("body") }}{% endif %}</h3>
+      <h3 class="with-copy">Body · {{ job.body_size }} B{% if job.body_size > 0 %}{{ c::copy_next("body preview") }}{% endif %}</h3>
       {% if job.body_size > 0 %}<pre class="body">{{ job.body }}</pre>{% else %}<p class="muted">empty</p>{% endif %}
     </article>
 
@@ -69,7 +69,7 @@
         {% for (name, value) in r.headers %}<dt>{{ name }}</dt><dd>{{ value }}</dd>{% endfor %}
       </dl>
       {% endif %}
-      <h3 class="with-copy">Body · {{ r.body_size }} B{% if r.body_size > 0 %}{{ c::copy_next("body") }}{% endif %}</h3>
+      <h3 class="with-copy">Body · {{ r.body_size }} B{% if r.body_size > 0 %}{{ c::copy_next("body preview") }}{% endif %}</h3>
       {% if r.body_size > 0 %}<pre class="body">{{ r.body }}</pre>{% else %}<p class="muted">empty</p>{% endif %}
       {% else %}
       <p class="muted">No result yet: the job is {{ job.row.status }}. The response of a retried attempt is not kept, only the final one.</p>

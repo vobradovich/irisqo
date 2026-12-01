@@ -227,13 +227,29 @@ body > header nav li { padding: 0; margin: 0; }
   box-shadow: inset 0 1px 0 var(--hi), 0 2px 8px var(--shadow);
 }
 .head-links a[aria-current="page"] svg { color: var(--accent); }
-/* the brand: the logo, the name, and the version under it (a link to the repository) */
-.brand-box { display: flex; align-items: center; gap: 0.625rem; }
-.brand-logo { display: block; margin: 0; padding: 0; line-height: 0; }
-.brand-logo img { display: block; }
-.brand-text { display: flex; flex-direction: column; gap: 1px; }
+/* the brand: one link for the logo and the name, the version under the name (a link to the repository) */
+.brand-box {
+  display: grid;
+  grid-template-columns: auto auto;
+  grid-template-rows: auto auto;
+  column-gap: 0.625rem;
+  row-gap: 1px;
+  align-items: center;
+}
+.brand-home {
+  grid-area: 1 / 1 / 3 / 3;
+  display: grid;
+  grid-template: subgrid / subgrid;
+  align-items: center;
+  margin: 0;
+  padding: 0;
+  text-decoration: none;
+}
+.brand-home img { display: block; grid-area: 1 / 1 / 3 / 2; }
 .brand {
   display: block;
+  grid-area: 1 / 2;
+  align-self: end;
   margin: 0;
   padding: 0;
   color: var(--text);
@@ -244,6 +260,8 @@ body > header nav li { padding: 0; margin: 0; }
 }
 .version {
   display: block;
+  grid-area: 2 / 2;
+  align-self: start;
   margin: 0;
   padding: 0;
   color: var(--muted);
@@ -275,9 +293,8 @@ body > header .header-icon:focus-visible,
 body > header .header-icon[aria-current="page"] { background: var(--hover); color: var(--text); }
 form.logout { margin: 0; }
 .theme-toggle svg { display: none; }
-[data-theme-choice="auto"] .theme-toggle .i-auto,
-[data-theme-choice="light"] .theme-toggle .i-light,
-[data-theme-choice="dark"] .theme-toggle .i-dark { display: block; }
+[data-theme-shown="light"] .theme-toggle .i-light,
+[data-theme-shown="dark"] .theme-toggle .i-dark { display: block; }
 body > main { padding-top: 1.75rem; padding-bottom: 3rem; }
 /* The header narrows in three steps, each keeping one row for as long as it can:
    1. below 63rem the names of the sections go (their icons stay), and the row still fits
@@ -298,8 +315,9 @@ body > main { padding-top: 1.75rem; padding-bottom: 3rem; }
 @media (max-width: 36rem) {
   body > header > nav,
   body > main { padding-inline: 1rem; }
-  .brand-text { display: none; }
-}
+  .brand-box, .brand-home { display: block; line-height: 0; }
+  .brand { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .version { display: none; }
 }
 
 /* Layout */
@@ -712,18 +730,38 @@ main:has(> #jobs-live) > #jobs-live > .pager { order: 4; }
   text-transform: uppercase;
   letter-spacing: 0.02em;
 }
-.jobs-list { margin: 0; padding: 0; list-style: none; }
-.jobs-list > li { margin: 0; padding: 0; list-style: none; border-bottom: 1px solid var(--line); }
+/* A row is its cells over the summary of its history, so the links and the copy buttons stay
+   out of the summary. The summary fills the item for its focus ring; a click on the row opens
+   the history (ui.js). The list is as wide as its rows. */
+.jobs-list { margin: 0; padding: 0; list-style: none; min-width: 64rem; }
+.jobs-list > li { position: relative; margin: 0; padding: 0; list-style: none; border-bottom: 1px solid var(--line); }
+.job-row { position: relative; z-index: 1; font-size: 0.875rem; cursor: pointer; }
+.job-row a, .job-row button { cursor: pointer; }
 .jobs-list details { margin: 0; border: 0; padding: 0; }
 .jobs-list summary {
-  cursor: pointer;
-  font-size: 0.875rem;
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  padding: 0;
   list-style: none;
+  cursor: pointer;
 }
 .jobs-list summary::-webkit-details-marker { display: none; }
 .jobs-list summary::after { display: none; }
-.jobs-list details[open] > summary { background: var(--accent-wash); }
-.jobs-list summary:hover { background: var(--hover); }
+/* the focus ring of the summary, drawn over the row and the history that cover it */
+.jobs-list summary:focus-visible { outline: none; }
+.jobs-list > li:has(> details > summary:focus-visible)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: 0.25rem;
+  box-shadow: inset 0 0 0 2px var(--accent);
+  pointer-events: none;
+}
+.jobs-list > li:has(> details[open]) > .job-row { background: var(--accent-wash); }
+.jobs-list > li > .job-row:hover { background: var(--hover); }
+.jobs-list .history { position: relative; z-index: 1; cursor: auto; }
 .request { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
 .method {
   flex: none;
@@ -825,6 +863,8 @@ pre.body {
   overflow-x: auto;
   border-radius: 1.25rem;
 }
+/* focusable, so the keyboard scrolls a table wider than the window */
+.table-wrap:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* Pico paints the cells with the page ground: the glass shows through instead */
 .table-wrap th,
 .table-wrap td { background: transparent; }
@@ -985,10 +1025,14 @@ button.copy {
 }
 button.copy:hover,
 button.copy:focus-visible { background: var(--hover); color: var(--text); }
-button.copy .i-done { display: none; }
+button.copy .i-done,
+button.copy .i-fail { display: none; }
 button.copy.done { color: var(--success); }
-button.copy.done .i-copy { display: none; }
-button.copy.done .i-done { display: block; }
+button.copy.failed { color: var(--danger); }
+button.copy.done .i-copy,
+button.copy.failed .i-copy { display: none; }
+button.copy.done .i-done,
+button.copy.failed .i-fail { display: block; }
 .jobs-list .copy,
 .table-wrap .copy,
 .timeline .copy { opacity: 0; transition: opacity 0.15s; }
@@ -996,7 +1040,10 @@ button.copy.done .i-done { display: block; }
 .table-wrap tr:hover .copy,
 .timeline li:hover .copy,
 .copy:focus-visible,
-.copy.done { opacity: 1; }
+.copy.done,
+.copy.failed { opacity: 1; }
+/* the field of the fallback copy: selectable, never seen */
+.copy-field { position: fixed; top: 0; opacity: 0; }
 @media (hover: none) {
   .jobs-list .copy,
   .table-wrap .copy,

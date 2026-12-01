@@ -46,6 +46,12 @@ const ASSETS: &[Asset] = &[
         immutable: false,
     },
     Asset {
+        name: "ui.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../../../assets/ui.js"),
+        immutable: false,
+    },
+    Asset {
         name: "tz.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../../../assets/tz.js"),
