@@ -150,6 +150,7 @@ The forwarded headers are stored for the target and never given back: the API
 Every delivery also carries:
 - `Irisqo-Job-Id` - the job, the same on every attempt: delivery is at least once, use it to drop duplicates;
 - `Irisqo-Attempt` - the attempt, from 0;
+- `Irisqo-Job-Key` - the `key` of the job, when it has one in ASCII (a schedule run: `{schedule}-{ULID}`);
 - `Irisqo-Schedule-Id` - the schedule of a schedule run (every run is a new job);
 - `traceparent`/`tracestate` - the trace context (see Telemetry).
 

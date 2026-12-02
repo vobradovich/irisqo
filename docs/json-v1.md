@@ -38,7 +38,7 @@ returns. `/to/` and the "New job" form take the same fields as flat parameters.
 | `headers` | object of strings | — | Headers for the target. Names that differ only by case are refused. |
 | `body` | any JSON | — | A string is sent as it is, any other value as JSON text (`content-type` defaults to JSON). |
 | `body_base64` | string | — | Base64 of a binary body. Not together with `body`. |
-| `key` | string | — | A repeated key returns the existing job. With `cron` or `interval`, the schedule id. |
+| `key` | string | — | A repeated key returns the existing job. Sent to the target as `Irisqo-Job-Key` when it is ASCII. With `cron` or `interval`, the schedule id. |
 | `at` | string or number | now | RFC 3339 time or unix seconds. Not together with `delay`. A time in the past runs now. |
 | `delay` | number | — | Seconds from now. Not together with `at`. |
 | `retry` | object or string | no retries | See [Retry](#retry). |

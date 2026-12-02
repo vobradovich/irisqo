@@ -53,6 +53,37 @@ async fn only_allowed_headers_are_forwarded(pool: PgPool) -> anyhow::Result<()> 
     assert_eq!(got.get("irisqo-job-id"), Some(&job_id.to_string()));
     assert_eq!(got.get("irisqo-attempt").map(String::as_str), Some("0"));
     assert!(!got.contains_key("irisqo-schedule-id"));
+    assert!(!got.contains_key("irisqo-job-key"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn delivery_carries_an_ascii_job_key(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    // "order-42" and "заказ-42", the second is not a header value
+    let mut ids = Vec::new();
+    for key in ["order-42", "%D0%B7%D0%B0%D0%BA%D0%B0%D0%B7-42"] {
+        let target = format!("http://{addr}/echo?headers=1&_key={key}");
+        let response = common::create(&state, addr, &target).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        ids.push(
+            common::header(&response, "irisqo-job-id")
+                .and_then(|v| v.parse::<i64>().ok())
+                .expect("irisqo-job-id"),
+        );
+    }
+
+    common::run_enqueued(&state).await;
+
+    let ascii = received_headers(&pool, ids[0]).await;
+    assert_eq!(
+        ascii.get("irisqo-job-key").map(String::as_str),
+        Some("order-42")
+    );
+    let other = received_headers(&pool, ids[1]).await;
+    assert!(!other.contains_key("irisqo-job-key"));
+    assert!(other.contains_key("irisqo-job-id"));
     Ok(())
 }
 
