@@ -924,6 +924,36 @@ async fn enqueue_v1_checks_the_form_of_key_and_flow(pool: PgPool) -> anyhow::Res
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
+async fn enqueue_v1_refuses_a_header_that_irisqo_sets(pool: PgPool) -> anyhow::Result<()> {
+    for name in [
+        "Irisqo-Job-Key",
+        "irisqo-schedule-id",
+        "Host",
+        "content-length",
+        "traceparent",
+        "",
+    ] {
+        let job = serde_json::json!({ "url": "http://localhost/x", "headers": { name: "v" } });
+        let err = sqlx::query_scalar::<_, i64>("SELECT enqueue_v1($1::jsonb)")
+            .bind(job.to_string())
+            .fetch_one(&pool)
+            .await
+            .expect_err("rejected");
+        assert!(
+            err.to_string()
+                .contains("invalid job: headers may not have a reserved name"),
+            "{name}: {err}"
+        );
+    }
+    sqlx::query_scalar::<_, i64>(
+        r#"SELECT enqueue_v1('{"url": "http://localhost/x", "headers": {"X-Irisqo-Note": "v"}}')"#,
+    )
+    .fetch_one(&pool)
+    .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
 async fn enqueue_v1_stores_the_retry_policy(pool: PgPool) -> anyhow::Result<()> {
     use irisqo::models::{JobMeta, JobRetry};
     use serde_json::json;

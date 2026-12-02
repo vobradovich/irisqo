@@ -171,6 +171,11 @@ BEGIN
                      FROM jsonb_each(coalesce(nullif(job->'headers', 'null'::jsonb), '{}')) h
                      WHERE jsonb_typeof(h.value) <> 'string')
             THEN 'header values must be strings'
+        WHEN EXISTS (SELECT 1 FROM jsonb_object_keys(coalesce(v_headers, '{}')) k
+                     WHERE lower(k) IN ('', 'host', 'content-length', 'transfer-encoding',
+                                        'connection', 'traceparent', 'tracestate')
+                        OR lower(k) LIKE 'irisqo-%')
+            THEN 'headers may not have a reserved name'
         WHEN jsonb_typeof(job->'body') <> 'null' AND jsonb_typeof(job->'body_base64') <> 'null'
             THEN 'body and body_base64 are exclusive'
         WHEN jsonb_typeof(job->'body_base64') NOT IN ('string', 'null')
