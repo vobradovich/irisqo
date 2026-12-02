@@ -267,6 +267,9 @@ Only the format is checked, not the target (no DNS, no private-address check). N
 - `c_url`, an http(s) URL of the characters of RFC 3986 only
   (`[user@]host[:port][path][?query][#fragment]`), is narrower than what the server reads: a URL
   that passes is one the server can read;
+- a header of the job may not have a reserved name, as in the API: `host`, `content-length`,
+  `transfer-encoding`, `connection`, `traceparent`, `tracestate`, an empty one or any `irisqo-*`
+  (irisqo sets those on delivery, and the target may trust them), whatever the case;
 - the fields that are not known are named in the error (`fields that are not known: a, b`), of
   the job and of its callback;
 - a retry policy is an object; no retries said out loud is `{"policy": "fixed", "count": 0}`,
