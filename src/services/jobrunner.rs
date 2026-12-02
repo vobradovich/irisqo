@@ -299,6 +299,7 @@ async fn job_run_http(
             job_id,
             attempt,
             job.schedule_id.as_deref(),
+            job.key.as_deref(),
         );
     }
     // the signed text has the body as it is sent
@@ -466,17 +467,22 @@ async fn read_limited(
 }
 
 /// Lets the target recognize a redelivery (delivery is at least once): the same
-/// `irisqo-job-id` with a higher `irisqo-attempt`. A schedule run is a new job.
+/// `irisqo-job-id` with a higher `irisqo-attempt`, and the `key` the job was queued with.
 fn add_delivery_headers(
     headers: &mut hyper::HeaderMap,
     job_id: i64,
     attempt: i32,
     schedule_id: Option<&str>,
+    key: Option<&str>,
 ) {
     headers.insert("irisqo-job-id", job_id.into());
     headers.insert("irisqo-attempt", attempt.into());
     if let Some(value) = schedule_id.and_then(|s| HeaderValue::from_str(s).ok()) {
         headers.insert("irisqo-schedule-id", value);
+    }
+    // a key that is not a header value (not ASCII) is not sent, as in a relay
+    if let Some(value) = key.and_then(|k| HeaderValue::from_str(k).ok()) {
+        headers.insert("irisqo-job-key", value);
     }
 }
 
