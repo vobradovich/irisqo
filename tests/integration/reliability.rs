@@ -1453,22 +1453,6 @@ async fn a_full_flow_does_not_cost_its_backlog(pool: PgPool) -> anyhow::Result<(
     Ok(())
 }
 
-/// Inserts `n` noop jobs of the flow `flow` straight into `waiting`.
-async fn insert_in_flow(pool: &PgPool, flow: &str, n: i32) {
-    sqlx::query(
-        "WITH a AS (
-            INSERT INTO jobs(meta) SELECT '{\"sink\": \"noop\", \"timeout\": 1000}'::jsonb
-            FROM generate_series(1, $2) RETURNING id
-        )
-        INSERT INTO waiting(id, flow_key) SELECT id, $1 FROM a",
-    )
-    .bind(flow)
-    .bind(n)
-    .execute(pool)
-    .await
-    .expect("insert in flow");
-}
-
 /// The claimed jobs by flow, by name (`None` for the jobs without a flow).
 async fn claimed_by_flow(pool: &PgPool) -> Vec<(Option<String>, i64)> {
     sqlx::query_as("SELECT flow_key, count(*) FROM claimed GROUP BY 1 ORDER BY 1")
@@ -1485,8 +1469,8 @@ async fn a_declared_flow_promotes_its_concurrency_and_a_free_place_goes_to_the_n
     sqlx::query("INSERT INTO flows(flow_id, concurrency) VALUES ('big', 100), ('small', 10)")
         .execute(&pool)
         .await?;
-    insert_in_flow(&pool, "big", 200).await;
-    insert_in_flow(&pool, "small", 200).await;
+    common::insert_in_flow(&pool, "big", 200).await;
+    common::insert_in_flow(&pool, "small", 200).await;
 
     // each flow fills its places, in the order of its jobs
     assert_eq!(common::promote_sweep(&state).await, 110);
@@ -1509,8 +1493,8 @@ async fn a_declared_flow_promotes_its_concurrency_and_a_free_place_goes_to_the_n
     sqlx::query("DELETE FROM claimed WHERE id = (SELECT min(id) FROM claimed)")
         .execute(&pool)
         .await?;
-    let moved = db::jobqueue::promote_flows(&pool, &["big"]).await?;
-    assert_eq!(moved, 1);
+    let moved = db::jobqueue::promote_flows(&pool, &["big".to_owned()]).await?;
+    assert_eq!(moved, (1, vec![]));
     assert_eq!((promoted("big").await, promoted("small").await), (37, 10));
     Ok(())
 }
@@ -1521,8 +1505,8 @@ async fn the_undeclared_part_leaves_the_declared_flows_alone(pool: PgPool) -> an
     sqlx::query("INSERT INTO flows(flow_id, concurrency, paused) VALUES ('d', 2, true)")
         .execute(&pool)
         .await?;
-    insert_in_flow(&pool, "d", 5).await;
-    insert_in_flow(&pool, "u", 5).await;
+    common::insert_in_flow(&pool, "d", 5).await;
+    common::insert_in_flow(&pool, "u", 5).await;
 
     // a paused declared flow gives nothing, whichever part goes first
     common::fetch(&state, 10).await;
@@ -1544,8 +1528,8 @@ async fn a_claim_tells_how_long_each_job_waited_and_its_class(pool: PgPool) -> a
     sqlx::query("INSERT INTO flows(flow_id, concurrency) VALUES ('d', 5)")
         .execute(&pool)
         .await?;
-    insert_in_flow(&pool, "d", 2).await;
-    insert_in_flow(&pool, "u", 1).await;
+    common::insert_in_flow(&pool, "d", 2).await;
+    common::insert_in_flow(&pool, "u", 1).await;
     common::insert_enqueued(&pool, 1).await;
     sqlx::query("SELECT promote_sweep_v1('i', 10, 1000)")
         .execute(&pool)
@@ -1575,7 +1559,7 @@ async fn a_claim_tells_how_long_each_job_waited_and_its_class(pool: PgPool) -> a
 async fn the_undeclared_flows_take_turns(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state(pool.clone());
     for name in ["k0", "k1", "k2", "k3", "k4", "k5"] {
-        insert_in_flow(&pool, name, 2).await;
+        common::insert_in_flow(&pool, name, 2).await;
     }
     irisqo::features::instances::live(&pool, &state.instance_id, &["worker"]).await?;
     let mut turns = Vec::new();
@@ -1623,7 +1607,7 @@ async fn the_walk_over_busy_or_paused_flows_moves_on_without_a_claim(
     let state = common::state(pool.clone());
     irisqo::features::instances::live(&pool, &state.instance_id, &["worker"]).await?;
     for i in 0..600 {
-        insert_in_flow(&pool, &format!("a{i:03}"), 2).await;
+        common::insert_in_flow(&pool, &format!("a{i:03}"), 2).await;
     }
     hold_one_job_per_flow(&pool).await;
     sqlx::query(
@@ -1632,7 +1616,7 @@ async fn the_walk_over_busy_or_paused_flows_moves_on_without_a_claim(
     )
     .execute(&pool)
     .await?;
-    insert_in_flow(&pool, "z", 1).await;
+    common::insert_in_flow(&pool, "z", 1).await;
 
     // a claim looks at 256 names at least; an empty one still moves the cursor
     let mut turns = Vec::new();
@@ -1642,6 +1626,28 @@ async fn the_walk_over_busy_or_paused_flows_moves_on_without_a_claim(
     }
     let turn = |n: usize, after: &str| (n, Some(after.to_owned()));
     assert_eq!(turns, [turn(0, "a255"), turn(0, "a511"), turn(1, "z")]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn the_scheduler_goes_on_past_a_pass_over_mostly_busy_flows(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    irisqo::features::instances::live(&pool, &state.instance_id, &["scheduler"]).await?;
+    for i in 0..390 {
+        common::insert_in_flow(&pool, &format!("a{i:03}"), 2).await;
+    }
+    hold_one_job_per_flow(&pool).await;
+    for i in 390..600 {
+        common::insert_in_flow(&pool, &format!("a{i:03}"), 1).await;
+    }
+    // a pass looks at 400 names: the first one finds only 10 of the 210 free flows
+    SchedulerService::new(Arc::clone(&state)).tick().await;
+    assert_eq!(
+        common::count(&pool, "SELECT count(*) FROM enqueued").await,
+        210
+    );
     Ok(())
 }
 
@@ -1696,7 +1702,7 @@ async fn a_claim_does_not_slow_down_with_thousands_of_busy_undeclared_flows(
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn concurrent_claims_start_one_job_of_an_undeclared_flow(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state(pool.clone());
-    insert_in_flow(&pool, "u", 20).await;
+    common::insert_in_flow(&pool, "u", 20).await;
     for _ in 0..5 {
         let claims: Vec<_> = (0..8)
             .map(|_| {
@@ -1790,21 +1796,14 @@ async fn a_batch_promotion_skips_a_name_another_promotion_holds_and_never_gives_
         enqueue_in_flow(&pool, "q").await;
     }
     let mut holder = pool.begin().await?;
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':' || 'q', 0))",
-    )
-    .execute(&mut *holder)
-    .await?;
-    let promote = || async {
-        sqlx::query_scalar::<_, i32>("SELECT promote_flows_v1(ARRAY['q', 'q'], 1000)")
-            .fetch_one(&pool)
-            .await
-    };
-    assert_eq!(promote().await?, 0);
+    irisqo::features::flows::db::lock_flow(&mut holder, "q").await?;
+    let keys = ["q".to_owned(), "q".to_owned()];
+    let promote = || db::jobqueue::promote_flows(&pool, &keys);
+    assert_eq!(promote().await?, (0, vec!["q".to_owned()]));
     holder.commit().await?;
-    assert_eq!(promote().await?, 1);
+    assert_eq!(promote().await?, (1, vec![]));
     // the name has its place now: a second call, with the head of the first still there, adds none
-    assert_eq!(promote().await?, 0);
+    assert_eq!(promote().await?, (0, vec![]));
     assert_eq!(
         common::count(&pool, "SELECT count(*) FROM enqueued").await,
         1
@@ -1862,15 +1861,15 @@ async fn a_claim_takes_its_class_first_and_fills_the_rest_from_the_other(
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
-async fn flow_rate_free_counts_the_starts_a_bucket_holds(pool: PgPool) -> anyhow::Result<()> {
+async fn flow_rate_left_counts_the_starts_a_bucket_holds(pool: PgPool) -> anyhow::Result<()> {
     // no rate, idle, a year idle, half the debt, one start short of a refill, a full debt
     let free: (i32, i32, i32, i32, i32, i32) = sqlx::query_as(
-        "SELECT flow_rate_free_v1(NULL, 60, NULL),
-                flow_rate_free_v1(10, 60, NULL),
-                flow_rate_free_v1(10, 60, now() - interval '1 year'),
-                flow_rate_free_v1(10, 60, now() + interval '30 seconds'),
-                flow_rate_free_v1(10, 60, now() + interval '59 seconds'),
-                flow_rate_free_v1(10, 60, now() + interval '1 hour')",
+        "SELECT flow_rate_left_v1(NULL, 60, NULL),
+                flow_rate_left_v1(10, 60, NULL),
+                flow_rate_left_v1(10, 60, now() - interval '1 year'),
+                flow_rate_left_v1(10, 60, now() + interval '30 seconds'),
+                flow_rate_left_v1(10, 60, now() + interval '59 seconds'),
+                flow_rate_left_v1(10, 60, now() + interval '1 hour')",
     )
     .fetch_one(&pool)
     .await?;
@@ -2182,7 +2181,7 @@ async fn a_finished_job_hands_its_place_to_the_next_job_of_the_flow(
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
-async fn a_place_handed_over_while_the_flow_is_locked_is_taken_by_the_next_pass(
+async fn a_locked_flow_is_tried_again_while_other_flows_keep_waking_the_promoter(
     pool: PgPool,
 ) -> anyhow::Result<()> {
     let state = common::state(pool.clone());
@@ -2190,20 +2189,100 @@ async fn a_place_handed_over_while_the_flow_is_locked_is_taken_by_the_next_pass(
         enqueue_in_flow(&pool, "q").await;
     }
     let jobs = common::fetch(&state, 10).await;
-    assert_eq!(jobs.len(), 1);
-
-    // another transaction holds the lock of the flow: the hand-over skips it, and does not wait
+    let promoter = tokio::spawn({
+        let state = state.clone();
+        async move { irisqo::services::promoter::run(&state).await }
+    });
+    // another transaction holds the lock of the flow: the promoter skips it, and does not wait
     let mut lock = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':q', 0))")
-        .execute(&mut *lock)
-        .await?;
+    irisqo::features::flows::db::lock_flow(&mut lock, "q").await?;
     without_waiting(complete_in_flow(&state, &jobs[0], "q")).await;
-    lock.commit().await?;
-    assert_eq!(flow_queue(&pool, "q").await, (0, 1));
 
-    // the pass of the scheduler finds the free place
+    // another flow hands its key over all the time: the retry of `q` still comes
+    let noise = tokio::spawn({
+        let state = state.clone();
+        async move {
+            loop {
+                state.wake_promoter(["other"]);
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(flow_queue(&pool, "q").await, (0, 1));
+    lock.commit().await?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while flow_queue(&pool, "q").await != (1, 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the locked flow was not tried again");
+    noise.abort();
+    state.shutdown_token.cancel();
+    promoter.await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_cancel_and_a_retry_by_a_user_hand_the_flow_to_the_promoter(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let first = enqueue_in_flow(&pool, "q").await;
+    enqueue_in_flow(&pool, "q").await;
     assert_eq!(common::promote_sweep(&state).await, 1);
+
+    // the cancel of a promoted job frees its place
+    let cancel = format!("http://{addr}/api/v1/jobs/{first}/cancel");
+    let response = common::request(&state, Method::POST, &cancel).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(flow_queue(&pool, "q").await, (0, 1));
+    assert_eq!(common::promote_pending(&state).await, 1);
+
+    // a retry puts the job back in `waiting`; it gets the place the second one frees
+    let jobs = common::claim(&state, 10).await;
+    complete_in_flow(&state, &jobs[0], "q").await;
+    assert_eq!(common::promote_pending(&state).await, 0);
+    let retry = format!("http://{addr}/api/v1/jobs/{first}/retry");
+    let response = common::request(&state, Method::POST, &retry).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(flow_queue(&pool, "q").await, (0, 1));
+    assert_eq!(common::promote_pending(&state).await, 1);
     assert_eq!(flow_queue(&pool, "q").await, (1, 0));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_callback_of_a_flow_is_handed_to_the_promoter(pool: PgPool) -> anyhow::Result<()> {
+    use irisqo::models::{FlowKey, JobCreate, JobMeta};
+    use irisqo::services::jobrunner::{Completion, Outcome};
+
+    let state = common::state(pool.clone());
+    let id: i64 = sqlx::query_scalar("SELECT enqueue_v1('{\"url\": \"http://localhost/x\"}')")
+        .fetch_one(&pool)
+        .await?;
+    let job = common::claim(&state, 10).await.remove(0);
+    assert_eq!(job.job.id, id);
+    let callback = JobCreate {
+        meta: JobMeta {
+            flow_key: FlowKey::try_from("cb".to_owned()).ok(),
+            ..JobMeta::default()
+        },
+        ..JobCreate::default()
+    };
+    let completion = Completion {
+        job_id: id,
+        schedule_id: None,
+        result: irisqo::features::results::JobResult::none(job.attempt),
+        callback: Some(Box::new(callback)),
+        flow_key: None,
+    };
+    irisqo::services::jobrunner::complete(&state, vec![Outcome::Done(completion)]).await;
+    assert_eq!(flow_queue(&pool, "cb").await, (0, 1));
+    assert_eq!(common::promote_pending(&state).await, 1);
+    assert_eq!(flow_queue(&pool, "cb").await, (1, 0));
     Ok(())
 }
 

@@ -118,7 +118,7 @@ impl Options {
             })
             .sum();
         // the promoter, a task of the processes that make its keys (`services::run`)
-        let promoter = u32::from(roles.contains(Role::Worker) || roles.serves_clients());
+        let promoter = u32::from(roles.runs_promoter());
         // heartbeat 1, spare 1 (the `/ready` probe)
         services + promoter + 1 + 1
     }
@@ -248,6 +248,13 @@ impl Roles {
     #[must_use]
     pub fn serves_clients(&self) -> bool {
         self.contains(Role::Api) || self.contains(Role::Ui)
+    }
+
+    /// Whether the instance runs the promoter: its keys come from the worker's completer, the API
+    /// and the UI.
+    #[must_use]
+    pub fn runs_promoter(&self) -> bool {
+        self.contains(Role::Worker) || self.serves_clients()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Role> + '_ {

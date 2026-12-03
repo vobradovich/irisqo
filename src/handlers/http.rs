@@ -181,7 +181,7 @@ pub async fn create_job(
             if created && job_type == "immediate" {
                 // a job of a flow waits for a place: the promoter gives it one and wakes the workers
                 match &flow_key {
-                    Some(key) => state.promote_later([key.as_str()]),
+                    Some(key) => state.wake_promoter([key.as_str()]),
                     None => state.wake_workers(),
                 }
             }

@@ -116,7 +116,8 @@ CREATE INDEX ix_scheduled_at ON scheduled (at, id);  -- the order of promote: OR
 ```
 
 The scheduler moves the due jobs, oldest first, to `enqueued` in one statement (`enqueue_scheduled`). `at` is kept,
-so the queue lag counts from the moment the job was due.
+so the queue lag counts from the moment the job was due. Its cached plan can read the whole table, as the claim's
+([Postgres settings](#postgres-settings)): 235 ms for 1000 jobs out of 150 000.
 
 A retry with a delay goes back to `scheduled`, whatever its flow.
 
@@ -156,9 +157,14 @@ CREATE TABLE enqueued (
     flow_key  text NULL,
     priority int NOT NULL DEFAULT 0
 );
-CREATE INDEX ix_enqueued_candidates ON enqueued ((flow_key IS NULL), priority DESC, attempt, id);
-CREATE INDEX ix_enqueued_flow       ON enqueued (flow_key) WHERE flow_key IS NOT NULL;
+CREATE INDEX ix_enqueued_plain     ON enqueued (priority DESC, attempt, id) WHERE flow_key IS NULL;
+CREATE INDEX ix_enqueued_promoted  ON enqueued (priority DESC, attempt, id) WHERE flow_key IS NOT NULL;
+CREATE INDEX ix_enqueued_flow      ON enqueued (flow_key) WHERE flow_key IS NOT NULL;
 ```
+
+A partial index per class, not one on `(flow_key IS NULL)`: with the value of a parameter Postgres rewrites
+`(flow_key IS NULL) = false` as `flow_key IS NOT NULL`, which that index does not match, and the claim of the jobs
+of the flows read and sorted all of `enqueued`.
 
 ### 4. claimed: running
 
@@ -269,6 +275,29 @@ will come in a migration of its own.
 due row of `scheduled`; `waiting` is left out. The same numbers go to `irisqo.queue.depth{state}` and
 `irisqo.queue.lag`.
 
+## Postgres settings
+
+A queue of thousands of jobs a second needs `autovacuum_naptime = 10s` (the default is 1 min). The queue
+tables are vacuumed and analyzed after every 1000 changes ([States](#1-scheduled-waits-for-its-time)), but
+autovacuum visits a database once per `autovacuum_naptime`, and until then:
+
+- every claim reads through the jobs deleted since its last visit. With the default, 5000 jobs a second on one
+  instance made a claim 3 times slower by the end of each minute (0.6 to 1.8 ms);
+- the plans keep the row counts of the last `ANALYZE`. The service prepares its statements, and Postgres caches a
+  generic plan of each: one made after an `ANALYZE` of a near-empty `enqueued` reads and sorts the whole table for
+  every claim (33 ms with 150 000 jobs queued instead of 1.3 ms). A backlog that grows from an empty queue (a burst,
+  a target down) slows the claim as it grows. With the default, at 8000 jobs a second a short stall became
+  115 000 jobs queued and 2000 to 3000 jobs a second for 45 s, until the next visit.
+
+The service keeps the cached plans: planning each claim would cost 0.1 to 0.15 ms, 6 to 12 % more database CPU,
+while the setting bounds a stale plan to 10 s. The setting is server-wide:
+`postgresql.conf`, `ALTER SYSTEM SET autovacuum_naptime = '10s'` and `SELECT pg_reload_conf()`, or the parameter
+group of a managed Postgres.
+
+No setting helps while a transaction stays open: autovacuum keeps every row deleted after it started. Set
+`idle_in_transaction_session_timeout`, and watch `age(backend_xmin)` in `pg_stat_activity` and the `xmin` of the
+replication slots (a replica with `hot_standby_feedback`).
+
 ## Functions
 
 ### enqueue_v1
@@ -326,7 +355,10 @@ Only the format is checked, not the target (no DNS, no private-address check). N
 
 A statement of the service, not a function. It deletes up to `$1` rows of `enqueued`: first the jobs without a flow
 when `$4`, those with one otherwise (the service flips a coin, 50/50), by `priority DESC`, `attempt`, `id`
-(`FOR UPDATE SKIP LOCKED`), and the other class fills what is left. Then it writes `history`, inserts into `claimed` for
+(`FOR UPDATE SKIP LOCKED`), and the other class fills what is left. Each class is read with its literal predicate,
+`flow_key IS NULL` or `IS NOT NULL`, so its partial index matches whatever the coin; the coin only sets the limits.
+Its plan is cached, and stale until the next `ANALYZE` ([Postgres settings](#postgres-settings)).
+Then it writes `history`, inserts into `claimed` for
 the instance `$2` with `until = clock_timestamp() + $3`, and returns the jobs with the columns of `jobs` a worker needs.
 `waited`: seconds from `enqueued.at` to the claim. `flow_declared`: `true` declared, `false` undeclared, `NULL` without
 a flow. The service records both as `irisqo.job.queue.duration{job.flow}`.
@@ -346,13 +378,19 @@ The promotion functions run with `enable_bitmapscan` and `enable_seqscan` off. A
 entries: `ix_claimed_flow` grew to thousands of dead entries per live row, and one count read about 1300 heap blocks
 (1.5 ms instead of 0.01 ms). An index scan marks them.
 
+Both delete the rows of `waiting` they locked by `ctid` (a TID scan), not by `id`. By `id` the planner may read the
+whole `ix_waiting_flow`, where `id` is the last column: an `ANALYZE` of a near-empty `waiting` against a bloated
+`waiting_pkey` gave that plan, and it stayed until the next `ANALYZE`, each promotion slower as `waiting` grew.
+
 ### promote_flows_v1
 
-`promote_flows_v1(p_keys text[], p_max int) RETURNS int`: tries the locks of the names in a statement of their own
-and skips the ones taken (the only place that takes them in SQL). The locked undeclared names (no row in `flows`,
+`promote_flows_v1(p_keys text[], p_max int, OUT o_moved int, OUT o_skipped text[])`: tries the locks of the names in
+a statement of their own and skips the ones taken (the only place that takes them in SQL); `o_skipped` names them,
+`o_moved` counts the jobs moved. The locked undeclared names (no row in `flows`,
 nothing in `claimed` or `enqueued`) get one head job each in one statement; the locked declared ones go through
 `promote_flow_v1`. It moves at most `p_max` jobs in all, whatever the concurrency of the flows: the caller repeats for
-the rest. Called by the promoter of the service with the flows that lost or got a job.
+the rest. Called by the promoter of the service with the flows that lost or got a job; the promoter tries the
+skipped ones again 50 ms later, when the holder has committed.
 
 ### promote_sweep_v1
 
@@ -371,8 +409,8 @@ undeclared ones; the other class gets the rest.
   heartbeat for the promotion. The `NOT EXISTS` checks carry `OFFSET 0`: without it the planner hashes the
   whole walk and loses the order. Runs with `enable_seqscan` off.
 
-### flow_rate_free_v1
+### flow_rate_left_v1
 
-`flow_rate_free_v1(rate, rate_period, next_at)` returns `remaining`, the starts a flow can make now
+`flow_rate_left_v1(rate, rate_period, next_at)` returns `remaining`, the starts a flow can make now
 ([flow-control-v1.md](flow-control-v1.md)), `2147483647` without a rate. The flow list (`rate_left`) and the promotion
 both use it. It has no `SET search_path`: a SQL function with a `SET` clause is not inlined, and it uses only built-ins.

@@ -1,55 +1,74 @@
-use tokio::select;
+use std::time::Duration;
+use tokio::{select, time::Instant};
 #[allow(unused_imports)]
 use tracing::{debug, error, info, trace, warn};
 
 use crate::{db, models::AppState};
 
-/// Flows per call: each holds an advisory lock until the commit (`max_locks_per_transaction`).
-const BATCH: usize = 100;
+/// Calls per pass: a stream of new keys lets the loop back to the retry of the locked flows.
+const PASS_BATCHES: usize = 10;
 
-/// Promotes the flows named by [`AppState::promote_later`] until shutdown; what it misses (an
-/// error, a lock held elsewhere) the scheduler's pass takes.
+/// The pause before a flow skipped on a lock is tried again: a holder is one promotion or one
+/// change of the flow, milliseconds.
+const LOCKED_RETRY: Duration = Duration::from_millis(50);
+
+/// Promotes the flows named by [`AppState::wake_promoter`] until shutdown; what it misses (an
+/// error) the scheduler's pass takes.
 pub async fn run(state: &AppState) {
     let instance_id = &state.instance_id;
     info!({ instance_id }, "start promoter");
+    // the holder of the lock may have counted before the place was freed: again once it commits
+    let mut locked: Vec<String> = Vec::new();
+    let mut retry_at = Instant::now();
     loop {
+        // a due retry goes before a notification, which a stream of new keys keeps ready
         select!(
             biased;
             () = state.shutdown_token.cancelled() => break,
-            () = state.promote_woken() => {},
+            () = tokio::time::sleep_until(retry_at), if !locked.is_empty() => {
+                state.wake_promoter(locked.drain(..));
+            },
+            () = state.promoter_woken() => {},
         );
-        promote_pending(state).await;
+        let (_, skipped) = promote_pending(state).await;
+        if locked.is_empty() && !skipped.is_empty() {
+            retry_at = Instant::now() + LOCKED_RETRY;
+        }
+        locked.extend(skipped);
     }
 }
 
-/// Promotes every flow collected so far, a batch at a time; returns how many jobs moved.
-pub async fn promote_pending(state: &AppState) -> i32 {
+/// Promotes the flows collected so far, a batch at a time, up to [`PASS_BATCHES`] (a key left
+/// wakes the promoter again); returns how many jobs moved and the flows skipped as locked elsewhere.
+pub async fn promote_pending(state: &AppState) -> (i32, Vec<String>) {
     let instance_id = &state.instance_id;
-    let mut total = 0;
-    loop {
-        let keys = state.take_promote_keys(BATCH);
+    let (mut total, mut locked) = (0, Vec::new());
+    for _ in 0..PASS_BATCHES {
+        let keys = state.take_promote_keys(db::jobqueue::PROMOTE_FLOWS as usize);
         if keys.is_empty() {
-            break;
+            return (total, locked);
         }
-        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-        match db::jobqueue::promote_flows(&state.service_pool, &refs).await {
-            Ok(moved) if moved > 0 => {
+        match db::jobqueue::promote_flows(&state.service_pool, &keys).await {
+            Ok((moved, skipped)) => {
                 total += moved;
-                state.wake_workers();
+                locked.extend(skipped);
+                if moved > 0 {
+                    state.wake_workers();
+                }
                 // the cap cut the batch short: its flows may have more places
                 if moved >= db::jobqueue::PROMOTE_MAX {
-                    state.promote_later(refs.iter().copied());
+                    state.wake_promoter(keys);
                 }
             }
-            Ok(_) => {}
             Err(err) => error!(
                 { instance_id },
                 "db::jobqueue::promote_flows error {:?}", err
             ),
         }
         if state.shutdown_token.is_cancelled() {
-            break;
+            return (total, locked);
         }
     }
-    total
+    state.wake_promoter(std::iter::empty::<String>());
+    (total, locked)
 }

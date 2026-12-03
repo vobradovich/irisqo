@@ -63,9 +63,8 @@ pub async fn run(state: &Arc<AppState>) {
             Role::Api | Role::Ui => {}
         }
     });
-    // the keys come from the worker's completer and the API
     let promoter = async {
-        if roles.contains(Role::Worker) || roles.serves_clients() {
+        if roles.runs_promoter() {
             promoter::run(state).await;
         }
     };

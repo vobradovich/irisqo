@@ -233,13 +233,13 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
     let mut freed: Vec<String> = Vec::new();
     for outcome in outcomes {
         match outcome {
-            Outcome::Done(mut completion) if completion.schedule_id.is_some() => {
-                freed.extend(completion.flow_key.take());
-                scheduled.push(completion);
-            }
             Outcome::Done(mut completion) => {
                 freed.extend(completion.flow_key.take());
-                plain.push(completion);
+                if completion.schedule_id.is_some() {
+                    scheduled.push(completion);
+                } else {
+                    plain.push(completion);
+                }
             }
             Outcome::Retry(retry) => {
                 freed.extend(retry.flow_key);
@@ -247,6 +247,14 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
             }
         }
     }
+    // a callback of a flow enters `waiting`
+    freed.extend(
+        plain
+            .iter()
+            .chain(&scheduled)
+            .filter_map(|c| c.callback.as_ref()?.meta.flow_key.as_ref())
+            .map(|key| key.as_str().to_owned()),
+    );
     if !retries.is_empty() {
         let total = retries.len() as u64;
         _ = write_with_retry(write_pauses(), || {
@@ -286,7 +294,7 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
     }
     // off the path of the next results
     if !freed.is_empty() {
-        app_state.promote_later(freed.iter().map(String::as_str));
+        app_state.wake_promoter(freed);
     }
     // written or given up: a job still claimed is released when its lease ends
     let done = plain.iter().chain(&scheduled).map(Completion::entry);

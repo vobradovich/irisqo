@@ -70,6 +70,7 @@ impl SchedulerService {
     async fn promote_flows_sweep(&self) {
         let state = &self.app_state;
         let deadline = Instant::now() + state.options.scheduler.poll_interval;
+        // a pass may find few free flows among busy ones, with more further along the walk
         let total = drain_batches(state, "promote", 1, Some(deadline), || async move {
             // each pass commits on its own: its jobs are claimable at once
             db::jobqueue::promote_sweep(&state.service_pool, &state.instance_id)

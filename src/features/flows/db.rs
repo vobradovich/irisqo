@@ -18,7 +18,7 @@ pub async fn list(
                                  UNION ALL SELECT 1 FROM enqueued e WHERE e.flow_key = flows.flow_id LIMIT 101) w) AS waiting,
            (SELECT count(*) FROM claimed c WHERE c.flow_key = flows.flow_id) AS processing,
            CASE WHEN rate IS NULL THEN NULL
-                ELSE flow_rate_free_v1(rate, rate_period, next_at) END AS rate_left
+                ELSE flow_rate_left_v1(rate, rate_period, next_at) END AS rate_left
     FROM flows
     WHERE flow_id > coalesce($1::text, '')
     ORDER BY flow_id
@@ -182,7 +182,7 @@ async fn promote(conn: &mut PgConnection, flow_id: &str) -> Result<(), Error> {
 
 /// The flow lock of `promote_flows_v1`, until the commit: a promotion sees the settings before or
 /// after a change, never in between.
-async fn lock_flow(conn: &mut PgConnection, flow_id: &str) -> Result<(), Error> {
+pub async fn lock_flow(conn: &mut PgConnection, flow_id: &str) -> Result<(), Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':' || $1, 0))")
         .bind(flow_id)
         .execute(conn)

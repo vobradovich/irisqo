@@ -90,7 +90,8 @@ pub async fn upsert(
         .await?;
     if let Some(next_id) = next_id {
         let message = Some("replaced: the schedule was declared again");
-        db::jobqueue::cancel(&mut tx, next_id, instance_id, message).await?;
+        // no promoter here: a promoted run taken back frees its place at the scheduler's pass
+        let _ = db::jobqueue::cancel(&mut tx, next_id, instance_id, message).await?;
     }
     let key = format!("{schedule_id}-{}", new_ulid());
     let (flow, priority) = (
@@ -191,7 +192,8 @@ pub async fn pause(
     };
     if let Some(next_id) = next_id {
         let message = Some("the schedule was paused");
-        db::jobqueue::cancel(&mut tx, next_id, instance_id, message).await?;
+        // no promoter here: a promoted run taken back frees its place at the scheduler's pass
+        let _ = db::jobqueue::cancel(&mut tx, next_id, instance_id, message).await?;
     }
     tx.commit().await?;
     Ok(true)
