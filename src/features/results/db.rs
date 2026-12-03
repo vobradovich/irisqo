@@ -80,11 +80,15 @@ where
         WHERE i.cb_meta IS NOT NULL
         RETURNING id, parent_id, meta
     ), cbe AS (
-        INSERT INTO enqueued(id, flow_key, priority)
-        SELECT cb.id, cb.meta->>'flow_key', coalesce((cb.meta->>'priority')::int, 0) FROM cb
+        INSERT INTO enqueued(id, priority)
+        SELECT cb.id, coalesce((cb.meta->>'priority')::int, 0) FROM cb WHERE cb.meta->>'flow_key' IS NULL
+    ), cbw AS (
+        INSERT INTO waiting(id, flow_key, priority)
+        SELECT cb.id, cb.meta->>'flow_key', coalesce((cb.meta->>'priority')::int, 0) FROM cb WHERE cb.meta->>'flow_key' IS NOT NULL
     ), cbh AS (
         INSERT INTO history(id, attempt, kind, message)
-        SELECT cb.id, 0, 'enqueued', 'callback of #' || cb.parent_id FROM cb
+        SELECT cb.id, 0, CASE WHEN cb.meta->>'flow_key' IS NULL THEN 'enqueued' ELSE 'waiting' END,
+               'callback of #' || cb.parent_id FROM cb
     )
     SELECT count(*) FROM p";
     let items = items.into_iter();

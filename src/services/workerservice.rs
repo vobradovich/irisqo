@@ -25,8 +25,8 @@ const COMPLETER_GRACE: Duration = Duration::from_secs(5);
 ///   to the database. Whatever has piled up while the previous write was running goes into
 ///   the next statement, so under load results are written in batches, and a lone result is
 ///   written right away.
-/// - A written result or retry that makes a job claimable (a freed place of a flow, a callback)
-///   wakes the loader from its pause: the freed place is taken at once, not at the next poll.
+/// - A written result that enqueues a callback wakes the loader from its pause, and so does the
+///   promoter after it promotes a job: the job is taken at once, not at the next poll.
 ///   So do the other parts of this process that queue a job ([`AppState::wake_workers`]):
 ///   the API, the UI and the scheduler, unless `--no-wake`.
 #[derive(Debug)]
@@ -80,7 +80,6 @@ impl WorkerService {
                 &app_state.service_pool,
                 instance_id,
                 i32::try_from(batch).unwrap_or(i32::MAX),
-                None,
             )
             .await
             .inspect_err(|err| {

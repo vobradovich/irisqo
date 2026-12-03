@@ -125,7 +125,7 @@ paths:
     post:
       tags:
       - flows
-      summary: 'Pauses the flow: its jobs wait, none is lost; the ones running finish.'
+      summary: Stops the promotion of the flow; the jobs already promoted stay claimable.
       operationId: pause_flow
       parameters:
       - name: id
@@ -733,6 +733,7 @@ components:
       description: A step in the history of a job (`history.kind` in the database).
       enum:
       - scheduled
+      - waiting
       - enqueued
       - claimed
       - released
@@ -921,8 +922,8 @@ components:
             - 'null'
             format: int32
             description: |-
-              Higher runs first within its flow, or among the jobs without a flow (0 when absent);
-              the flows and the jobs without a flow take turns, the priority does not rank across them.
+              Higher runs first among the jobs with a flow, or among those without (the two share the
+              claims); 0 when absent. Equal ones go new jobs before retries, then oldest first.
           retry:
             oneOf:
             - $ref: '#/components/schemas/JobRetry'
@@ -1489,7 +1490,7 @@ components:
             type: object
             description: |-
               A name that jobs use but nobody declared: it runs one job at a time. Only the names
-              with jobs in `enqueued` or `claimed` are listed.
+              with jobs in `waiting`, `enqueued` or `claimed` are listed.
             required:
             - flow_id
             - waiting
@@ -1599,7 +1600,7 @@ components:
       type: object
       description: |-
         A name that jobs use but nobody declared: it runs one job at a time. Only the names
-        with jobs in `enqueued` or `claimed` are listed.
+        with jobs in `waiting`, `enqueued` or `claimed` are listed.
       required:
       - flow_id
       - waiting

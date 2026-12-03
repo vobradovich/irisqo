@@ -16,6 +16,7 @@ pub struct JobHistoryRow {
 #[serde(rename_all = "lowercase")]
 pub enum HistoryKind {
     Scheduled,
+    Waiting,
     Enqueued,
     Claimed,
     Released,
@@ -33,6 +34,7 @@ impl HistoryKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             HistoryKind::Scheduled => "scheduled",
+            HistoryKind::Waiting => "waiting",
             HistoryKind::Enqueued => "enqueued",
             HistoryKind::Claimed => "claimed",
             HistoryKind::Released => "released",
@@ -49,6 +51,7 @@ impl HistoryKind {
     pub const fn label(self) -> &'static str {
         match self {
             HistoryKind::Scheduled => "Scheduled",
+            HistoryKind::Waiting => "Waiting",
             HistoryKind::Enqueued => "Enqueued",
             HistoryKind::Claimed => "Claimed",
             HistoryKind::Released => "Released",

@@ -50,6 +50,8 @@
   --inset: light-dark(rgba(255, 255, 255, 0.45), rgba(0, 0, 0, 0.22));
   --st-scheduled-fg: light-dark(#3e3290, #c4b8ff);
   --st-scheduled-bg: light-dark(#ece8ff, #2b2641);
+  --st-waiting-fg: light-dark(#6b4a00, #f0c97a);
+  --st-waiting-bg: light-dark(#fbf0d6, #382e1b);
   --st-enqueued-fg: light-dark(#4e473f, #d2cbc2);
   --st-enqueued-bg: light-dark(#efebe5, #2f2c29);
   --st-processing-fg: light-dark(#0e4f80, #8fcbff);
@@ -524,6 +526,7 @@ button svg { flex: none; }
   background: currentColor;
 }
 .status.scheduled { color: var(--st-scheduled-fg); background: var(--st-scheduled-bg); }
+.status.waiting { color: var(--st-waiting-fg); background: var(--st-waiting-bg); }
 .status.enqueued { color: var(--st-enqueued-fg); background: var(--st-enqueued-bg); }
 .status.processing,
 .status.claimed,

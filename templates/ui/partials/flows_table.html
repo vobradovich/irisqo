@@ -5,7 +5,7 @@
   {% else %}
   <table>
     <thead>
-      <tr><th scope="col">Flow</th><th scope="col">State</th><th scope="col">Limits</th><th scope="col" class="num">Waiting</th><th scope="col" class="num">Processing</th><th scope="col"><span class="sr-only">Actions</span></th></tr>
+      <tr><th scope="col">Flow</th><th scope="col">State</th><th scope="col">Limits</th><th scope="col" class="num" title="Waiting for a place or for a worker">Queued</th><th scope="col" class="num">Processing</th><th scope="col"><span class="sr-only">Actions</span></th></tr>
     </thead>
     <tbody>
       {% for r in list.rows %}

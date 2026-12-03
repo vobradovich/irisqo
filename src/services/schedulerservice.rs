@@ -5,7 +5,7 @@ use tracing::{debug, error, info, trace, warn};
 use crate::{
     db, models::AppState, models::INSTANCE_EXPIRE, otel::metrics::metrics, services::drain_batches,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 /// Lock reaper batch: stuck locks are rare, a few per tick is enough.
 const REAP_LIMIT: i32 = 1000;
@@ -63,22 +63,52 @@ impl SchedulerService {
             })
             .inspect_err(|err| error!({ instance_id }, "reap_expired_locks error {:?}", err));
         self.enqueue_due().await;
+        self.promote_flows_sweep().await;
     }
 
-    /// Moves every due job to the queue, `prefetch` at a time.
+    /// Repeats `promote_sweep` while it moves jobs, until the next tick.
+    async fn promote_flows_sweep(&self) {
+        let state = &self.app_state;
+        let deadline = Instant::now() + state.options.scheduler.poll_interval;
+        let total = drain_batches(state, "promote", 1, Some(deadline), || async move {
+            // each pass commits on its own: its jobs are claimable at once
+            db::jobqueue::promote_sweep(&state.service_pool, &state.instance_id)
+                .await
+                .map(|moved| {
+                    if moved > 0 {
+                        state.wake_workers();
+                    }
+                    u64::try_from(moved).unwrap_or_default()
+                })
+        })
+        .await;
+        if total > 0 {
+            debug!({ instance_id = state.instance_id, total }, "promoted waiting jobs");
+        }
+    }
+
+    /// Moves the due jobs to the queue, `prefetch` at a time, for up to `poll_interval`: a steady
+    /// stream of due jobs leaves the promotion its turn.
     async fn enqueue_due(&self) {
         let state = &self.app_state;
         let limit = i32::from(state.options.scheduler.prefetch.max(1));
-        let total = drain_batches(state, "enqueue_scheduled", limit, None, || async move {
-            // each batch is committed on its own: its jobs are claimable before the next one
-            db::jobqueue::enqueue_scheduled(&state.service_pool, &state.instance_id, limit)
-                .await
-                .inspect(|&queued| {
-                    if queued > 0 {
-                        state.wake_workers();
-                    }
-                })
-        })
+        let deadline = Instant::now() + state.options.scheduler.poll_interval;
+        let total = drain_batches(
+            state,
+            "enqueue_scheduled",
+            limit,
+            Some(deadline),
+            || async move {
+                // each batch is committed on its own: its jobs are claimable before the next one
+                db::jobqueue::enqueue_scheduled(&state.service_pool, &state.instance_id, limit)
+                    .await
+                    .inspect(|&queued| {
+                        if queued > 0 {
+                            state.wake_workers();
+                        }
+                    })
+            },
+        )
         .await;
         if total > 0 {
             debug!({ instance_id = state.instance_id, total }, "enqueued scheduled jobs");

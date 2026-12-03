@@ -125,7 +125,7 @@ CREATE SCHEMA irisqo AUTHORIZATION irisqo;
 ```sql
 GRANT USAGE ON SCHEMA irisqo TO shop;
 GRANT SELECT, INSERT ON irisqo.jobs TO shop;
-GRANT INSERT ON irisqo.enqueued, irisqo.scheduled, irisqo.history TO shop;
+GRANT INSERT ON irisqo.enqueued, irisqo.waiting, irisqo.scheduled, irisqo.history TO shop;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA irisqo TO shop;  -- the defaults of the ids
 ```
 

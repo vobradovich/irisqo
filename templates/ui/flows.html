@@ -5,7 +5,7 @@
   <h1>Flows</h1>
   <a href="/ui/flows/new" role="button"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6c.6.5 1.2 1 2.5 1C7 7 7 5 9.5 5c2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"></path><path d="M2 12c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"></path><path d="M2 18c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"></path></svg>New flow</a>
 </div>
-<p class="muted">A job names its flow; a declared flow sets how many jobs run at once and how fast they start. A name nobody declared runs one job at a time. A flow promises no order. A paused flow holds its jobs, none is lost.</p>
+<p class="muted">A job names its flow; a declared flow sets how many jobs run at once and how fast they start. A name nobody declared runs one job at a time. A flow promises no order. A paused flow promotes no job, none is lost; the ones already promoted still run.</p>
 <div class="filters" hx-boost:inherited="true" hx-target:inherited="main" hx-select:inherited="main" hx-select-oob:inherited="#header-live" hx-swap:inherited="outerMorph show:none" hx-sync:inherited="#flows:replace">
   <nav class="segmented" aria-label="Show">
     <ul>

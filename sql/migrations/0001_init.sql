@@ -61,6 +61,19 @@ CREATE TABLE scheduled (
 );
 CREATE INDEX ix_scheduled_at ON scheduled (at, id);
 
+CREATE TABLE waiting (
+    id       bigint PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,
+    attempt  int NOT NULL DEFAULT 0
+             CHECK (attempt >= 0),
+    at       timestamptz NOT NULL DEFAULT now(),
+    flow_key text NOT NULL,
+    priority int NOT NULL DEFAULT 0
+) WITH (
+    autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 1000,
+    autovacuum_analyze_scale_factor = 0, autovacuum_analyze_threshold = 1000
+);
+CREATE INDEX ix_waiting_flow ON waiting (flow_key, priority DESC, attempt, id);
+
 CREATE TABLE enqueued (
     id       bigint PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,
     attempt  int NOT NULL DEFAULT 0
@@ -72,10 +85,8 @@ CREATE TABLE enqueued (
     autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 1000,
     autovacuum_analyze_scale_factor = 0, autovacuum_analyze_threshold = 1000
 );
-CREATE INDEX ix_enqueued_candidates ON enqueued (priority DESC, attempt, id)
-    WHERE flow_key IS NULL;
-CREATE INDEX ix_enqueued_flow       ON enqueued (flow_key, priority DESC, attempt, id)
-    WHERE flow_key IS NOT NULL;
+CREATE INDEX ix_enqueued_candidates ON enqueued ((flow_key IS NULL), priority DESC, attempt, id);
+CREATE INDEX ix_enqueued_flow       ON enqueued (flow_key) WHERE flow_key IS NOT NULL;
 
 CREATE TABLE claimed (
     id          bigint PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,
@@ -112,7 +123,7 @@ CREATE TABLE history (
     attempt     int NOT NULL,
     at          timestamptz NOT NULL DEFAULT now(),
     kind        text NOT NULL
-                CHECK (kind IN ('scheduled', 'enqueued', 'claimed', 'released', 'retried',
+                CHECK (kind IN ('scheduled', 'waiting', 'enqueued', 'claimed', 'released', 'retried',
                                 'completed', 'failed', 'cancelled', 'callback')),
     instance_id text NULL,
     message     text NULL
@@ -358,49 +369,19 @@ BEGIN
         RETURN (SELECT j.id FROM jobs j WHERE j.key = v_key);
     END IF;
     IF v_at IS NULL THEN
-        INSERT INTO enqueued (id, flow_key, priority) VALUES (new_id, v_flow, v_priority);
-        INSERT INTO history (id, attempt, kind) VALUES (new_id, 0, 'enqueued');
+        IF v_flow IS NULL THEN
+            INSERT INTO enqueued (id, priority) VALUES (new_id, v_priority);
+        ELSE
+            INSERT INTO waiting (id, flow_key, priority) VALUES (new_id, v_flow, v_priority);
+        END IF;
+        INSERT INTO history (id, attempt, kind)
+        VALUES (new_id, 0, CASE WHEN v_flow IS NULL THEN 'enqueued' ELSE 'waiting' END);
     ELSE
         INSERT INTO scheduled (id, at, flow_key, priority) VALUES (new_id, v_at, v_flow, v_priority);
         INSERT INTO history (id, attempt, kind) VALUES (new_id, 0, 'scheduled');
     END IF;
     RETURN new_id;
 END $$;
-
-CREATE FUNCTION claim_plain_v1(p_instance_id text, p_limit int, p_lease interval)
-RETURNS TABLE (
-    id          bigint,
-    meta        jsonb,
-    headers     jsonb,
-    body        bytea,
-    schedule_id text,
-    key         text,
-    attempt     int,
-    waited      float8
-)
-LANGUAGE sql SET search_path FROM CURRENT AS $$
-    WITH b AS (
-        DELETE FROM enqueued
-        WHERE id = ANY(ARRAY(SELECT e.id
-                             FROM enqueued AS e
-                             WHERE e.flow_key IS NULL
-                             ORDER BY e.priority DESC, e.attempt, e.id
-                             LIMIT p_limit
-                             FOR UPDATE SKIP LOCKED))
-        RETURNING id, attempt, priority, at
-    ), hist AS (
-        INSERT INTO history (id, attempt, kind, instance_id)
-        SELECT b.id, b.attempt, 'claimed', p_instance_id FROM b
-    ), c AS (
-        INSERT INTO claimed (id, attempt, priority, instance_id, until)
-        SELECT b.id, b.attempt, b.priority, p_instance_id, clock_timestamp() + p_lease FROM b
-    )
-    SELECT j.id, j.meta, j.headers, j.body, j.schedule_id, j.key, b.attempt,
-           extract(epoch FROM now() - b.at)::float8
-    FROM b
-    INNER JOIN jobs AS j ON j.id = b.id
-    ORDER BY b.priority DESC, b.attempt, b.id
-$$;
 
 CREATE FUNCTION flow_rate_free_v1(p_rate int, p_period int, p_next_at timestamptz)
 RETURNS int
@@ -412,72 +393,142 @@ LANGUAGE sql STABLE PARALLEL SAFE AS $$
     END
 $$;
 
-CREATE FUNCTION claim_declared_ids_v1(p_limit int)
-RETURNS bigint[]
-LANGUAGE plpgsql SET search_path FROM CURRENT SET jit = off AS $$
+CREATE FUNCTION promote_flow_v1(p_key text, p_max int)
+RETURNS int
+LANGUAGE plpgsql SET search_path FROM CURRENT SET enable_bitmapscan = off SET enable_seqscan = off AS $$
+DECLARE
+    v_flow flows%ROWTYPE;
+    v_free int;
+    v_n    int;
+BEGIN
+    SELECT * INTO v_flow FROM flows f WHERE f.flow_id = p_key;
+    v_free := (SELECT count(*) FROM claimed c WHERE c.flow_key = p_key)
+            + (SELECT count(*) FROM enqueued e WHERE e.flow_key = p_key);
+    IF NOT FOUND THEN
+        v_free := least(1 - v_free, p_max);
+    ELSIF v_flow.paused THEN
+        RETURN 0;
+    ELSE
+        v_free := least(v_flow.concurrency - v_free, p_max,
+                        flow_rate_free_v1(v_flow.rate, v_flow.rate_period, v_flow.next_at));
+    END IF;
+    IF v_free <= 0 THEN
+        RETURN 0;
+    END IF;
+    WITH w AS (
+        DELETE FROM waiting
+        WHERE id = ANY(ARRAY(SELECT x.id FROM waiting AS x
+                             WHERE x.flow_key = p_key
+                             ORDER BY x.priority DESC, x.attempt, x.id
+                             LIMIT v_free
+                             FOR UPDATE SKIP LOCKED))
+        RETURNING id, attempt, flow_key, priority
+    ), ins AS (
+        INSERT INTO enqueued (id, attempt, at, flow_key, priority)
+        SELECT w.id, w.attempt, now(), w.flow_key, w.priority FROM w
+        RETURNING 1
+    ), h AS (
+        INSERT INTO history (id, attempt, kind) SELECT w.id, w.attempt, 'enqueued' FROM w
+    )
+    SELECT count(*) INTO v_n FROM ins;
+    IF v_n > 0 AND v_flow.rate IS NOT NULL THEN
+        UPDATE flows f
+        SET next_at = greatest(f.next_at, now()) + make_interval(secs => f.rate_period::float8 * v_n / f.rate)
+        WHERE f.flow_id = p_key;
+    END IF;
+    RETURN v_n;
+END $$;
+
+CREATE FUNCTION promote_flows_v1(p_keys text[], p_max int)
+RETURNS int
+LANGUAGE plpgsql SET search_path FROM CURRENT SET enable_bitmapscan = off SET enable_seqscan = off AS $$
+DECLARE
+    v_n    int;
+    v_name text;
+    v_locked text[];
+    v_sum  int := 0;
+BEGIN
+    SELECT coalesce(array_agg(k.k), '{}') INTO v_locked
+    FROM (SELECT DISTINCT u.k FROM unnest(p_keys) AS u(k)) k
+    WHERE pg_try_advisory_xact_lock(hashtextextended(current_schema() || ':' || k.k, 0));
+    WITH locked AS MATERIALIZED (
+        SELECT u.k AS flow_key
+        FROM unnest(v_locked) AS u(k)
+        WHERE NOT EXISTS (SELECT 1 FROM flows f WHERE f.flow_id = u.k)
+          AND NOT EXISTS (SELECT 1 FROM claimed c WHERE c.flow_key = u.k)
+          AND NOT EXISTS (SELECT 1 FROM enqueued e WHERE e.flow_key = u.k)
+    ), heads AS (
+        SELECT h.id
+        FROM locked
+        CROSS JOIN LATERAL (
+            SELECT x.id FROM waiting AS x
+            WHERE x.flow_key = locked.flow_key
+            ORDER BY x.priority DESC, x.attempt, x.id
+            LIMIT 1
+        ) h
+        LIMIT p_max
+    ), w AS (
+        DELETE FROM waiting
+        WHERE id = ANY(ARRAY(SELECT x.id FROM waiting AS x WHERE x.id IN (SELECT id FROM heads)
+                             ORDER BY x.id FOR UPDATE SKIP LOCKED))
+        RETURNING id, attempt, flow_key, priority
+    ), ins AS (
+        INSERT INTO enqueued (id, attempt, at, flow_key, priority)
+        SELECT w.id, w.attempt, now(), w.flow_key, w.priority FROM w
+        RETURNING 1
+    ), h AS (
+        INSERT INTO history (id, attempt, kind) SELECT w.id, w.attempt, 'enqueued' FROM w
+    )
+    SELECT count(*) INTO v_sum FROM ins;
+    FOR v_name IN SELECT f.flow_id FROM flows AS f WHERE f.flow_id = ANY(v_locked) ORDER BY f.flow_id LOOP
+        EXIT WHEN v_sum >= p_max;
+        v_n := promote_flow_v1(v_name, p_max - v_sum);
+        v_sum := v_sum + v_n;
+    END LOOP;
+    RETURN v_sum;
+END $$;
+
+CREATE FUNCTION promote_declared_keys_v1(p_limit int)
+RETURNS text[]
+LANGUAGE plpgsql SET search_path FROM CURRENT SET jit = off SET enable_bitmapscan = off SET enable_seqscan = off AS $$
 DECLARE
     v_keys text[];
-    v_ids  bigint[];
 BEGIN
-    WITH waiting AS MATERIALIZED (
+    WITH w0 AS MATERIALIZED (
         SELECT f.flow_id, f.concurrency
         FROM flows f
         WHERE NOT f.paused
           AND flow_rate_free_v1(f.rate, f.rate_period, f.next_at) >= 1
-          AND EXISTS (SELECT 1 FROM enqueued e WHERE e.flow_key = f.flow_id)
-    ), ready AS MATERIALIZED (
-        SELECT w.flow_id
-        FROM waiting w
-        CROSS JOIN LATERAL (SELECT count(*) AS n FROM claimed c WHERE c.flow_key = w.flow_id) r
-        WHERE r.n < w.concurrency
-        ORDER BY r.n::float8 / w.concurrency, random()
+          AND EXISTS (SELECT 1 FROM waiting w WHERE w.flow_key = f.flow_id)
     )
     SELECT coalesce(array_agg(l.flow_id), '{}')
     INTO v_keys
-    FROM (SELECT ready.flow_id
-          FROM ready
-          WHERE pg_try_advisory_xact_lock(hashtextextended(current_schema() || ':' || ready.flow_id, 0))
+    FROM (SELECT w.flow_id
+          FROM w0 w
+          CROSS JOIN LATERAL (
+              SELECT (SELECT count(*) FROM claimed c WHERE c.flow_key = w.flow_id)
+                   + (SELECT count(*) FROM enqueued e WHERE e.flow_key = w.flow_id) AS n
+          ) r
+          WHERE r.n < w.concurrency
+          ORDER BY r.n::float8 / w.concurrency, random()
           LIMIT p_limit) l;
-
-    SELECT coalesce(array_agg(t.id), '{}')
-    INTO v_ids
-    FROM (
-        SELECT x.id
-        FROM unnest(v_keys) WITH ORDINALITY AS u(name, ord)
-        INNER JOIN flows f ON f.flow_id = u.name
-        CROSS JOIN LATERAL (SELECT count(*) AS n FROM claimed c WHERE c.flow_key = u.name) r
-        CROSS JOIN LATERAL (
-            SELECT h.id, row_number() OVER (ORDER BY h.priority DESC, h.attempt, h.id) AS k
-            FROM (SELECT e.id, e.priority, e.attempt
-                  FROM enqueued e
-                  WHERE e.flow_key = u.name
-                  ORDER BY e.priority DESC, e.attempt, e.id
-                  LIMIT least(greatest(f.concurrency - r.n, 0),
-                              flow_rate_free_v1(f.rate, f.rate_period, f.next_at),
-                              p_limit)) h
-        ) x
-        ORDER BY (r.n + x.k)::float8 / f.concurrency, u.ord, x.k
-        LIMIT p_limit
-    ) t;
-    RETURN v_ids;
+    RETURN v_keys;
 END $$;
 
-CREATE FUNCTION claim_undeclared_ids_v1(p_limit int, p_flow_cursor text, OUT o_ids bigint[], OUT o_after text)
+CREATE FUNCTION promote_undeclared_keys_v1(p_limit int, p_flow_cursor text, OUT o_keys text[], OUT o_after text)
 LANGUAGE plpgsql SET search_path FROM CURRENT SET jit = off SET enable_seqscan = off AS $$
-DECLARE
-    v_keys text[];
 BEGIN
     WITH RECURSIVE fwd(flow_key) AS (
-        (SELECT e.flow_key FROM enqueued e WHERE e.flow_key > coalesce(p_flow_cursor, '') ORDER BY e.flow_key LIMIT 1)
+        (SELECT w.flow_key FROM waiting w WHERE w.flow_key > coalesce(p_flow_cursor, '') ORDER BY w.flow_key LIMIT 1)
         UNION ALL
-        SELECT (SELECT e.flow_key FROM enqueued e WHERE e.flow_key > fwd.flow_key ORDER BY e.flow_key LIMIT 1)
+        SELECT (SELECT w.flow_key FROM waiting w WHERE w.flow_key > fwd.flow_key ORDER BY w.flow_key LIMIT 1)
         FROM fwd
         WHERE fwd.flow_key IS NOT NULL
     ), wrap(flow_key) AS (
-        (SELECT e.flow_key FROM enqueued e
-         WHERE p_flow_cursor IS NOT NULL AND e.flow_key IS NOT NULL ORDER BY e.flow_key LIMIT 1)
+        (SELECT w.flow_key FROM waiting w
+         WHERE p_flow_cursor IS NOT NULL ORDER BY w.flow_key LIMIT 1)
         UNION ALL
-        SELECT (SELECT e.flow_key FROM enqueued e WHERE e.flow_key > wrap.flow_key ORDER BY e.flow_key LIMIT 1)
+        SELECT (SELECT w.flow_key FROM waiting w WHERE w.flow_key > wrap.flow_key ORDER BY w.flow_key LIMIT 1)
         FROM wrap
         WHERE wrap.flow_key <= p_flow_cursor
     ), names AS (
@@ -491,129 +542,50 @@ BEGIN
         FROM seen s
         WHERE NOT EXISTS (SELECT 1 FROM flows f WHERE f.flow_id = s.flow_key OFFSET 0)
           AND NOT EXISTS (SELECT 1 FROM claimed c WHERE c.flow_key = s.flow_key OFFSET 0)
-    ), locked AS (
-        SELECT ready.flow_key, ready.pass
-        FROM ready
-        WHERE pg_try_advisory_xact_lock(hashtextextended(current_schema() || ':' || ready.flow_key, 0))
+          AND NOT EXISTS (SELECT 1 FROM enqueued e WHERE e.flow_key = s.flow_key OFFSET 0)
         LIMIT p_limit
     )
-    SELECT coalesce(array_agg(l.flow_key), '{}'),
+    SELECT coalesce(array_agg(r.flow_key), '{}'),
            CASE WHEN count(*) = p_limit
-                THEN (array_agg(l.flow_key ORDER BY l.pass DESC, l.flow_key DESC))[1]
+                THEN (array_agg(r.flow_key ORDER BY r.pass DESC, r.flow_key DESC))[1]
                 ELSE coalesce((SELECT s.flow_key FROM seen s ORDER BY s.pass DESC, s.flow_key DESC LIMIT 1), p_flow_cursor)
            END
-    INTO v_keys, o_after
-    FROM locked l;
-
-    SELECT coalesce(array_agg(x.id), '{}')
-    INTO o_ids
-    FROM unnest(v_keys) AS u(name)
-    CROSS JOIN LATERAL (
-        SELECT e.id
-        FROM enqueued e
-        WHERE e.flow_key = u.name
-        ORDER BY e.priority DESC, e.attempt, e.id
-        LIMIT 1
-    ) x
-    WHERE NOT EXISTS (SELECT 1 FROM flows f WHERE f.flow_id = u.name)
-      AND NOT EXISTS (SELECT 1 FROM claimed c WHERE c.flow_key = u.name);
+    INTO o_keys, o_after
+    FROM ready r;
 END $$;
 
-CREATE FUNCTION claim_flow_v1(p_instance_id text, p_limit int, p_lease interval, p_declared_share int)
-RETURNS TABLE (
-    id          bigint,
-    meta        jsonb,
-    headers     jsonb,
-    body        bytea,
-    schedule_id text,
-    key         text,
-    attempt     int,
-    waited      float8,
-    flow_declared boolean
-)
+CREATE FUNCTION promote_sweep_v1(p_instance_id text, p_limit int, p_max int, p_declared_share int DEFAULT 50)
+RETURNS int
 LANGUAGE plpgsql SET search_path FROM CURRENT SET jit = off AS $$
 #variable_conflict use_column
 DECLARE
-    v_declared bigint[] := '{}';
-    v_ids      bigint[] := '{}';
+    v_declared text[] := '{}';
+    v_keys     text[] := '{}';
     v_before   text;
     v_after    text;
+    v_n        int;
 BEGIN
+    IF NOT EXISTS (SELECT 1 FROM waiting w) THEN
+        RETURN 0;
+    END IF;
     SELECT i.flow_cursor INTO v_before FROM instances i WHERE i.instance_id = p_instance_id;
     v_after := v_before;
     IF random() * 100 < p_declared_share THEN
-        v_declared := claim_declared_ids_v1(p_limit);
+        v_declared := promote_declared_keys_v1(p_limit);
         IF cardinality(v_declared) < p_limit THEN
-            SELECT u.o_ids, u.o_after INTO v_ids, v_after
-            FROM claim_undeclared_ids_v1(p_limit - cardinality(v_declared), v_before) u;
+            SELECT u.o_keys, u.o_after INTO v_keys, v_after
+            FROM promote_undeclared_keys_v1(p_limit - cardinality(v_declared), v_before) u;
         END IF;
     ELSE
-        SELECT u.o_ids, u.o_after INTO v_ids, v_after
-        FROM claim_undeclared_ids_v1(p_limit, v_before) u;
-        IF cardinality(v_ids) < p_limit THEN
-            v_declared := claim_declared_ids_v1(p_limit - cardinality(v_ids));
+        SELECT u.o_keys, u.o_after INTO v_keys, v_after
+        FROM promote_undeclared_keys_v1(p_limit, v_before) u;
+        IF cardinality(v_keys) < p_limit THEN
+            v_declared := promote_declared_keys_v1(p_limit - cardinality(v_keys));
         END IF;
     END IF;
-    IF cardinality(v_declared) + cardinality(v_ids) > 0 THEN
-        RETURN QUERY
-        WITH b AS (
-            DELETE FROM enqueued
-            WHERE id = ANY(ARRAY(SELECT e.id FROM enqueued AS e WHERE e.id = ANY(v_declared || v_ids)
-                                 FOR UPDATE SKIP LOCKED))
-            RETURNING id, attempt, flow_key, priority, at
-        ), hist AS (
-            INSERT INTO history (id, attempt, kind, instance_id)
-            SELECT b.id, b.attempt, 'claimed', p_instance_id FROM b
-        ), rated AS (
-            UPDATE flows f
-            SET next_at = greatest(f.next_at, now()) + make_interval(secs => f.rate_period::float8 * y.n / f.rate)
-            FROM (SELECT b.flow_key, count(*) AS n FROM b GROUP BY b.flow_key) y
-            WHERE f.flow_id = y.flow_key AND f.rate IS NOT NULL
-        ), c AS (
-            INSERT INTO claimed (id, attempt, flow_key, priority, instance_id, until)
-            SELECT b.id, b.attempt, b.flow_key, b.priority, p_instance_id, clock_timestamp() + p_lease FROM b
-        )
-        SELECT j.id, j.meta, j.headers, j.body, j.schedule_id, j.key, b.attempt,
-               extract(epoch FROM now() - b.at)::float8,
-               b.id = ANY(v_declared)
-        FROM b
-        INNER JOIN jobs AS j ON j.id = b.id
-        ORDER BY b.priority DESC, b.attempt, b.id;
-    END IF;
+    v_n := promote_flows_v1(v_declared || v_keys, p_max);
     IF v_after IS DISTINCT FROM v_before THEN
         UPDATE instances i SET flow_cursor = v_after WHERE i.instance_id = p_instance_id;
     END IF;
-END $$;
-
-CREATE FUNCTION claim_v1(p_instance_id text, p_limit int, p_lease interval,
-                         p_flow_share int DEFAULT 25, p_declared_share int DEFAULT 50)
-RETURNS TABLE (
-    id          bigint,
-    meta        jsonb,
-    headers     jsonb,
-    body        bytea,
-    schedule_id text,
-    key         text,
-    attempt     int,
-    waited      float8,
-    flow_declared boolean
-)
-LANGUAGE plpgsql SET search_path FROM CURRENT SET jit = off AS $$
-DECLARE
-    v_n bigint;
-BEGIN
-    IF random() * 100 < p_flow_share
-       AND (SELECT e.flow_key FROM enqueued e WHERE e.flow_key IS NOT NULL ORDER BY e.flow_key LIMIT 1) IS NOT NULL THEN
-        RETURN QUERY SELECT * FROM claim_flow_v1(p_instance_id, p_limit, p_lease, p_declared_share);
-        GET DIAGNOSTICS v_n = ROW_COUNT;
-        IF v_n < p_limit THEN
-            RETURN QUERY SELECT p.*, NULL::boolean FROM claim_plain_v1(p_instance_id, p_limit - v_n::int, p_lease) p;
-        END IF;
-    ELSE
-        RETURN QUERY SELECT p.*, NULL::boolean FROM claim_plain_v1(p_instance_id, p_limit, p_lease) p;
-        GET DIAGNOSTICS v_n = ROW_COUNT;
-        IF v_n < p_limit THEN
-            RETURN QUERY SELECT * FROM claim_flow_v1(p_instance_id, p_limit - v_n::int, p_lease, p_declared_share);
-        END IF;
-    END IF;
+    RETURN v_n;
 END $$;

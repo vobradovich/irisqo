@@ -45,9 +45,13 @@ async fn create_enqueue(
     WITH a AS (
         INSERT INTO jobs(meta, headers, body, key) VALUES ($1, $2, $3, $4) RETURNING id
     ), hist AS (
-        INSERT INTO history(id, attempt, kind, instance_id) SELECT id, 0, 'enqueued', $5 FROM a
+        INSERT INTO history(id, attempt, kind, instance_id) SELECT id, 0, CASE WHEN $6::text IS NULL THEN 'enqueued' ELSE 'waiting' END, $5 FROM a
+    ), e AS (
+        INSERT INTO enqueued(id, priority) SELECT id, $7 FROM a WHERE $6::text IS NULL
+    ), w AS (
+        INSERT INTO waiting(id, flow_key, priority) SELECT id, $6, $7 FROM a WHERE $6::text IS NOT NULL
     )
-    INSERT INTO enqueued(id, flow_key, priority) SELECT id, $6, $7 FROM a RETURNING id";
+    SELECT id FROM a";
 
     let body = job.body_bytes();
     let (flow_key, priority) = (
@@ -164,7 +168,7 @@ pub async fn delete(pool: &Pool<Postgres>, job_id: i64) -> Result<u64, Error> {
     Ok(res.rows_affected())
 }
 
-/// Moves up to `limit` due jobs from `scheduled` to `enqueued`.
+/// Moves up to `limit` due jobs from `scheduled` to `enqueued`, the jobs of a flow to `waiting`.
 pub async fn enqueue_scheduled(
     pool: &Pool<Postgres>,
     instance_id: &str,
@@ -175,10 +179,13 @@ pub async fn enqueue_scheduled(
         DELETE FROM scheduled
         WHERE id = ANY(ARRAY(SELECT id FROM scheduled WHERE at <= now() ORDER BY at, id LIMIT $1 FOR UPDATE SKIP LOCKED))
         RETURNING id, attempt, at, flow_key, priority
-    ), b AS (
-        INSERT INTO enqueued(id, attempt, at, flow_key, priority) SELECT id, attempt, at, flow_key, priority FROM a RETURNING id, attempt
+    ), e AS (
+        INSERT INTO enqueued(id, attempt, at, priority) SELECT id, attempt, at, priority FROM a WHERE flow_key IS NULL
+    ), w AS (
+        INSERT INTO waiting(id, attempt, at, flow_key, priority) SELECT id, attempt, at, flow_key, priority FROM a WHERE flow_key IS NOT NULL
     )
-    INSERT INTO history(id, attempt, kind, instance_id) SELECT id, attempt, 'enqueued', $2 FROM b";
+    INSERT INTO history(id, attempt, kind, instance_id)
+    SELECT id, attempt, CASE WHEN flow_key IS NULL THEN 'enqueued' ELSE 'waiting' END, $2 FROM a";
     let res = sqlx::query(SQL)
         .bind(limit)
         .bind(instance_id)
@@ -239,9 +246,13 @@ pub async fn retry_many(
           AND c.attempt = ANY(ARRAY(SELECT ($3::int[])[p] FROM unnest(array_positions($2::bigint[], c.id)) AS p))
         RETURNING c.id, c.attempt, c.flow_key, c.priority
     ), e AS (
-        INSERT INTO enqueued(id, attempt, flow_key, priority)
+        INSERT INTO enqueued(id, attempt, priority)
+        SELECT a.id, a.attempt + 1, a.priority FROM a INNER JOIN input AS i USING (id, attempt)
+        WHERE i.at IS NULL AND a.flow_key IS NULL
+    ), w AS (
+        INSERT INTO waiting(id, attempt, flow_key, priority)
         SELECT a.id, a.attempt + 1, a.flow_key, a.priority FROM a INNER JOIN input AS i USING (id, attempt)
-        WHERE i.at IS NULL
+        WHERE i.at IS NULL AND a.flow_key IS NOT NULL
     ), s AS (
         INSERT INTO scheduled(id, at, attempt, flow_key, priority)
         SELECT a.id, i.at, a.attempt + 1, a.flow_key, a.priority FROM a INNER JOIN input AS i USING (id, attempt)
@@ -299,7 +310,9 @@ pub async fn reap_expired_locks(
         WHERE id = ANY(ARRAY(SELECT id FROM claimed WHERE until < now() ORDER BY until LIMIT $2 FOR UPDATE SKIP LOCKED))
         RETURNING id, attempt, flow_key, priority, instance_id
     ), b AS (
-        INSERT INTO enqueued(id, attempt, flow_key, priority) SELECT id, attempt + 1, flow_key, priority FROM a
+        INSERT INTO enqueued(id, attempt, priority) SELECT id, attempt + 1, priority FROM a WHERE flow_key IS NULL
+    ), w AS (
+        INSERT INTO waiting(id, attempt, flow_key, priority) SELECT id, attempt + 1, flow_key, priority FROM a WHERE flow_key IS NOT NULL
     )
     INSERT INTO history(id, attempt, kind, instance_id, message)
     SELECT id, attempt + 1, 'retried', $1, 'lock expired: ' || instance_id FROM a";
@@ -311,45 +324,86 @@ pub async fn reap_expired_locks(
     Ok(res.rows_affected())
 }
 
-/// How `claim_v1` orders the parts of a batch, in percent: the chance that the flows go before
-/// the jobs without a flow, and that the declared flows go before the undeclared ones.
-#[derive(Debug, Clone, Copy)]
-pub struct ClaimShares {
-    pub flows: i32,
-    pub declared: i32,
+/// Promotes the waiting jobs of `flow_keys` into their free places (`promote_flows_v1`); a flow
+/// locked by another transaction is skipped. Returns the number of jobs moved.
+pub async fn promote_flows(pool: &Pool<Postgres>, flow_keys: &[&str]) -> Result<i32, Error> {
+    let moved = sqlx::query_scalar::<_, i32>("SELECT promote_flows_v1($1, $2)")
+        .bind(flow_keys)
+        .bind(PROMOTE_MAX)
+        .fetch_one(pool)
+        .await?;
+    Ok(moved)
 }
 
-/// Claims up to `prefetch` enqueued jobs for `instance_id` and returns them (`claim_v1`, one
-/// call and one transaction): by chance the jobs without a flow or the flows go first, the
-/// other part gets what is left. `shares` `None` keeps the defaults of `claim_v1`.
-///
-/// The walk over the undeclared flows goes on from where the previous claim of the instance
-/// stopped: `claim_v1` keeps that in `instances.flow_cursor`.
-///
-/// `claim_v1` reads the jobs in the statement that claims them: a join with `jobs` outside
-/// would use an older snapshot and miss a job enqueued meanwhile, which would stay claimed and
-/// never run. The claim is committed before any job runs: a worker completing a job never
-/// waits on the fetch itself. Each claim has a lease of [`CLAIM_LEASE`].
+/// Jobs per promotion transaction, whatever the concurrency of the flows: each is a delete, an
+/// insert and a history row under the locks of its flows. The next batch takes the rest.
+pub const PROMOTE_MAX: i32 = 1000;
+
+/// Flows per [`promote_sweep`] pass: each holds an advisory lock until the commit
+/// (`max_locks_per_transaction`).
+const PROMOTE_SWEEP_LIMIT: i32 = 100;
+
+/// The scheduler's pass over flows with waiting jobs (`promote_sweep_v1`): callbacks, requeues,
+/// `enqueue_v1`, raised limits, a refilled rate, a lock held elsewhere. Returns the jobs moved.
+pub async fn promote_sweep(pool: &Pool<Postgres>, instance_id: &str) -> Result<i32, Error> {
+    let moved = sqlx::query_scalar::<_, i32>("SELECT promote_sweep_v1($1, $2, $3)")
+        .bind(instance_id)
+        .bind(PROMOTE_SWEEP_LIMIT)
+        .bind(PROMOTE_MAX)
+        .fetch_one(pool)
+        .await?;
+    Ok(moved)
+}
+
+/// Moves up to `$1` jobs of `enqueued` to `claimed` for `$2` with lease `$3`, in one statement. The jobs
+/// without a flow go first when `$4`, those with one otherwise; the other class fills the rest.
+pub const CLAIM_SQL: &str = "
+    WITH first AS MATERIALIZED (
+        SELECT e.id FROM enqueued AS e
+        WHERE (e.flow_key IS NULL) = $4
+        ORDER BY e.priority DESC, e.attempt, e.id
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED
+    ), rest AS MATERIALIZED (
+        SELECT e.id FROM enqueued AS e
+        WHERE (e.flow_key IS NULL) = NOT $4
+        ORDER BY e.priority DESC, e.attempt, e.id
+        LIMIT $1 - (SELECT count(*) FROM first)
+        FOR UPDATE SKIP LOCKED
+    ), b AS (
+        DELETE FROM enqueued
+        WHERE id = ANY(ARRAY(SELECT id FROM first UNION ALL SELECT id FROM rest))
+        RETURNING id, attempt, flow_key, priority, at
+    ), hist AS (
+        INSERT INTO history(id, attempt, kind, instance_id)
+        SELECT id, attempt, 'claimed', $2 FROM b
+    ), c AS (
+        INSERT INTO claimed(id, attempt, flow_key, priority, instance_id, until)
+        SELECT id, attempt, flow_key, priority, $2, clock_timestamp() + $3 FROM b
+    )
+    SELECT j.id, j.meta, j.headers, j.body, j.schedule_id, j.key, b.attempt,
+           extract(epoch FROM now() - b.at)::float8 AS waited,
+           CASE WHEN b.flow_key IS NULL THEN NULL
+                ELSE EXISTS (SELECT 1 FROM flows AS f WHERE f.flow_id = b.flow_key) END AS flow_declared
+    FROM b
+    INNER JOIN jobs AS j ON j.id = b.id
+    ORDER BY b.priority DESC, b.attempt, b.id";
+
+/// Claims up to `prefetch` enqueued jobs for `instance_id` ([`CLAIM_SQL`], lease [`CLAIM_LEASE`]).
+/// Checks no flow: a job of a flow is in `enqueued` only once promoted.
 pub async fn fetch_job_with_attempt(
     pool: &Pool<Postgres>,
     instance_id: &str,
     prefetch: i32,
-    shares: Option<ClaimShares>,
 ) -> Result<Vec<JobWithAttempt>, Error> {
-    // a new signature goes to `setup::require_schema` as well
-    let sql = if shares.is_some() {
-        "SELECT * FROM claim_v1($2, $1, $3, $4, $5)"
-    } else {
-        "SELECT * FROM claim_v1($2, $1, $3)"
-    };
-    let mut query = sqlx::query(sql)
+    let rows = sqlx::query(CLAIM_SQL)
         .bind(prefetch)
         .bind(instance_id)
-        .bind(CLAIM_LEASE);
-    if let Some(shares) = shares {
-        query = query.bind(shares.flows).bind(shares.declared);
-    }
-    let rows = query.fetch_all(pool).await?;
+        .bind(CLAIM_LEASE)
+        // a coin, so that a backlog of one class does not starve the other
+        .bind(fastrand::bool())
+        .fetch_all(pool)
+        .await?;
     let mut jobs = Vec::with_capacity(rows.len());
     for row in rows {
         if let (Ok(waited), Ok(declared)) = (
@@ -435,8 +489,10 @@ pub async fn cancel(
         DELETE FROM scheduled WHERE id = $1 RETURNING id, attempt
     ), e AS (
         DELETE FROM enqueued WHERE id = $1 RETURNING id, attempt
+    ), w AS (
+        DELETE FROM waiting WHERE id = $1 RETURNING id, attempt
     ), c AS (
-        SELECT id, attempt FROM s UNION ALL SELECT id, attempt FROM e
+        SELECT id, attempt FROM s UNION ALL SELECT id, attempt FROM e UNION ALL SELECT id, attempt FROM w
     ), hist AS (
         INSERT INTO history(id, attempt, kind, instance_id, message)
         SELECT id, attempt, 'cancelled', $2, $7 FROM c
@@ -455,11 +511,15 @@ pub async fn cancel(
         FROM p WHERE $3::jsonb IS NOT NULL
         RETURNING id, parent_id
     ), cbe AS (
-        INSERT INTO enqueued(id, flow_key, priority)
-        SELECT cb.id, $3::jsonb->>'flow_key', coalesce(($3::jsonb->>'priority')::int, 0) FROM cb
+        INSERT INTO enqueued(id, priority)
+        SELECT cb.id, coalesce(($3::jsonb->>'priority')::int, 0) FROM cb WHERE $3::jsonb->>'flow_key' IS NULL
+    ), cbw AS (
+        INSERT INTO waiting(id, flow_key, priority)
+        SELECT cb.id, $3::jsonb->>'flow_key', coalesce(($3::jsonb->>'priority')::int, 0) FROM cb WHERE $3::jsonb->>'flow_key' IS NOT NULL
     ), cbh AS (
         INSERT INTO history(id, attempt, kind, message)
-        SELECT cb.id, 0, 'enqueued', 'callback of #' || cb.parent_id FROM cb
+        SELECT cb.id, 0, CASE WHEN $3::jsonb->>'flow_key' IS NULL THEN 'enqueued' ELSE 'waiting' END,
+               'callback of #' || cb.parent_id FROM cb
     )
     SELECT EXISTS (SELECT 1 FROM p)";
     #[derive(sqlx::FromRow)]
@@ -494,8 +554,8 @@ pub async fn cancel(
         // no response, no link
         .callback(None)
     });
-    // once more with a new snapshot: a promotion in flight moved the job to `enqueued`
-    for _ in 0..2 {
+    // a promotion in flight moved the job on: again with a new snapshot
+    for _ in 0..3 {
         let cancelled = sqlx::query_scalar::<_, bool>(SQL_CANCEL)
             .bind(job_id)
             .bind(instance_id)
@@ -535,14 +595,17 @@ pub async fn requeue_job(
     const SQL: &str = "
     WITH p AS (
         DELETE FROM processed WHERE id = $1 RETURNING id, attempt
-    ), e AS (
-        INSERT INTO enqueued(id, attempt, flow_key, priority)
-        SELECT p.id, p.attempt + 1, j.meta->>'flow_key', coalesce((j.meta->>'priority')::int, 0)
+    ), j AS (
+        SELECT p.id, p.attempt + 1 AS attempt, j.meta->>'flow_key' AS flow_key,
+               coalesce((j.meta->>'priority')::int, 0) AS priority
         FROM p INNER JOIN jobs AS j ON j.id = p.id
-        RETURNING id, attempt
+    ), e AS (
+        INSERT INTO enqueued(id, attempt, priority) SELECT id, attempt, priority FROM j WHERE flow_key IS NULL
+    ), w AS (
+        INSERT INTO waiting(id, attempt, flow_key, priority) SELECT id, attempt, flow_key, priority FROM j WHERE flow_key IS NOT NULL
     )
     INSERT INTO history(id, attempt, kind, instance_id, message)
-    SELECT id, attempt, 'enqueued', $2, 'retried by a user' FROM e";
+    SELECT id, attempt, CASE WHEN flow_key IS NULL THEN 'enqueued' ELSE 'waiting' END, $2, 'retried by a user' FROM j";
     let res = sqlx::query(SQL)
         .bind(job_id)
         .bind(instance_id)

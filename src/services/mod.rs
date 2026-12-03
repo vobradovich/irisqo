@@ -1,5 +1,6 @@
 pub mod heartbeat;
 pub mod jobrunner;
+pub mod promoter;
 pub mod queuestats;
 pub mod retentionservice;
 pub mod schedulerservice;
@@ -62,7 +63,13 @@ pub async fn run(state: &Arc<AppState>) {
             Role::Api | Role::Ui => {}
         }
     });
-    futures::future::join_all(services).await;
+    // the keys come from the worker's completer and the API
+    let promoter = async {
+        if roles.contains(Role::Worker) || roles.serves_clients() {
+            promoter::run(state).await;
+        }
+    };
+    tokio::join!(futures::future::join_all(services), promoter);
 }
 
 pub async fn start_scheduler_service(state: &Arc<AppState>) {

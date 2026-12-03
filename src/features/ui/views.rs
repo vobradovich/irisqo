@@ -127,15 +127,18 @@ impl JobRowView {
             JobStatus::Scheduled | JobStatus::Retrying => job
                 .scheduled_at
                 .map_or_else(Default::default, |at| (since(at), utc(at))),
-            JobStatus::Enqueued => job.enqueued_at.map_or_else(Default::default, |at| {
-                (
-                    format!(
-                        "waiting {}",
-                        relative((now - at).num_seconds()).trim_end_matches(" ago")
-                    ),
-                    utc(at),
-                )
-            }),
+            JobStatus::Waiting | JobStatus::Enqueued => {
+                job.enqueued_at.map_or_else(Default::default, |at| {
+                    (
+                        format!(
+                            "waiting {}",
+                            // a past `at` reads `30 s ago`; a clock a bit behind the database's is `now`
+                            relative((at - now).num_seconds().min(0)).trim_end_matches(" ago")
+                        ),
+                        utc(at),
+                    )
+                })
+            }
             JobStatus::Processing => job.claimed_at.map_or_else(Default::default, |at| {
                 (format!("started {}", since(at)), utc(at))
             }),
@@ -444,4 +447,29 @@ fn short_ids() {
         max_attempts(Some(JobRetry::Fixed { count: 3, delay: 5 })),
         4
     );
+}
+
+#[test]
+fn a_waiting_job_reads_how_long_it_waits() {
+    let now = Utc::now();
+    let row = |at: DateTime<Utc>| {
+        let job = JobView {
+            id: 1,
+            meta: crate::models::JobMeta::default(),
+            schedule_id: None,
+            parent_id: None,
+            key: None,
+            created_at: now,
+            status: JobStatus::Waiting,
+            attempt: 0,
+            scheduled_at: None,
+            enqueued_at: Some(at),
+            claimed_at: None,
+            instance_id: None,
+            processed_at: None,
+        };
+        JobRowView::new(&job, now).due
+    };
+    assert_eq!(row(now - chrono::TimeDelta::seconds(30)), "waiting 30 s");
+    assert_eq!(row(now + chrono::TimeDelta::seconds(1)), "waiting now");
 }

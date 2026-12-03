@@ -22,7 +22,7 @@ pub struct FlowListRow {
     #[sqlx(flatten)]
     #[serde(flatten)]
     pub flow: FlowRow,
-    /// Enqueued, waiting for a free place; counted up to 101.
+    /// Waiting for a free place or for a worker; counted up to 101.
     pub waiting: i64,
     /// Claimed by an instance.
     pub processing: i64,
@@ -32,7 +32,7 @@ pub struct FlowListRow {
 }
 
 /// A name that jobs use but nobody declared: it runs one job at a time. Only the names
-/// with jobs in `enqueued` or `claimed` are listed.
+/// with jobs in `waiting`, `enqueued` or `claimed` are listed.
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, utoipa::ToSchema)]
 pub struct UndeclaredFlowRow {
     pub flow_id: String,

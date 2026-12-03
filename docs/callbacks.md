@@ -43,7 +43,7 @@ The callback is an object, `callback`, of the job. In `/to/` its fields are quer
 | `retry` (`policy`, `count`, `delay`, `max_delay`, as the `retry` of the job) | `_callback_retry` (`N\|kind\|S\|M`, as `_retry`) | retry policy | the default of a callback (see Delivery), not the job's |
 | `timeout` | `_callback_timeout` | milliseconds, at least 1 | the default of a callback (see Delivery), not the job's |
 | `flow_key` | `_callback_flow_key` | flow of the callback, as `flow_key` | none (not inherited) |
-| `priority` | `_callback_priority` | an integer; higher runs first, among the jobs without a flow or in its flow | 0 (not inherited) |
+| `priority` | `_callback_priority` | an integer, as the job's `priority` | 0 (not inherited) |
 
 - The method is `POST` unless `method` says `PUT`; any other method is refused.
 - `callback` needs its `url`; without it the callback is refused.

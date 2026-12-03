@@ -119,7 +119,7 @@ pub(crate) async fn upsert(
     Ok((status, Json(row)).into_response())
 }
 
-/// Pauses the flow: its jobs wait, none is lost; the ones running finish.
+/// Stops the promotion of the flow; the jobs already promoted stay claimable.
 #[utoipa::path(
     post,
     path = "/api/v1/flows/{id}/pause",

@@ -32,7 +32,7 @@ pub struct FlowRowView {
     pub concurrency: i32,
     /// `5 / s`, empty without a rate limit.
     pub rate: String,
-    /// Jobs waiting for a place: `100+` over a hundred (the count stops at 101).
+    /// Jobs waiting for a place or for a worker: `100+` over a hundred (the count stops at 101).
     pub waiting: String,
     pub processing: i64,
     /// `14:32:18 UTC` while the rate limit holds waiting jobs back (`next_at` is ahead).

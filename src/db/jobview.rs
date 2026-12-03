@@ -1,5 +1,5 @@
 //! Read model of the jobs for the UI: a job's state is the table it is in
-//! (`scheduled`, `enqueued`, `claimed`, `processed`), refined by its retry.
+//! (`scheduled`, `waiting`, `enqueued`, `claimed`, `processed`), refined by its retry.
 
 use chrono::{DateTime, Utc};
 use sqlx::{Pool, Postgres};
@@ -11,6 +11,7 @@ use crate::models::{Error, JobMeta};
 pub enum JobStatus {
     Scheduled,
     Retrying,
+    Waiting,
     Enqueued,
     Processing,
     Completed,
@@ -22,9 +23,10 @@ pub enum JobStatus {
 
 impl JobStatus {
     /// Every state a job can be shown in.
-    pub const KNOWN: [JobStatus; 7] = [
+    pub const KNOWN: [JobStatus; 8] = [
         JobStatus::Scheduled,
         JobStatus::Retrying,
+        JobStatus::Waiting,
         JobStatus::Enqueued,
         JobStatus::Processing,
         JobStatus::Completed,
@@ -36,6 +38,7 @@ impl JobStatus {
         match self {
             JobStatus::Scheduled => "scheduled",
             JobStatus::Retrying => "retrying",
+            JobStatus::Waiting => "waiting",
             JobStatus::Enqueued => "enqueued",
             JobStatus::Processing => "processing",
             JobStatus::Completed => "completed",
@@ -50,6 +53,7 @@ impl JobStatus {
         match self {
             JobStatus::Scheduled => "Scheduled",
             JobStatus::Retrying => "Retrying",
+            JobStatus::Waiting => "Waiting",
             JobStatus::Enqueued => "Enqueued",
             JobStatus::Processing => "Processing",
             JobStatus::Completed => "Completed",
@@ -63,7 +67,7 @@ impl JobStatus {
     pub const fn is_pending(self) -> bool {
         matches!(
             self,
-            JobStatus::Scheduled | JobStatus::Retrying | JobStatus::Enqueued
+            JobStatus::Scheduled | JobStatus::Retrying | JobStatus::Waiting | JobStatus::Enqueued
         )
     }
 
@@ -93,7 +97,7 @@ impl std::fmt::Display for JobStatus {
 /// Which jobs a list shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StatusFilter {
-    /// scheduled, retrying, enqueued or processing
+    /// scheduled, retrying, waiting, enqueued or processing
     #[default]
     Active,
     Only(JobStatus),
@@ -101,10 +105,11 @@ pub enum StatusFilter {
 }
 
 impl StatusFilter {
-    pub const ALL: [StatusFilter; 9] = [
+    pub const ALL: [StatusFilter; 10] = [
         StatusFilter::Active,
         StatusFilter::Only(JobStatus::Scheduled),
         StatusFilter::Only(JobStatus::Retrying),
+        StatusFilter::Only(JobStatus::Waiting),
         StatusFilter::Only(JobStatus::Enqueued),
         StatusFilter::Only(JobStatus::Processing),
         StatusFilter::Only(JobStatus::Completed),
@@ -203,7 +208,7 @@ pub struct JobView {
     pub attempt: i32,
     /// When a scheduled job is due.
     pub scheduled_at: Option<DateTime<Utc>>,
-    /// Since when an enqueued job waits.
+    /// Since when a waiting job waits for a place, an enqueued one for a worker.
     pub enqueued_at: Option<DateTime<Utc>>,
     pub claimed_at: Option<DateTime<Utc>>,
     pub instance_id: Option<String>,
@@ -214,17 +219,19 @@ const VIEW: &str = "
     SELECT j.id, j.meta, j.schedule_id, j.parent_id, j.key, j.created_at,
         CASE
             WHEN s.id IS NOT NULL THEN CASE WHEN s.attempt > 0 THEN 'retrying' ELSE 'scheduled' END
+            WHEN w.id IS NOT NULL THEN 'waiting'
             WHEN e.id IS NOT NULL THEN 'enqueued'
             WHEN c.id IS NOT NULL THEN 'processing'
             WHEN p.id IS NOT NULL THEN p.status
             ELSE 'unknown'
         END AS status,
-        coalesce(s.attempt, e.attempt, c.attempt, p.attempt, 0) AS attempt,
-        s.at AS scheduled_at, e.at AS enqueued_at, c.at AS claimed_at,
+        coalesce(s.attempt, e.attempt, w.attempt, c.attempt, p.attempt, 0) AS attempt,
+        s.at AS scheduled_at, coalesce(e.at, w.at) AS enqueued_at, c.at AS claimed_at,
         c.instance_id::text AS instance_id, p.at AS processed_at
     FROM jobs AS j
     LEFT JOIN scheduled AS s ON s.id = j.id
     LEFT JOIN enqueued AS e ON e.id = j.id
+    LEFT JOIN waiting AS w ON w.id = j.id
     LEFT JOIN claimed AS c ON c.id = j.id
     LEFT JOIN processed AS p ON p.id = j.id";
 
@@ -244,12 +251,13 @@ impl StatusFilter {
         Some(match self {
             StatusFilter::All | StatusFilter::Only(JobStatus::Unknown) => return None,
             StatusFilter::Active => {
-                "SELECT id FROM scheduled UNION ALL SELECT id FROM enqueued UNION ALL SELECT id FROM claimed"
+                "SELECT id FROM scheduled UNION ALL SELECT id FROM enqueued UNION ALL SELECT id FROM waiting UNION ALL SELECT id FROM claimed"
             }
             StatusFilter::Only(JobStatus::Scheduled) => {
                 "SELECT id FROM scheduled WHERE attempt = 0"
             }
             StatusFilter::Only(JobStatus::Retrying) => "SELECT id FROM scheduled WHERE attempt > 0",
+            StatusFilter::Only(JobStatus::Waiting) => "SELECT id FROM waiting",
             StatusFilter::Only(JobStatus::Enqueued) => "SELECT id FROM enqueued",
             StatusFilter::Only(JobStatus::Processing) => "SELECT id FROM claimed",
             StatusFilter::Only(JobStatus::Completed) => {
@@ -287,7 +295,7 @@ pub async fn list(pool: &Pool<Postgres>, query: &JobQuery) -> Result<Vec<JobView
         )
         SELECT * FROM v
         WHERE $5 = 'all'
-           OR ($5 = 'active' AND status IN ('scheduled', 'retrying', 'enqueued', 'processing'))
+           OR ($5 = 'active' AND status IN ('scheduled', 'retrying', 'waiting', 'enqueued', 'processing'))
            OR status = $5
         ORDER BY id DESC
         LIMIT $6"
