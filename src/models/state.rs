@@ -197,8 +197,8 @@ impl AppState {
         })
     }
 
-    /// Hands `keys` (a free place or a new job) to the promoter and wakes it.
-    pub fn promote_later<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
+    /// Hands `keys` (a free place or a new job) to the promoter and wakes it while a key waits.
+    pub fn wake_promoter(&self, keys: impl IntoIterator<Item = impl Into<String>>) {
         let mut set = self
             .promote_keys
             .lock()
@@ -207,12 +207,13 @@ impl AppState {
             if set.len() >= PROMOTE_KEYS_MAX {
                 break;
             }
-            if !set.contains(key) {
-                set.insert(key.to_owned());
-            }
+            set.insert(key.into());
         }
+        let pending = !set.is_empty();
         drop(set);
-        self.promote_wake.notify_one();
+        if pending {
+            self.promote_wake.notify_one();
+        }
     }
 
     /// Up to `max` collected flow keys, which leave the set.
@@ -224,8 +225,8 @@ impl AppState {
         set.extract_if(|_| true).take(max).collect()
     }
 
-    /// Resolves when [`AppState::promote_later`] was called since the last wait.
-    pub async fn promote_woken(&self) {
+    /// Resolves when [`AppState::wake_promoter`] was called since the last wait.
+    pub async fn promoter_woken(&self) {
         self.promote_wake.notified().await;
     }
 

@@ -349,7 +349,10 @@ async fn only_a_cancel_by_a_user_makes_a_callback(pool: PgPool) -> anyhow::Resul
     ] {
         let id = job_id(&state, addr, &target(addr, "_delay=600")).await;
         let mut conn = pool.acquire().await?;
-        assert_eq!(cancel(&mut conn, id, "test", taken_back).await?, 1);
+        assert_eq!(
+            cancel(&mut conn, id, "test", taken_back).await?.0,
+            Some(vec![])
+        );
         drop(conn);
         assert_eq!(callbacks(&pool, id).await.len(), made, "{message}");
         assert_eq!(
@@ -372,7 +375,7 @@ async fn only_a_cancel_by_a_user_makes_a_callback(pool: PgPool) -> anyhow::Resul
     .execute(&pool)
     .await?;
     let mut conn = pool.acquire().await?;
-    assert_eq!(cancel(&mut conn, id, "test", None).await?, 1);
+    assert_eq!(cancel(&mut conn, id, "test", None).await?.0, Some(vec![]));
     drop(conn);
     assert_eq!(callbacks(&pool, id).await.len(), 0);
     Ok(())
@@ -393,11 +396,11 @@ async fn cancel_conflict_uses_one_connection(pool: PgPool) -> anyhow::Result<()>
         .await?;
 
     assert!(matches!(
-        cancel_job(&single, id, "test").await?,
+        cancel_job(&single, id, "test").await?.0,
         ActionOutcome::Done
     ));
     assert!(matches!(
-        cancel_job(&single, id, "test").await?,
+        cancel_job(&single, id, "test").await?.0,
         ActionOutcome::Conflict
     ));
     Ok(())

@@ -64,13 +64,14 @@ that hit it, the scheduler's pass and a change of a flow leave the rest to the n
 Three callers promote:
 
 - **The promoter**, on notify: a task of every process with the `worker`, `api` or `ui` role. The worker's completer
-  hands it the flows of the jobs that ended or were retried, the API the flow of a new job. Neither waits: the keys
-  collect in the process, and the promoter moves them 100 flows per call, then wakes the workers of its process. Keys
-  do not cross processes.
+  hands it the flows of the jobs that ended or were retried and of their callbacks, the API and the UI the flow of a
+  new job, a cancel and a retry. Neither waits: the keys collect in the process, and the promoter moves them 100 flows
+  per call, up to 10 calls per pass, then wakes the workers of its process. A flow skipped on a lock is tried again
+  50 ms later, before any new key: the holder may have counted before the place was freed. Keys do not cross processes.
 - **The scheduler**, on its timer: each tick after the reaper and `enqueue_due` (up to `poll_interval`, so a stream of
-  due jobs does not hold it back), `promote_sweep_v1`, repeated while it moves jobs, up to `poll_interval`. It catches
-  what no key was handed for: callbacks, requeues and cancels from the API and UI, jobs of `enqueue_v1`, raised limits,
-  a refilled rate, flows the promoter skipped on a lock.
+  due jobs does not hold it back), `promote_sweep_v1`, repeated while a pass moves jobs, up to `poll_interval`. It
+  catches what no key was handed for: jobs of `enqueue_v1`, a run a schedule takes back, raised limits, a refilled
+  rate, keys a process lost (an error, a stop).
 - **The flows API**, in its own transaction: a declaration, a resume and a deletion promote under the new settings.
 
 A pass of the scheduler looks at up to 100 flows: by chance (`p_declared_share`, 50 %) the declared ones first,
@@ -99,7 +100,7 @@ The rate is a bucket kept in one timestamp, `next_at`: the time by which the sta
 
 After an idle period a flow promotes up to `rate` jobs at once, then one every `T`; within one period at most about
 `2 × rate`. A new declaration keeps the spent share: `next_at = now() + D × new_period / old_period` (`NULL` without a
-rate). `flow_rate_free_v1(rate, rate_period, next_at)` computes `remaining` for the promotion and for the flow list.
+rate). `flow_rate_left_v1(rate, rate_period, next_at)` computes `remaining` for the promotion and for the flow list.
 
 The rate limits the promotion, not the start: a promoted job starts after the older jobs of `enqueued`. With rate 10
 per second and `concurrency` 5, 5 jobs are promoted first, then one per freed place. A burst of starts is at most
@@ -130,9 +131,9 @@ Each of them frees the place of the job's flow.
 - After a declaration is removed while several jobs of the flow are promoted or run, the name promotes no job until
   they all end.
 - No order within a flow beyond its priority.
-- A freed place goes to the next job when the promoter of the process runs (about a millisecond). A callback, a
-  requeue, a job written by SQL, a flow whose lock was taken and a place freed while the process stops wait for the
-  scheduler's pass (1 s by default).
+- A freed place goes to the next job when the promoter of the process runs (about a millisecond; 50 ms more when
+  another promotion holds the flow). A job written by SQL, a run a schedule takes back and a place freed while the
+  process stops wait for the scheduler's pass (1 s by default).
 - A job holds its place from its promotion, also in `enqueued` and in the instance's channel.
 
 ## Observability

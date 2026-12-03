@@ -345,13 +345,14 @@ async fn act(state: &AppState, id: i64, headers: &HeaderMap, action: Action) -> 
         Action::Retry => db::jobqueue::requeue_job(&state.pool, id, &state.instance_id).await,
         Action::Cancel => db::jobqueue::cancel_job(&state.pool, id, &state.instance_id).await,
     };
-    let outcome = match outcome {
+    let (outcome, flows) = match outcome {
         Ok(outcome) => outcome,
         Err(err) => return server_error(&err),
     };
     // queued again, a callback of the cancel, a freed place of the flow
     if outcome == ActionOutcome::Done {
         state.wake_workers();
+        state.wake_promoter(flows);
     }
     if !is_htmx(headers) {
         return Redirect::to(&format!("/ui/jobs/{id}")).into_response();

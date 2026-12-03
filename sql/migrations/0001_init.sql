@@ -83,8 +83,9 @@ CREATE TABLE enqueued (
     autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 1000,
     autovacuum_analyze_scale_factor = 0, autovacuum_analyze_threshold = 1000
 );
-CREATE INDEX ix_enqueued_candidates ON enqueued ((flow_key IS NULL), priority DESC, attempt, id);
-CREATE INDEX ix_enqueued_flow       ON enqueued (flow_key) WHERE flow_key IS NOT NULL;
+CREATE INDEX ix_enqueued_plain     ON enqueued (priority DESC, attempt, id) WHERE flow_key IS NULL;
+CREATE INDEX ix_enqueued_promoted  ON enqueued (priority DESC, attempt, id) WHERE flow_key IS NOT NULL;
+CREATE INDEX ix_enqueued_flow      ON enqueued (flow_key) WHERE flow_key IS NOT NULL;
 
 CREATE TABLE claimed (
     id          bigint PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,
@@ -386,7 +387,7 @@ BEGIN
     RETURN new_id;
 END $$;
 
-CREATE FUNCTION flow_rate_free_v1(p_rate int, p_period int, p_next_at timestamptz)
+CREATE FUNCTION flow_rate_left_v1(p_rate int, p_period int, p_next_at timestamptz)
 RETURNS int
 LANGUAGE sql STABLE PARALLEL SAFE AS $$
     SELECT CASE
@@ -405,26 +406,27 @@ DECLARE
     v_n    int;
 BEGIN
     SELECT * INTO v_flow FROM flows f WHERE f.flow_id = p_key;
+    IF v_flow.paused THEN
+        RETURN 0;
+    END IF;
     v_free := (SELECT count(*) FROM claimed c WHERE c.flow_key = p_key)
             + (SELECT count(*) FROM enqueued e WHERE e.flow_key = p_key);
-    IF NOT FOUND THEN
+    IF v_flow.flow_id IS NULL THEN
         v_free := least(1 - v_free, p_max);
-    ELSIF v_flow.paused THEN
-        RETURN 0;
     ELSE
         v_free := least(v_flow.concurrency - v_free, p_max,
-                        flow_rate_free_v1(v_flow.rate, v_flow.rate_period, v_flow.next_at));
+                        flow_rate_left_v1(v_flow.rate, v_flow.rate_period, v_flow.next_at));
     END IF;
     IF v_free <= 0 THEN
         RETURN 0;
     END IF;
     WITH w AS (
         DELETE FROM waiting
-        WHERE id = ANY(ARRAY(SELECT x.id FROM waiting AS x
-                             WHERE x.flow_key = p_key
-                             ORDER BY x.priority DESC, x.attempt, x.id
-                             LIMIT v_free
-                             FOR UPDATE SKIP LOCKED))
+        WHERE ctid = ANY(ARRAY(SELECT x.ctid FROM waiting AS x
+                               WHERE x.flow_key = p_key
+                               ORDER BY x.priority DESC, x.attempt, x.id
+                               LIMIT v_free
+                               FOR UPDATE SKIP LOCKED))
         RETURNING id, attempt, flow_key, priority
     ), ins AS (
         INSERT INTO enqueued (id, attempt, at, flow_key, priority)
@@ -442,8 +444,7 @@ BEGIN
     RETURN v_n;
 END $$;
 
-CREATE FUNCTION promote_flows_v1(p_keys text[], p_max int)
-RETURNS int
+CREATE FUNCTION promote_flows_v1(p_keys text[], p_max int, OUT o_moved int, OUT o_skipped text[])
 LANGUAGE plpgsql SET search_path FROM CURRENT SET enable_bitmapscan = off SET enable_seqscan = off AS $$
 DECLARE
     v_n    int;
@@ -454,6 +455,7 @@ BEGIN
     SELECT coalesce(array_agg(k.k), '{}') INTO v_locked
     FROM (SELECT DISTINCT u.k FROM unnest(p_keys) AS u(k)) k
     WHERE pg_try_advisory_xact_lock(hashtextextended(current_schema() || ':' || k.k, 0));
+    o_skipped := ARRAY(SELECT DISTINCT u.k FROM unnest(p_keys) AS u(k) WHERE u.k <> ALL(v_locked));
     WITH locked AS MATERIALIZED (
         SELECT u.k AS flow_key
         FROM unnest(v_locked) AS u(k)
@@ -461,10 +463,10 @@ BEGIN
           AND NOT EXISTS (SELECT 1 FROM claimed c WHERE c.flow_key = u.k)
           AND NOT EXISTS (SELECT 1 FROM enqueued e WHERE e.flow_key = u.k)
     ), heads AS (
-        SELECT h.id
+        SELECT h.ctid AS tid
         FROM locked
         CROSS JOIN LATERAL (
-            SELECT x.id FROM waiting AS x
+            SELECT x.ctid FROM waiting AS x
             WHERE x.flow_key = locked.flow_key
             ORDER BY x.priority DESC, x.attempt, x.id
             LIMIT 1
@@ -472,8 +474,8 @@ BEGIN
         LIMIT p_max
     ), w AS (
         DELETE FROM waiting
-        WHERE id = ANY(ARRAY(SELECT x.id FROM waiting AS x WHERE x.id IN (SELECT id FROM heads)
-                             ORDER BY x.id FOR UPDATE SKIP LOCKED))
+        WHERE ctid = ANY(ARRAY(SELECT x.ctid FROM waiting AS x WHERE x.ctid = ANY(ARRAY(SELECT tid FROM heads))
+                               ORDER BY x.id FOR UPDATE SKIP LOCKED))
         RETURNING id, attempt, flow_key, priority
     ), ins AS (
         INSERT INTO enqueued (id, attempt, at, flow_key, priority)
@@ -488,7 +490,7 @@ BEGIN
         v_n := promote_flow_v1(v_name, p_max - v_sum);
         v_sum := v_sum + v_n;
     END LOOP;
-    RETURN v_sum;
+    o_moved := v_sum;
 END $$;
 
 CREATE FUNCTION promote_declared_keys_v1(p_limit int)
@@ -501,7 +503,7 @@ BEGIN
         SELECT f.flow_id, f.concurrency
         FROM flows f
         WHERE NOT f.paused
-          AND flow_rate_free_v1(f.rate, f.rate_period, f.next_at) >= 1
+          AND flow_rate_left_v1(f.rate, f.rate_period, f.next_at) >= 1
           AND EXISTS (SELECT 1 FROM waiting w WHERE w.flow_key = f.flow_id)
     )
     SELECT coalesce(array_agg(l.flow_id), '{}')
@@ -511,6 +513,7 @@ BEGIN
           CROSS JOIN LATERAL (
               SELECT (SELECT count(*) FROM claimed c WHERE c.flow_key = w.flow_id)
                    + (SELECT count(*) FROM enqueued e WHERE e.flow_key = w.flow_id) AS n
+              OFFSET 0
           ) r
           WHERE r.n < w.concurrency
           ORDER BY r.n::float8 / w.concurrency, random()
@@ -560,7 +563,6 @@ END $$;
 CREATE FUNCTION promote_sweep_v1(p_instance_id text, p_limit int, p_max int, p_declared_share int DEFAULT 50)
 RETURNS int
 LANGUAGE plpgsql SET search_path FROM CURRENT SET jit = off AS $$
-#variable_conflict use_column
 DECLARE
     v_declared text[] := '{}';
     v_keys     text[] := '{}';
@@ -586,7 +588,7 @@ BEGIN
             v_declared := promote_declared_keys_v1(p_limit - cardinality(v_keys));
         END IF;
     END IF;
-    v_n := promote_flows_v1(v_declared || v_keys, p_max);
+    SELECT p.o_moved INTO v_n FROM promote_flows_v1(v_declared || v_keys, p_max) AS p;
     IF v_after IS DISTINCT FROM v_before THEN
         UPDATE instances i SET flow_cursor = v_after WHERE i.instance_id = p_instance_id;
     END IF;

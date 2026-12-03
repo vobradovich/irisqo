@@ -136,7 +136,7 @@ Runnable with `docker compose up`: [examples/outbox](examples/outbox/docker-comp
 ### Docs
 
 - [JSON v1](docs/json-v1.md): the job, its retry, callback and schedule
-- [SQL](docs/sql.md): the schema and transactional enqueue (`enqueue_v1`)
+- [SQL](docs/sql.md): the schema, transactional enqueue (`enqueue_v1`) and the Postgres settings
 - [Outbox](docs/outbox.md): a transactional outbox in the service database (embedded mode); what it gives, order, rights, sidecar or deployment
 - [Callbacks](docs/callbacks.md): `webhook` and `relay`, signatures, delivery
 - [Flow control v1](docs/flow-control-v1.md): flows, concurrency and rate (beta)
@@ -405,7 +405,7 @@ irisqo --roles worker,ui                 # workers with the UI of the queue
 irisqo --roles scheduler,retention       # background, one or two replicas
 ```
 
-At least one process of the cluster needs `scheduler`: without it delayed jobs never start, callbacks and requeues of flows are promoted only when a job of their flow ends, stuck locks are
+At least one process of the cluster needs `scheduler`: without it delayed jobs never start, the jobs of a flow written by SQL (`enqueue_v1`) are promoted only when a job of their flow ends, stuck locks are
 not released and the jobs of a dead instance stay with it. Several are safe. An empty or unknown role, or
 only `retention` with both `--retention` and `--retention-failed` at `0`, is an error.
 

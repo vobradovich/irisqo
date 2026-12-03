@@ -324,31 +324,35 @@ pub async fn reap_expired_locks(
     Ok(res.rows_affected())
 }
 
-/// Promotes the waiting jobs of `flow_keys` into their free places (`promote_flows_v1`); a flow
-/// locked by another transaction is skipped. Returns the number of jobs moved.
-pub async fn promote_flows(pool: &Pool<Postgres>, flow_keys: &[&str]) -> Result<i32, Error> {
-    let moved = sqlx::query_scalar::<_, i32>("SELECT promote_flows_v1($1, $2)")
-        .bind(flow_keys)
-        .bind(PROMOTE_MAX)
-        .fetch_one(pool)
-        .await?;
-    Ok(moved)
+/// Promotes the waiting jobs of `flow_keys` into their free places (`promote_flows_v1`). Returns
+/// the number of jobs moved and the flows skipped as locked by another transaction.
+pub async fn promote_flows(
+    pool: &Pool<Postgres>,
+    flow_keys: &[String],
+) -> Result<(i32, Vec<String>), Error> {
+    Ok(
+        sqlx::query_as("SELECT o_moved, o_skipped FROM promote_flows_v1($1, $2)")
+            .bind(flow_keys)
+            .bind(PROMOTE_MAX)
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 /// Jobs per promotion transaction, whatever the concurrency of the flows: each is a delete, an
 /// insert and a history row under the locks of its flows. The next batch takes the rest.
 pub const PROMOTE_MAX: i32 = 1000;
 
-/// Flows per [`promote_sweep`] pass: each holds an advisory lock until the commit
-/// (`max_locks_per_transaction`).
-const PROMOTE_SWEEP_LIMIT: i32 = 100;
+/// Flows per promotion call, of the promoter and of the scheduler's pass: each holds an advisory
+/// lock until the commit (`max_locks_per_transaction`).
+pub const PROMOTE_FLOWS: i32 = 100;
 
-/// The scheduler's pass over flows with waiting jobs (`promote_sweep_v1`): callbacks, requeues,
-/// `enqueue_v1`, raised limits, a refilled rate, a lock held elsewhere. Returns the jobs moved.
+/// The scheduler's pass over flows with waiting jobs (`promote_sweep_v1`): `enqueue_v1`, a run a
+/// schedule takes back, raised limits, a refilled rate, keys a process lost. Returns the jobs moved.
 pub async fn promote_sweep(pool: &Pool<Postgres>, instance_id: &str) -> Result<i32, Error> {
     let moved = sqlx::query_scalar::<_, i32>("SELECT promote_sweep_v1($1, $2, $3)")
         .bind(instance_id)
-        .bind(PROMOTE_SWEEP_LIMIT)
+        .bind(PROMOTE_FLOWS)
         .bind(PROMOTE_MAX)
         .fetch_one(pool)
         .await?;
@@ -357,22 +361,31 @@ pub async fn promote_sweep(pool: &Pool<Postgres>, instance_id: &str) -> Result<i
 
 /// Moves up to `$1` jobs of `enqueued` to `claimed` for `$2` with lease `$3`, in one statement. The jobs
 /// without a flow go first when `$4`, those with one otherwise; the other class fills the rest.
+/// Each class is a literal predicate of a partial index: `(flow_key IS NULL) = $4` folds to
+/// `flow_key IS NOT NULL` in a custom plan, which the index of the expression does not match.
 pub const CLAIM_SQL: &str = "
-    WITH first AS MATERIALIZED (
+    WITH plain_first AS MATERIALIZED (
         SELECT e.id FROM enqueued AS e
-        WHERE (e.flow_key IS NULL) = $4
+        WHERE e.flow_key IS NULL
         ORDER BY e.priority DESC, e.attempt, e.id
-        LIMIT $1
+        LIMIT CASE WHEN $4 THEN $1 ELSE 0 END
         FOR UPDATE SKIP LOCKED
-    ), rest AS MATERIALIZED (
+    ), promoted AS MATERIALIZED (
         SELECT e.id FROM enqueued AS e
-        WHERE (e.flow_key IS NULL) = NOT $4
+        WHERE e.flow_key IS NOT NULL
         ORDER BY e.priority DESC, e.attempt, e.id
-        LIMIT $1 - (SELECT count(*) FROM first)
+        LIMIT $1 - (SELECT count(*) FROM plain_first)
+        FOR UPDATE SKIP LOCKED
+    ), plain_rest AS MATERIALIZED (
+        SELECT e.id FROM enqueued AS e
+        WHERE e.flow_key IS NULL
+        ORDER BY e.priority DESC, e.attempt, e.id
+        LIMIT CASE WHEN $4 THEN 0 ELSE $1 - (SELECT count(*) FROM promoted) END
         FOR UPDATE SKIP LOCKED
     ), b AS (
         DELETE FROM enqueued
-        WHERE id = ANY(ARRAY(SELECT id FROM first UNION ALL SELECT id FROM rest))
+        WHERE id = ANY(ARRAY(SELECT id FROM plain_first UNION ALL SELECT id FROM promoted
+                             UNION ALL SELECT id FROM plain_rest))
         RETURNING id, attempt, flow_key, priority, at
     ), hist AS (
         INSERT INTO history(id, attempt, kind, instance_id)
@@ -450,12 +463,8 @@ pub enum ActionOutcome {
     NotFound,
 }
 
-async fn outcome(
-    pool: &Pool<Postgres>,
-    affected: u64,
-    job_id: i64,
-) -> Result<ActionOutcome, Error> {
-    if affected > 0 {
+async fn outcome(pool: &Pool<Postgres>, done: bool, job_id: i64) -> Result<ActionOutcome, Error> {
+    if done {
         return Ok(ActionOutcome::Done);
     }
     let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM jobs WHERE id = $1)")
@@ -476,19 +485,22 @@ async fn outcome(
 /// Only a user's cancel makes one: a run that its schedule takes back is not an outcome of the
 /// job that anybody waits for. `taken_back` is `None` for a user's cancel, and for a schedule the
 /// message of the history: the cancel makes no callback.
+///
+/// `Freed(None)` when nothing was cancelled, otherwise the flows to promote: the job's when it
+/// leaves `enqueued` (a freed place) and its callback's.
 pub async fn cancel(
     conn: &mut sqlx::PgConnection,
     job_id: i64,
     instance_id: &str,
     taken_back: Option<&str>,
-) -> Result<u64, Error> {
+) -> Result<Freed, Error> {
     const SQL_SOURCE: &str = "
     SELECT meta, key, schedule_id FROM jobs WHERE id = $1 AND meta ? 'callback'";
     const SQL_CANCEL: &str = "
     WITH s AS (
         DELETE FROM scheduled WHERE id = $1 RETURNING id, attempt
     ), e AS (
-        DELETE FROM enqueued WHERE id = $1 RETURNING id, attempt
+        DELETE FROM enqueued WHERE id = $1 RETURNING id, attempt, flow_key
     ), w AS (
         DELETE FROM waiting WHERE id = $1 RETURNING id, attempt
     ), c AS (
@@ -521,7 +533,7 @@ pub async fn cancel(
         SELECT cb.id, 0, CASE WHEN $3::jsonb->>'flow_key' IS NULL THEN 'enqueued' ELSE 'waiting' END,
                'callback of #' || cb.parent_id FROM cb
     )
-    SELECT EXISTS (SELECT 1 FROM p)";
+    SELECT e.flow_key FROM p LEFT JOIN e USING (id)";
     #[derive(sqlx::FromRow)]
     struct Source {
         meta: Json<serde_json::Value>,
@@ -556,7 +568,7 @@ pub async fn cancel(
     });
     // a promotion in flight moved the job on: again with a new snapshot
     for _ in 0..3 {
-        let cancelled = sqlx::query_scalar::<_, bool>(SQL_CANCEL)
+        let cancelled = sqlx::query_scalar::<_, Option<String>>(SQL_CANCEL)
             .bind(job_id)
             .bind(instance_id)
             .bind(spawned.as_ref().map(|job| Json(&job.meta)))
@@ -564,34 +576,49 @@ pub async fn cancel(
             .bind(spawned.as_ref().and_then(JobCreate::body_bytes))
             .bind(spawned.as_ref().and_then(|job| job.key.as_deref()))
             .bind(taken_back.unwrap_or("cancelled by a user"))
-            .fetch_one(&mut *conn)
+            .fetch_optional(&mut *conn)
             .await?;
-        if cancelled {
-            return Ok(1);
+        if let Some(flow) = cancelled {
+            let callback = spawned.as_ref().and_then(|job| job.meta.flow_key.as_ref());
+            return Ok(Freed(Some(
+                flow.into_iter()
+                    .chain(callback.map(|key| key.as_str().to_owned()))
+                    .collect(),
+            )));
         }
     }
-    Ok(0)
+    Ok(Freed(None))
 }
 
+/// Flows a write gave a job or a place to: the caller hands them to the promoter
+/// (`AppState::wake_promoter`) or says why the scheduler's pass takes them. Not an `Option` of
+/// it: `#[must_use]` does not reach through one.
+#[derive(Debug)]
+#[must_use = "hand the flows to the promoter, or say why the scheduler's pass takes them"]
+pub struct Freed(pub Option<Vec<String>>);
+
+/// [`cancel`] by a user; with the flows to promote.
 pub async fn cancel_job(
     pool: &Pool<Postgres>,
     job_id: i64,
     instance_id: &str,
-) -> Result<ActionOutcome, Error> {
-    let affected = {
+) -> Result<(ActionOutcome, Vec<String>), Error> {
+    let Freed(flows) = {
         let mut conn = pool.acquire().await?;
         cancel(&mut conn, job_id, instance_id, None).await?
     };
-    outcome(pool, affected, job_id).await
+    let outcome = outcome(pool, flows.is_some(), job_id).await?;
+    Ok((outcome, flows.unwrap_or_default()))
 }
 
 /// Runs a processed job (completed, failed or cancelled) once more, now.
 /// The attempt number goes on (it fences the attempts), so the retry policy is not restarted.
+/// With the flow to promote, the job's.
 pub async fn requeue_job(
     pool: &Pool<Postgres>,
     job_id: i64,
     instance_id: &str,
-) -> Result<ActionOutcome, Error> {
+) -> Result<(ActionOutcome, Vec<String>), Error> {
     const SQL: &str = "
     WITH p AS (
         DELETE FROM processed WHERE id = $1 RETURNING id, attempt
@@ -603,13 +630,16 @@ pub async fn requeue_job(
         INSERT INTO enqueued(id, attempt, priority) SELECT id, attempt, priority FROM j WHERE flow_key IS NULL
     ), w AS (
         INSERT INTO waiting(id, attempt, flow_key, priority) SELECT id, attempt, flow_key, priority FROM j WHERE flow_key IS NOT NULL
+    ), h AS (
+        INSERT INTO history(id, attempt, kind, instance_id, message)
+        SELECT id, attempt, CASE WHEN flow_key IS NULL THEN 'enqueued' ELSE 'waiting' END, $2, 'retried by a user' FROM j
     )
-    INSERT INTO history(id, attempt, kind, instance_id, message)
-    SELECT id, attempt, CASE WHEN flow_key IS NULL THEN 'enqueued' ELSE 'waiting' END, $2, 'retried by a user' FROM j";
-    let res = sqlx::query(SQL)
+    SELECT flow_key FROM j";
+    let requeued = sqlx::query_scalar::<_, Option<String>>(SQL)
         .bind(job_id)
         .bind(instance_id)
-        .execute(pool)
+        .fetch_optional(pool)
         .await?;
-    outcome(pool, res.rows_affected(), job_id).await
+    let outcome = outcome(pool, requeued.is_some(), job_id).await?;
+    Ok((outcome, requeued.flatten().into_iter().collect()))
 }

@@ -158,10 +158,11 @@ pub(crate) async fn cancel(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, Problem> {
-    let outcome = db::jobqueue::cancel_job(&state.pool, id, &state.instance_id).await?;
+    let (outcome, flows) = db::jobqueue::cancel_job(&state.pool, id, &state.instance_id).await?;
     // a callback of the cancel, a freed place of the flow
     if outcome == ActionOutcome::Done {
         state.wake_workers();
+        state.wake_promoter(flows);
     }
     Ok(action_status(outcome))
 }
@@ -183,9 +184,10 @@ pub(crate) async fn retry(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, Problem> {
-    let outcome = db::jobqueue::requeue_job(&state.pool, id, &state.instance_id).await?;
+    let (outcome, flows) = db::jobqueue::requeue_job(&state.pool, id, &state.instance_id).await?;
     if outcome == ActionOutcome::Done {
         state.wake_workers();
+        state.wake_promoter(flows);
     }
     Ok(action_status(outcome))
 }
