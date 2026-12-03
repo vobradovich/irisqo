@@ -45,17 +45,16 @@ pub async fn refuse_read_only(conn: &mut PgConnection) -> Result<(), sqlx::Error
     Ok(())
 }
 
-/// Refuses a schema without `claim_v1` as `jobqueue::fetch_job_with_attempt` calls it: not migrated, or older.
+/// Refuses a schema without `promote_flows_v1` (the latest migration): not migrated, or older.
 /// Not `_sqlx_migrations`: `migrations_sql` does not create it.
 pub async fn require_schema(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
-    let migrated: bool = sqlx::query_scalar(
-        "SELECT to_regprocedure('claim_v1(text,integer,interval,integer,integer)') IS NOT NULL",
-    )
-    .fetch_one(conn)
-    .await?;
+    let migrated: bool =
+        sqlx::query_scalar("SELECT to_regprocedure('promote_flows_v1(text[], int)') IS NOT NULL")
+            .fetch_one(conn)
+            .await?;
     if !migrated {
         return Err(sqlx::Error::Configuration(
-            "the schema has no claim_v1: run the migrations".into(),
+            "the schema has no promote_flows_v1: run the migrations".into(),
         ));
     }
     Ok(())

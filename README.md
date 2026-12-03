@@ -314,8 +314,8 @@ behind a proxy). A page of another site cannot make a user's browser post to it 
   </tr>
 </table>
 
-- **Jobs** (the screenshot at the top): the queue stats and the jobs by state (scheduled, retrying, enqueued, processing,
-  completed, failed, cancelled), searchable by id, key or URL; a row opens its history in place.
+- **Jobs** (the screenshot at the top): the queue stats and the jobs by state (scheduled, retrying, waiting, enqueued,
+  processing, completed, failed, cancelled), searchable by id, key or URL; a row opens its history in place.
   The Live badge in the header refreshes the lists every 2 s (5 s on Instances) and pauses them.
 - **Job**: the request, the result, the history; retry, cancel, delete; copy buttons for the key,
   flow, trace and bodies. With `--trace-url` (e.g. `http://localhost:5080/web/traces?trace_id={trace_id}`)
@@ -378,7 +378,7 @@ parts can be scaled apart:
 | `api` | `/to/*` and `/api/v1/*`: queues the jobs and manages them (`/echo` and `/error` in development) |
 | `ui` | the pages under `/ui`; they read the database themselves, so `ui` needs no `api` |
 | `worker` | runs the jobs: calls the targets, writes the results, retries, sends the callbacks |
-| `scheduler` | moves due delayed jobs to the queue, releases stuck locks and the jobs of dead instances, records the queue metrics (`irisqo.queue.*`) |
+| `scheduler` | moves due delayed jobs to the queue, promotes waiting jobs of flows with a free place, releases stuck locks and the jobs of dead instances, records the queue metrics (`irisqo.queue.*`) |
 | `retention` | deletes the jobs older than `--retention` (`--retention-failed` for the failed ones), for up to 30 s a minute; with every period `0` it does not run |
 
 Every process, whatever its roles, serves `/live`, `/ready` and `/metrics` on `--port` and registers
@@ -393,7 +393,7 @@ irisqo --roles worker,ui                 # workers with the UI of the queue
 irisqo --roles scheduler,retention       # background, one or two replicas
 ```
 
-At least one process of the cluster needs `scheduler`: without it delayed jobs never start, stuck locks are
+At least one process of the cluster needs `scheduler`: without it delayed jobs never start, callbacks and requeues of flows are promoted only when a job of their flow ends, stuck locks are
 not released and the jobs of a dead instance stay with it. Several are safe. An empty or unknown role, or
 only `retention` with both `--retention` and `--retention-failed` at `0`, is an error.
 
@@ -443,10 +443,10 @@ Jobs continue the trace of the request that created them (W3C `traceparent`/`tra
 | `db.client.connection.max` | gauge | `db.client.connection.pool.name` |
 | `irisqo.jobs.created` | counter | `job.type` (`immediate`, `delayed`, `scheduled`) |
 | `irisqo.job.attempt.duration` | histogram, s | `job.outcome` (`completed`, `failed`, `retry`) |
-| `irisqo.job.queue.duration` | histogram, s | `job.flow` (`none`, `declared`, `undeclared`): from due to claimed |
+| `irisqo.job.queue.duration` | histogram, s | `job.flow` (`none`, `declared`, `undeclared`): from due (a job of a flow: promoted) to claimed |
 | `irisqo.jobs.in_flight` | up-down counter | attempts running on the instance |
-| `irisqo.queue.depth` | gauge | `state` (`scheduled`, `enqueued`, `processing`), the whole queue, every 15 s |
-| `irisqo.queue.lag` | gauge, s | how long the oldest due job has been waiting to start |
+| `irisqo.queue.depth` | gauge | `state` (`scheduled`, `waiting`, `enqueued`, `processing`), the whole queue, every 15 s |
+| `irisqo.queue.lag` | gauge, s | how long the oldest job ready for a worker has waited (`waiting` is no lag) |
 | `irisqo.locks.expired` | counter | jobs released by the lock reaper |
 | `irisqo.instances.expired` | counter | instances declared dead |
 | `irisqo.retention.deleted` | counter | `kind` (`completed`, `cancelled`, `failed`, `schedules`, `instances`) |

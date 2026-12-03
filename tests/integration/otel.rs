@@ -315,7 +315,7 @@ async fn http_and_queue_metrics(pool: PgPool) -> anyhow::Result<()> {
         "irisqo.jobs.created",
         &[KeyValue::new("job.type", "immediate")]
     ));
-    for state in ["scheduled", "enqueued", "processing"] {
+    for state in ["scheduled", "waiting", "enqueued", "processing"] {
         assert!(has_point(
             &metrics,
             "irisqo.queue.depth",

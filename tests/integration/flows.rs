@@ -80,10 +80,7 @@ async fn a_flow_is_declared_changed_paused_and_deleted(pool: PgPool) -> anyhow::
     assert_eq!(row["paused"], true);
     // a paused flow holds its jobs
     let id = common::insert_enqueued(&pool, 1).await[0];
-    sqlx::query("UPDATE enqueued SET flow_key = 'emails' WHERE id = $1")
-        .bind(id)
-        .execute(&pool)
-        .await?;
+    common::into_flow(&pool, id, "emails").await;
     assert!(common::fetch(&state, 10).await.is_empty());
     // the list counts the waiting job, next to the flow's own fields
     let (_, list) = json(&state, Method::GET, &url, "").await;
@@ -222,11 +219,7 @@ async fn the_ui_filters_and_pages_the_flows(pool: PgPool) -> anyhow::Result<()> 
         .into_iter()
         .zip(["free-a", "free-b"])
     {
-        sqlx::query("UPDATE enqueued SET flow_key = $2 WHERE id = $1")
-            .bind(id)
-            .bind(flow)
-            .execute(&pool)
-            .await?;
+        common::into_flow(&pool, id, flow).await;
     }
 
     // declared by default: a page of 50 by name, no others
@@ -274,16 +267,15 @@ async fn a_repeated_declaration_keeps_the_spent_rate(pool: PgPool) -> anyhow::Re
     let state = common::state(pool.clone());
     let addr = common::spawn_app(&state).await;
     let url = format!("http://{addr}/api/v1/flows/q");
-    let two_per_hour = r#"{"concurrency": 10, "rate": 2, "rate_period": 3600}"#;
-    let (status, _) = json(&state, Method::PUT, &url, two_per_hour).await;
-    assert_eq!(status, StatusCode::CREATED);
     for id in common::insert_enqueued(&pool, 3).await {
-        sqlx::query("UPDATE enqueued SET flow_key = 'q' WHERE id = $1")
-            .bind(id)
-            .execute(&pool)
-            .await?;
+        common::into_flow(&pool, id, "q").await;
     }
-    assert_eq!(common::fetch(&state, 10).await.len(), 2);
+    let two_per_hour = r#"{"concurrency": 10, "rate": 2, "rate_period": 3600}"#;
+    let (status, row) = json(&state, Method::PUT, &url, two_per_hour).await;
+    assert_eq!(status, StatusCode::CREATED);
+    // the declaration promoted two jobs: the answer carries their debt
+    assert!(!row["next_at"].is_null(), "{row}");
+    assert_eq!(common::claim(&state, 10).await.len(), 2);
 
     let (status, row) = json(&state, Method::PUT, &url, two_per_hour).await;
     assert_eq!(status, StatusCode::OK);
@@ -306,20 +298,19 @@ async fn a_repeated_declaration_keeps_the_spent_rate(pool: PgPool) -> anyhow::Re
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
-async fn the_jobs_of_a_flow_are_held_and_are_no_lag(pool: PgPool) -> anyhow::Result<()> {
+async fn the_waiting_jobs_of_a_flow_count_apart_and_are_no_lag(pool: PgPool) -> anyhow::Result<()> {
     let ids = common::insert_enqueued(&pool, 3).await;
     // two jobs of a flow, one of them an hour old; one job without a flow
-    sqlx::query("UPDATE enqueued SET flow_key = 'q' WHERE id = ANY($1)")
-        .bind(&ids[..2])
-        .execute(&pool)
-        .await?;
-    sqlx::query("UPDATE enqueued SET at = now() - interval '1 hour' WHERE id = $1")
+    for &id in &ids[..2] {
+        common::into_flow(&pool, id, "q").await;
+    }
+    sqlx::query("UPDATE waiting SET at = now() - interval '1 hour' WHERE id = $1")
         .bind(ids[0])
         .execute(&pool)
         .await?;
     let stats = irisqo::db::stats::queue_stats(&pool).await?;
-    assert_eq!((stats.enqueued, stats.held), (3, 2));
-    assert!(stats.lag < 60.0, "a held job is no lag: {}", stats.lag);
+    assert_eq!((stats.waiting, stats.enqueued), (2, 1));
+    assert!(stats.lag < 60.0, "a waiting job is no lag: {}", stats.lag);
 
     // the job without a flow waits: that is the lag
     sqlx::query("UPDATE enqueued SET at = now() - interval '1 hour' WHERE id = $1")
@@ -342,10 +333,7 @@ async fn the_ui_shows_until_when_the_rate_limit_holds_the_jobs(pool: PgPool) -> 
     .execute(&pool)
     .await?;
     for id in common::insert_enqueued(&pool, 2).await {
-        sqlx::query("UPDATE enqueued SET flow_key = 'q' WHERE id = $1")
-            .bind(id)
-            .execute(&pool)
-            .await?;
+        common::into_flow(&pool, id, "q").await;
     }
     // nothing started yet: two jobs wait, no limit holds them
     let (_, _, html) = send(&state, Method::GET, &base, false, "").await;
@@ -361,5 +349,159 @@ async fn the_ui_shows_until_when_the_rate_limit_holds_the_jobs(pool: PgPool) -> 
         html.contains("Rate limited until") && html.contains("1 per 1 h · 0 left"),
         "{html}"
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_lowered_limit_or_a_deleted_flow_promotes_again_only_below_it(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let url = format!("http://{addr}/api/v1/flows/q");
+    let put = |body: &'static str| json(&state, Method::PUT, &url, body);
+    let places = |table: &'static str| common::count(&pool, table);
+    put(r#"{"concurrency": 8}"#).await;
+    for _ in 0..10 {
+        let id = common::insert_enqueued(&pool, 1).await[0];
+        common::into_flow(&pool, id, "q").await;
+    }
+    common::promote_sweep(&state).await;
+    put(r#"{"concurrency": 1}"#).await;
+    // the promoted jobs stay and run
+    assert_eq!(places("SELECT count(*) FROM enqueued").await, 8);
+    let claimed = common::claim(&state, 10).await;
+    assert_eq!(claimed.len(), 8);
+    sqlx::query("DELETE FROM claimed WHERE id = ANY($1)")
+        .bind(claimed[..7].iter().map(|j| j.job.id).collect::<Vec<_>>())
+        .execute(&pool)
+        .await?;
+    assert_eq!(common::promote_sweep(&state).await, 0);
+    sqlx::query("DELETE FROM claimed").execute(&pool).await?;
+    assert_eq!(common::promote_sweep(&state).await, 1);
+    // a raised limit fills at once
+    put(r#"{"concurrency": 3}"#).await;
+    assert_eq!(places("SELECT count(*) FROM enqueued").await, 2);
+    // undeclared: one place, and the two promoted jobs hold more
+    let gone = common::request(&state, Method::DELETE, &url).await;
+    assert_eq!(gone.status(), StatusCode::NO_CONTENT);
+    let id = common::insert_enqueued(&pool, 1).await[0];
+    common::into_flow(&pool, id, "q").await;
+    assert_eq!(common::promote_sweep(&state).await, 0);
+    assert_eq!(places("SELECT count(*) FROM enqueued").await, 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn deleting_an_undeclared_flow_answers_404_and_promotes_nothing(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let id = common::insert_enqueued(&pool, 1).await[0];
+    common::into_flow(&pool, id, "q").await;
+    let url = format!("http://{addr}/api/v1/flows/q");
+    let gone = common::request(&state, Method::DELETE, &url).await;
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        common::count(&pool, "SELECT count(*) FROM waiting").await,
+        1
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_repeated_declaration_or_a_pause_and_resume_moves_no_job_and_spends_no_rate(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let url = format!("http://{addr}/api/v1/flows/q");
+    let settings = r#"{"concurrency": 2, "rate": 1, "rate_period": 3600}"#;
+    json(&state, Method::PUT, &url, settings).await;
+    for _ in 0..3 {
+        let id = common::insert_enqueued(&pool, 1).await[0];
+        common::into_flow(&pool, id, "q").await;
+    }
+    common::promote_sweep(&state).await;
+    let snapshot = || {
+        sqlx::query_as::<_, (i64, i64, Option<chrono::DateTime<chrono::Utc>>)>(
+            "SELECT (SELECT count(*) FROM enqueued), (SELECT count(*) FROM waiting),
+                    (SELECT next_at FROM flows WHERE flow_id = 'q')",
+        )
+        .fetch_one(&pool)
+    };
+    let before = snapshot().await?;
+    assert_eq!((before.0, before.1), (1, 2));
+    json(&state, Method::PUT, &url, settings).await;
+    assert_eq!(snapshot().await?, before);
+    json(&state, Method::POST, &format!("{url}/pause"), "").await;
+    json(&state, Method::POST, &format!("{url}/resume"), "").await;
+    assert_eq!(snapshot().await?, before);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_job_of_a_flow_is_waiting_in_its_history_until_its_promotion(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let response = common::create(&state, addr, "http://127.0.0.1:9/x?_flow_key=q").await;
+    let by_api: i64 = common::header(&response, "irisqo-job-id")
+        .expect("job id")
+        .parse()?;
+    let by_sql: i64 =
+        sqlx::query_scalar(r#"SELECT enqueue_v1('{"url":"noop://x","flow_key":"r"}')"#)
+            .fetch_one(&pool)
+            .await?;
+    let plain: i64 = sqlx::query_scalar(r#"SELECT enqueue_v1('{"url":"noop://x"}')"#)
+        .fetch_one(&pool)
+        .await?;
+    let kinds = |id| {
+        let pool = pool.clone();
+        async move {
+            common::history(&pool, id)
+                .await
+                .into_iter()
+                .map(|(kind, _)| kind)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(kinds(by_api).await, ["waiting"]);
+    assert_eq!(kinds(by_sql).await, ["waiting"]);
+    assert_eq!(kinds(plain).await, ["enqueued"]);
+
+    assert_eq!(common::fetch(&state, 10).await.len(), 3);
+    assert_eq!(kinds(by_api).await, ["waiting", "enqueued", "claimed"]);
+    assert_eq!(kinds(by_sql).await, ["waiting", "enqueued", "claimed"]);
+    assert_eq!(kinds(plain).await, ["enqueued", "claimed"]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_promotion_moves_at_most_promote_max_jobs_and_the_promoter_goes_on(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let max = irisqo::db::jobqueue::PROMOTE_MAX;
+    let state = common::state(pool.clone());
+    sqlx::query(
+        r#"SELECT enqueue_v1('{"url":"noop://x","flow_key":"q"}') FROM generate_series(1, $1)"#,
+    )
+    .bind(max * 4)
+    .execute(&pool)
+    .await?;
+    let addr = common::spawn_app(&state).await;
+    let url = format!("http://{addr}/api/v1/flows/q");
+    let (status, _) = json(&state, Method::PUT, &url, r#"{"concurrency": 100000}"#).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let enqueued = || common::count(&pool, "SELECT count(*) FROM enqueued");
+    assert_eq!(enqueued().await, i64::from(max));
+
+    assert_eq!(common::promote_sweep(&state).await, max);
+    state.promote_later(["q"]);
+    // two batches: the first one hit the cap
+    assert_eq!(common::promote_pending(&state).await, max * 2);
+    assert_eq!(enqueued().await, i64::from(max * 4));
     Ok(())
 }

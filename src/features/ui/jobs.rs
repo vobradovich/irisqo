@@ -201,13 +201,9 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
             hint: "waiting for their time".into(),
         },
         StatCard {
-            label: "Enqueued",
-            value: queue.enqueued.to_string(),
-            hint: format!(
-                "{} for workers · {} held by flows",
-                queue.enqueued - queue.held,
-                queue.held
-            ),
+            label: "Queued",
+            value: (queue.waiting + queue.enqueued).to_string(),
+            hint: format!("{} ready · {} waiting", queue.enqueued, queue.waiting),
         },
         StatCard {
             label: "Processing",
@@ -228,7 +224,7 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
                     .trim_end_matches(" ago")
                     .to_owned()
             },
-            hint: "oldest due job without a flow".into(),
+            hint: "oldest job ready for a worker".into(),
         },
     ];
     let status_word = match params.status {

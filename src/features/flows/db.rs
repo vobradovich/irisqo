@@ -14,7 +14,8 @@ pub async fn list(
 ) -> Result<Vec<FlowListRow>, Error> {
     const SQL: &str = "
     SELECT flow_id, concurrency, rate, rate_period, paused, next_at,
-           (SELECT count(*) FROM (SELECT 1 FROM enqueued e WHERE e.flow_key = flows.flow_id LIMIT 101) w) AS waiting,
+           (SELECT count(*) FROM (SELECT 1 FROM waiting w WHERE w.flow_key = flows.flow_id
+                                 UNION ALL SELECT 1 FROM enqueued e WHERE e.flow_key = flows.flow_id LIMIT 101) w) AS waiting,
            (SELECT count(*) FROM claimed c WHERE c.flow_key = flows.flow_id) AS processing,
            CASE WHEN rate IS NULL THEN NULL
                 ELSE flow_rate_free_v1(rate, rate_period, next_at) END AS rate_left
@@ -32,7 +33,7 @@ pub async fn list(
 }
 
 /// A page of the names that jobs use without a declaration, by name, with their jobs counted.
-/// The names are walked by the indexes of `enqueued` and `claimed`, one probe per name, so the
+/// The names are walked by the indexes of `waiting`, `enqueued` and `claimed`, one probe per name, so the
 /// cost follows the page and the declared flows it skips, not the number of waiting jobs. The
 /// walk is ascending and `page` keeps its order (no `ORDER BY` inside: that would end the walk
 /// only after every name).
@@ -45,12 +46,16 @@ pub async fn list_undeclared(
     const SQL: &str = "
     WITH RECURSIVE names(flow_key) AS (
         SELECT (SELECT min(m) FROM (
-                   SELECT min(flow_key) AS m FROM enqueued WHERE flow_key > coalesce($1::text, '')
+                   SELECT min(flow_key) AS m FROM waiting WHERE flow_key > coalesce($1::text, '')
+                   UNION ALL
+                   SELECT min(flow_key) FROM enqueued WHERE flow_key > coalesce($1::text, '')
                    UNION ALL
                    SELECT min(flow_key) FROM claimed WHERE flow_key > coalesce($1::text, '')) s)
         UNION ALL
         SELECT (SELECT min(m) FROM (
-                   SELECT min(flow_key) AS m FROM enqueued WHERE flow_key > names.flow_key
+                   SELECT min(flow_key) AS m FROM waiting WHERE flow_key > names.flow_key
+                   UNION ALL
+                   SELECT min(flow_key) FROM enqueued WHERE flow_key > names.flow_key
                    UNION ALL
                    SELECT min(flow_key) FROM claimed WHERE flow_key > names.flow_key) s)
         FROM names
@@ -62,7 +67,8 @@ pub async fn list_undeclared(
         LIMIT $2 OFFSET $3
     )
     SELECT p.flow_key AS flow_id,
-           (SELECT count(*) FROM (SELECT 1 FROM enqueued e WHERE e.flow_key = p.flow_key LIMIT 101) w) AS waiting,
+           (SELECT count(*) FROM (SELECT 1 FROM waiting w WHERE w.flow_key = p.flow_key
+                                 UNION ALL SELECT 1 FROM enqueued e WHERE e.flow_key = p.flow_key LIMIT 101) w) AS waiting,
            (SELECT count(*) FROM claimed c WHERE c.flow_key = p.flow_key) AS processing
     FROM page p
     ORDER BY p.flow_key";
@@ -90,12 +96,6 @@ pub async fn get_by_id(pool: &Pool<Postgres>, flow_id: &str) -> Result<Option<Fl
 /// Declares a flow or replaces the limits of a declared one (the pause stays; the spent share of
 /// the rate limit stays, a new rate takes effect at once). Gives the flow and whether it is new.
 pub async fn upsert(pool: &Pool<Postgres>, flow: &FlowCreate) -> Result<(FlowRow, bool), Error> {
-    #[derive(sqlx::FromRow)]
-    struct Upserted {
-        #[sqlx(flatten)]
-        row: FlowRow,
-        created: bool,
-    }
     const SQL: &str = "
     INSERT INTO flows(flow_id, concurrency, rate, rate_period)
     VALUES ($1, $2, $3, $4)
@@ -105,22 +105,30 @@ pub async fn upsert(pool: &Pool<Postgres>, flow: &FlowCreate) -> Result<(FlowRow
             next_at = CASE WHEN EXCLUDED.rate IS NOT NULL AND flows.next_at > now() THEN
                 now() + (flows.next_at - now()) * (EXCLUDED.rate_period::float8 / flows.rate_period)
             END
-    RETURNING flow_id, concurrency, rate, rate_period, paused, next_at,
-              (xmax = 0) AS created";
+    RETURNING (xmax = 0) AS created";
     let mut tx = pool.begin().await?;
     lock_flow(&mut tx, flow.flow_key.as_str()).await?;
-    let done = sqlx::query_as::<_, Upserted>(SQL)
+    let created = sqlx::query_scalar::<_, bool>(SQL)
         .bind(flow.flow_key.as_str())
         .bind(flow.concurrency)
         .bind(flow.rate)
         .bind(flow.rate_period)
         .fetch_one(&mut *tx)
         .await?;
+    // a raised limit fills at once; a lowered one stops the promotions until the flow is below it
+    promote(&mut tx, flow.flow_key.as_str()).await?;
+    // read after the promotion: it moves `next_at`
+    let row = sqlx::query_as::<_, FlowRow>(
+        "SELECT flow_id, concurrency, rate, rate_period, paused, next_at FROM flows WHERE flow_id = $1",
+    )
+    .bind(flow.flow_key.as_str())
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
-    Ok((done.row, done.created))
+    Ok((row, created))
 }
 
-/// Pauses a declared flow: its jobs wait, none is lost. `false` when it is not declared.
+/// Pauses a declared flow: it promotes nothing until resumed. `false` when it is not declared.
 pub async fn pause(pool: &Pool<Postgres>, flow_id: &str) -> Result<bool, Error> {
     set_paused(pool, flow_id, true).await
 }
@@ -138,6 +146,9 @@ async fn set_paused(pool: &Pool<Postgres>, flow_id: &str, paused: bool) -> Resul
         .bind(paused)
         .execute(&mut *tx)
         .await?;
+    if done.rows_affected() > 0 && !paused {
+        promote(&mut tx, flow_id).await?;
+    }
     tx.commit().await?;
     Ok(done.rows_affected() > 0)
 }
@@ -150,12 +161,27 @@ pub async fn delete(pool: &Pool<Postgres>, flow_id: &str) -> Result<bool, Error>
         .bind(flow_id)
         .execute(&mut *tx)
         .await?;
+    if done.rows_affected() > 0 {
+        // the name is back to one place
+        promote(&mut tx, flow_id).await?;
+    }
     tx.commit().await?;
     Ok(done.rows_affected() > 0)
 }
 
-/// Takes the lock `claim_flow_v1` takes on the flow, until the commit: a change of the settings
-/// waits for a claim in flight, and a claim sees the settings either before or after it.
+/// Promotes what the flow has places for, up to `PROMOTE_MAX` (the scheduler's pass takes the
+/// rest); the caller holds its lock.
+async fn promote(conn: &mut PgConnection, flow_id: &str) -> Result<(), Error> {
+    sqlx::query("SELECT promote_flow_v1($1, $2)")
+        .bind(flow_id)
+        .bind(crate::db::jobqueue::PROMOTE_MAX)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// The flow lock of `promote_flows_v1`, until the commit: a promotion sees the settings before or
+/// after a change, never in between.
 async fn lock_flow(conn: &mut PgConnection, flow_id: &str) -> Result<(), Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':' || $1, 0))")
         .bind(flow_id)

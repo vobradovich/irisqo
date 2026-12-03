@@ -60,7 +60,7 @@ async fn flow_and_priority_reach_the_tables(pool: PgPool) -> anyhow::Result<()> 
     let state = common::state(pool.clone());
     let addr = common::spawn_app(&state).await;
     let job = |extra: &str| format!(r#"{{"url":"noop://x",{extra}"key":"k"}}"#);
-    let sql = "SELECT flow_key, priority FROM enqueued UNION ALL SELECT flow_key, priority FROM scheduled";
+    let sql = "SELECT flow_key, priority FROM enqueued UNION ALL SELECT flow_key, priority FROM waiting UNION ALL SELECT flow_key, priority FROM scheduled";
     let stored = || async {
         sqlx::query_as::<_, (Option<String>, i32)>(sql)
             .fetch_all(&pool)

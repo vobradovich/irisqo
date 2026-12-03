@@ -170,6 +170,7 @@ pub async fn create_job(
     } else {
         "immediate"
     };
+    let flow_key = job.meta.flow_key.clone();
     db::jobqueue::create(&state.pool, job, &state.instance_id)
         .await
         .inspect(|&(_, created)| {
@@ -178,7 +179,11 @@ pub async fn create_job(
                 .add(1, &[KeyValue::new("job.type", job_type)]);
             // a delayed job or a schedule goes to the queue by the scheduler
             if created && job_type == "immediate" {
-                state.wake_workers();
+                // a job of a flow waits for a place: the promoter gives it one and wakes the workers
+                match &flow_key {
+                    Some(key) => state.promote_later([key.as_str()]),
+                    None => state.wake_workers(),
+                }
             }
         })
         .map(|(row, created)| {

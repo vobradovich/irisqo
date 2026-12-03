@@ -1,10 +1,9 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use irisqo::{
-    AppState,
-    db::{self, jobqueue::ClaimShares},
+    AppState, db,
     models::{JobWithAttempt, new_instance_id},
     services::jobrunner,
 };
@@ -27,6 +26,24 @@ pub fn state_with(pool: PgPool, args: &[&str]) -> Arc<AppState> {
     // the pool is given, the URL is not used
     args.extend(["--db-url".into(), "postgres://unused/unused".into()]);
     let options = irisqo::cli::options_from_args(args).expect("options");
+    AppState::with_pool(pool, new_instance_id(), options)
+}
+
+/// App state for tests whose scheduler moves `prefetch` jobs per statement for up to `poll_interval`.
+pub fn state_with_scheduler(pool: PgPool, poll_interval: Duration, prefetch: u16) -> Arc<AppState> {
+    crate::telemetry::telemetry();
+    let args = [
+        "--env",
+        "development",
+        "--db-url",
+        "postgres://unused/unused",
+    ];
+    let mut options =
+        irisqo::cli::options_from_args(args.map(Into::into).to_vec()).expect("options");
+    options.scheduler = irisqo::models::SchedulerOptions {
+        poll_interval,
+        prefetch,
+    };
     AppState::with_pool(pool, new_instance_id(), options)
 }
 
@@ -99,25 +116,52 @@ pub async fn text(response: hyper::Response<hyper::body::Incoming>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Assigns up to `limit` enqueued jobs to this instance, in a fixed order: the jobs without a
-/// flow first, then the declared flows, then the undeclared ones from the start of the names.
-pub async fn fetch(state: &AppState, limit: i32) -> Vec<JobWithAttempt> {
-    let shares = ClaimShares {
-        flows: 0,
-        declared: 100,
-    };
-    fetch_with(state, limit, Some(shares)).await
+/// Makes the enqueued job `id` a job of the flow `flow`, waiting for a place of it.
+pub async fn into_flow(pool: &PgPool, id: i64, flow: &str) {
+    sqlx::query(
+        "WITH d AS (DELETE FROM enqueued WHERE id = $1 RETURNING id, attempt, at, priority)
+         INSERT INTO waiting(id, attempt, at, flow_key, priority)
+         SELECT id, attempt, at, $2, priority FROM d",
+    )
+    .bind(id)
+    .bind(flow)
+    .execute(pool)
+    .await
+    .expect("into_flow");
 }
 
-/// [`fetch`] that orders the batch by `shares` (`None`: the defaults of `claim_v1`). The walk
-/// over the undeclared flows goes on from the previous claim only once the instance has its row
-/// (`features::instances::live`).
-pub async fn fetch_with(
-    state: &AppState,
-    limit: i32,
-    shares: Option<ClaimShares>,
-) -> Vec<JobWithAttempt> {
-    db::jobqueue::fetch_job_with_attempt(&state.pool, &state.instance_id, limit, shares)
+/// The scheduler's promotion pass.
+pub async fn promote_sweep(state: &AppState) -> i32 {
+    db::jobqueue::promote_sweep(&state.pool, &state.instance_id)
+        .await
+        .expect("promote")
+}
+
+/// Promotes the jobs of the flows, then assigns up to `limit` enqueued jobs to this instance.
+pub async fn fetch(state: &AppState, limit: i32) -> Vec<JobWithAttempt> {
+    promote_sweep(state).await;
+    claim(state, limit).await
+}
+
+/// [`fetch`] with a pass over `limit` flows, the undeclared first (from the instance's cursor).
+pub async fn fetch_n(state: &AppState, limit: i32) -> Vec<JobWithAttempt> {
+    sqlx::query("SELECT promote_sweep_v1($1, $2, 1000, 0)")
+        .bind(&state.instance_id)
+        .bind(limit)
+        .execute(&state.pool)
+        .await
+        .expect("promote_sweep_v1");
+    claim(state, limit).await
+}
+
+/// What the promoter does after a job ended or was created: the flows named so far take their places.
+pub async fn promote_pending(state: &AppState) -> i32 {
+    irisqo::services::promoter::promote_pending(state).await
+}
+
+/// Claims up to `limit` enqueued jobs for this instance, promoting nothing.
+pub async fn claim(state: &AppState, limit: i32) -> Vec<JobWithAttempt> {
+    db::jobqueue::fetch_job_with_attempt(&state.pool, &state.instance_id, limit)
         .await
         .expect("fetch_job_with_attempt")
 }

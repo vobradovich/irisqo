@@ -57,9 +57,15 @@ async fn list_shows_every_state(pool: PgPool) -> anyhow::Result<()> {
     let processing = job_id(&state, addr, &format!("{echo}?n=1")).await;
     assert_eq!(common::fetch(&state, 10).await.len(), 1);
     let enqueued = job_id(&state, addr, &format!("{echo}?n=2")).await;
+    // the flow's one place is taken by the first: the second waits for it
+    let promoted = job_id(&state, addr, &format!("{echo}?n=3&_flow_key=q")).await;
+    common::promote_sweep(&state).await;
+    let waiting = job_id(&state, addr, &format!("{echo}?n=4&_flow_key=q")).await;
 
     let all = statuses(&pool, &query(StatusFilter::All)).await;
     let expected = [
+        (waiting, JobStatus::Waiting),
+        (promoted, JobStatus::Enqueued),
         (enqueued, JobStatus::Enqueued),
         (processing, JobStatus::Processing),
         (scheduled, JobStatus::Scheduled),
@@ -73,7 +79,21 @@ async fn list_shows_every_state(pool: PgPool) -> anyhow::Result<()> {
         .into_iter()
         .map(|(id, _)| id)
         .collect();
-    assert_eq!(active, [enqueued, processing, scheduled, retrying]);
+    assert_eq!(
+        active,
+        [waiting, promoted, enqueued, processing, scheduled, retrying]
+    );
+    assert_eq!(
+        statuses(&pool, &query(StatusFilter::Only(JobStatus::Waiting))).await,
+        [(waiting, JobStatus::Waiting)]
+    );
+    assert_eq!(
+        statuses(&pool, &query(StatusFilter::Only(JobStatus::Enqueued))).await,
+        [
+            (promoted, JobStatus::Enqueued),
+            (enqueued, JobStatus::Enqueued)
+        ]
+    );
     assert_eq!(
         statuses(&pool, &query(StatusFilter::Only(JobStatus::Failed))).await,
         [(failed, JobStatus::Failed)]

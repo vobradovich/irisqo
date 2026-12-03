@@ -3,7 +3,10 @@ use http_body_util::Full;
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::TokioExecutor;
 use sqlx::{Pool, Postgres};
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, PoisonError},
+};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -119,7 +122,13 @@ pub struct AppState {
     pub wake: Notify,
     /// The claimed jobs the worker holds: the heartbeat renews their leases.
     pub held: Held,
+    /// Flows that lost or got a job, for the promoter of this process.
+    promote_keys: Mutex<HashSet<String>>,
+    promote_wake: Notify,
 }
+
+/// More keys than this are left to the pass of the scheduler.
+const PROMOTE_KEYS_MAX: usize = 100_000;
 
 impl AppState {
     /// Connects to the database of `options`, creates the schema (`irisqo` by default) and
@@ -183,7 +192,41 @@ impl AppState {
             shutdown_token: CancellationToken::new(),
             wake: Notify::new(),
             held: Held::default(),
+            promote_keys: Mutex::default(),
+            promote_wake: Notify::new(),
         })
+    }
+
+    /// Hands `keys` (a free place or a new job) to the promoter and wakes it.
+    pub fn promote_later<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
+        let mut set = self
+            .promote_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for key in keys {
+            if set.len() >= PROMOTE_KEYS_MAX {
+                break;
+            }
+            if !set.contains(key) {
+                set.insert(key.to_owned());
+            }
+        }
+        drop(set);
+        self.promote_wake.notify_one();
+    }
+
+    /// Up to `max` collected flow keys, which leave the set.
+    pub fn take_promote_keys(&self, max: usize) -> Vec<String> {
+        let mut set = self
+            .promote_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        set.extract_if(|_| true).take(max).collect()
+    }
+
+    /// Resolves when [`AppState::promote_later`] was called since the last wait.
+    pub async fn promote_woken(&self) {
+        self.promote_wake.notified().await;
     }
 
     /// A job was queued by the API, the UI or the scheduler: the worker of this process polls

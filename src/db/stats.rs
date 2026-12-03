@@ -5,14 +5,13 @@ use sqlx::{Pool, Postgres};
 #[derive(Debug, Clone, Copy, sqlx::FromRow)]
 pub struct QueueStats {
     pub scheduled: i64,
-    /// Everything in `enqueued`.
+    /// Jobs of a flow without a place yet: they wait for its limits (concurrency, rate, pause).
+    pub waiting: i64,
+    /// Jobs ready for a worker.
     pub enqueued: i64,
-    /// Of the enqueued, the jobs of a flow: they wait for the flow's limit (concurrency, rate,
-    /// pause) or for a worker. The rest wait for a worker.
-    pub held: i64,
     pub processing: i64,
-    /// Seconds the oldest due job has been waiting to start (0 when none). Jobs of a flow do
-    /// not count: a flow holds them by design, and only a lack of workers is a lag.
+    /// Seconds the oldest job ready for a worker (`enqueued`, or due in `scheduled`) has waited
+    /// (0 when none). `waiting` does not count: a flow holds it by design.
     pub lag: f64,
 }
 
@@ -20,8 +19,8 @@ pub async fn queue_stats(pool: &Pool<Postgres>) -> Result<QueueStats, Error> {
     const SQL: &str = "
     SELECT
         (SELECT count(*) FROM scheduled) AS scheduled,
+        (SELECT count(*) FROM waiting) AS waiting,
         e.enqueued,
-        e.held,
         (SELECT count(*) FROM claimed) AS processing,
         greatest(0, coalesce(extract(epoch FROM now() - (
             SELECT min(d.at) FROM (
@@ -30,10 +29,7 @@ pub async fn queue_stats(pool: &Pool<Postgres>) -> Result<QueueStats, Error> {
                 SELECT min(at) FROM scheduled WHERE at <= now()
             ) AS d
         )), 0))::float8 AS lag
-    FROM (SELECT count(*) AS enqueued,
-                 count(*) FILTER (WHERE flow_key IS NOT NULL) AS held,
-                 min(at) FILTER (WHERE flow_key IS NULL) AS due
-          FROM enqueued) AS e";
+    FROM (SELECT count(*) AS enqueued, min(at) AS due FROM enqueued) AS e";
     let stats = sqlx::query_as::<_, QueueStats>(SQL).fetch_one(pool).await?;
     Ok(stats)
 }

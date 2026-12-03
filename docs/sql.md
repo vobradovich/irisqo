@@ -5,10 +5,10 @@ a migration is checksummed as a whole file, a comment changes the checksum). Thi
 
 The migration runs with `search_path = <schema>`, so no name in it is schema-qualified.
 
-A job lives in exactly one of four state tables:
+A job lives in exactly one of five state tables:
 
 ```text
-scheduled -> enqueued -> claimed -> processed
+scheduled -> waiting -> enqueued -> claimed -> processed    (only a job of a flow enters waiting)
 ```
 
 `at` is the time the row entered its state.
@@ -33,15 +33,14 @@ CREATE TABLE instances (
 );
 ```
 
-`flow_cursor` is written by the claim of the instance (`claim_flow_v1`), only when it moves.
+`flow_cursor`: where the scheduler's pass of the instance stopped in the undeclared flows (`promote_sweep_v1`).
 
 ### Flows
 
-A flow is the key of a job that limits concurrency and start rate; it promises no order. Only flows with settings
-have a row. A name without a row is undeclared and has the defaults: concurrency 1, not paused, no rate limit.
-A declaration, a pause, a resume and a removal take the advisory lock of the flow that the claim takes
-(`pg_advisory_xact_lock`, until the commit): a change waits for a claim in flight, and a claim sees the limits either
-before or after it, never a mix (the jobs by the old rate and the debt by the new one).
+A flow is the key of a job that limits concurrency and start rate ([flow-control-v1.md](flow-control-v1.md)). Only a
+declared flow has a row; a name without one has concurrency 1, no rate, never paused. A declaration, a pause, a resume
+and a removal take the advisory lock of the flow (`pg_advisory_xact_lock`, until the commit): they wait for a promotion
+in flight, and a promotion sees the limits before or after the change, never a mix.
 
 ```sql
 CREATE TABLE flows (
@@ -123,23 +122,32 @@ so the queue lag counts from the moment the job was due.
 
 A retry with a delay goes back to `scheduled`, whatever its flow.
 
-### 2. enqueued: its time has come, waits for a worker (queue lag = claim time - at)
+### 2. waiting: a job of a flow without a free place
 
-A job may have both a flow and a priority: the priority orders the rows inside the flow (and the rows without a flow among themselves); it does not rank a flow against others.
+A job with a `flow_key` enters here (from `scheduled`, the API, `enqueue_v1`, a callback, a requeue, a retry, a
+release); the others go to `enqueued`. A flow has `concurrency` places (1 if undeclared), held by its jobs in `claimed`
+and `enqueued`. The promotion moves the head of a flow (`priority DESC`, `attempt`, `id`) to `enqueued` while a place is
+free.
 
-`claim_v1` claims a batch in one call (one transaction). By chance (25 % by default) the flows go first, otherwise the
-jobs without a flow do; the other part gets the room that is left. Among the flows the declared and the undeclared take
-turns the same way (50 %).
+```sql
+CREATE TABLE waiting (
+    id       bigint PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,
+    attempt  int NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+    at       timestamptz NOT NULL DEFAULT now(),  -- since when it waits for a place
+    flow_key text NOT NULL,
+    priority int NOT NULL DEFAULT 0
+) WITH (autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 1000,
+        autovacuum_analyze_scale_factor = 0, autovacuum_analyze_threshold = 1000);
+CREATE INDEX ix_waiting_flow ON waiting (flow_key, priority DESC, attempt, id);
+```
 
-- rows without a flow_key: `priority DESC`, `attempt` (new jobs before retries), `id`;
-- declared flows: the least loaded first (`running / concurrency`), the places shared in proportion to `concurrency`;
-- undeclared flows: one job each, in turn by name from where the previous claim of the instance stopped.
+Vacuumed after every 1000 dead rows, like `enqueued`: dead entries at the head of `ix_waiting_flow` are scanned by every
+promotion of the flow. Its history starts with `waiting`; the UI shows it as `waiting`.
 
-A flow is locked with `pg_try_advisory_xact_lock` (one worker at a time) and gives `concurrency - running` rows
-(`priority DESC`, `attempt`, `id`), at most `rate`, nothing before `next_at`. A flow promises no order beyond its
-priority.
+### 3. enqueued: has its place, waits for a worker (queue lag = claim time - at)
 
-Every row of `enqueued` is due: a job with a delay waits in `scheduled`. `at` is when the job became due.
+Every row is due and has its place. The claim takes the rows with a flow and without one as two classes, each
+by `priority DESC`, `attempt`, `id`. `at`: when the job became due; for a job of a flow, when it was promoted.
 
 ```sql
 CREATE TABLE enqueued (
@@ -150,15 +158,14 @@ CREATE TABLE enqueued (
     flow_key  text NULL,
     priority int NOT NULL DEFAULT 0
 );
-CREATE INDEX ix_enqueued_candidates ON enqueued (priority DESC, attempt, id)
-    WHERE flow_key IS NULL;
-CREATE INDEX ix_enqueued_flow       ON enqueued (flow_key, priority DESC, attempt, id)
-    WHERE flow_key IS NOT NULL;
+CREATE INDEX ix_enqueued_candidates ON enqueued ((flow_key IS NULL), priority DESC, attempt, id);
+CREATE INDEX ix_enqueued_flow       ON enqueued (flow_key) WHERE flow_key IS NOT NULL;
 ```
 
-### 3. claimed: running
+### 4. claimed: running
 
-`flow_key` and `priority` are copied from `enqueued`, so a release or a retry puts the job back where it was.
+`flow_key` and `priority` are copied from `enqueued`. A release or a retry puts the job back in `enqueued`, a job of a
+flow in `waiting`.
 
 ```sql
 CREATE TABLE claimed (
@@ -187,7 +194,7 @@ answer of the claim never came, so the worker never had it. A long job, or one w
 as long as it is held. The renewal skips a locked row (`SKIP LOCKED`), a later beat renews it. `until` has no index:
 `claimed` is small and the reaper reads it whole, and the renewal is a HOT update.
 
-### 4. processed: finished
+### 5. processed: finished
 
 With the response of the target (`outcome` and `headers`; the body only with `--store-response`).
 
@@ -210,6 +217,8 @@ CREATE INDEX ix_processed_status_id ON processed (status, id DESC);  -- UI tabs
 ### History
 
 Journal of state changes, written in the transaction of the change (an outbox); `seq` is the cursor of an indexer.
+A job of a flow enters as `waiting` and gets `enqueued` on its promotion (one more row per job); the other jobs enter as
+`enqueued`.
 
 ```sql
 CREATE TABLE history (
@@ -218,7 +227,7 @@ CREATE TABLE history (
     attempt     int NOT NULL,
     at          timestamptz NOT NULL DEFAULT now(),
     kind        text NOT NULL
-                CHECK (kind IN ('scheduled', 'enqueued', 'claimed', 'released', 'retried',
+                CHECK (kind IN ('scheduled', 'waiting', 'enqueued', 'claimed', 'released', 'retried',
                                 'completed', 'failed', 'cancelled', 'callback')),
     instance_id text NULL,
     message     text NULL
@@ -231,13 +240,9 @@ CREATE INDEX ix_history_id_seq ON history (id, seq);
 Counters of the UI and the queue metrics, counted by the service on request (`db::stats::queue_stats`): rows per state,
 `lag_seconds` (age of the oldest due job), `processed_24h`, `failed_24h`, `instances`. A table of precomputed counters
 will come in a migration of its own.
-`enqueued` counts every row of `enqueued`; `held` is the part of them that belongs to a flow (they wait for the limits
-of their flow: concurrency, rate, pause, or for a worker), so `enqueued - held` wait for a worker. `lag_seconds`
-ignores the held jobs: a flow keeps its jobs back by design, so only a job without a flow that waits is a lack of
-workers. A job of a flow that has a free place and waits for a worker is counted as held too (a flow's jobs are not
-told apart by whether the flow is blocked). The same numbers go to `irisqo.queue.depth{state=enqueued}`,
-`irisqo.queue.held` and `irisqo.queue.lag`. How long the jobs of the flows wait is `irisqo.job.queue.duration`, recorded
-at each claim by the class of the flow.
+`waiting` and `enqueued` count the rows of their tables. `lag_seconds` is the age of the oldest row of `enqueued` or
+due row of `scheduled`; `waiting` is left out. The same numbers go to `irisqo.queue.depth{state}` and
+`irisqo.queue.lag`.
 
 ## Functions
 
@@ -283,97 +288,57 @@ Only the format is checked, not the target (no DNS, no private-address check). N
 - the job meta has the same shape as the one written by the service;
 - when the key already exists the call is an idempotent repeat and returns the existing job id.
 
-### claim_v1
+### The claim (`db::jobqueue::CLAIM_SQL`)
 
-`claim_v1(p_instance_id text, p_limit int, p_lease interval, p_flow_share int DEFAULT 25, p_declared_share int DEFAULT
-50) RETURNS TABLE (id, meta, headers, body, schedule_id, key, attempt, waited, flow_declared)`: claims up to `p_limit`
-jobs for a worker, `enqueued` -> `claimed`, and returns them with the columns of `jobs` that a worker needs (one call,
-one transaction). Each claim has the lease `clock_timestamp() + p_lease` (`claimed.until`). `waited` is the seconds from
-`enqueued.at` to the claim; `flow_declared` is `true` for a declared flow, `false` for an undeclared one and `NULL`
-without a flow. The service records them as `irisqo.job.queue.duration` (`job.flow`: `declared`, `undeclared`, `none`).
+A statement of the service, not a function. It deletes up to `$1` rows of `enqueued`: first the jobs without a flow
+when `$4`, those with one otherwise (the service flips a coin, 50/50), by `priority DESC`, `attempt`, `id`
+(`FOR UPDATE SKIP LOCKED`), and the other class fills what is left. Then it writes `history`, inserts into `claimed` for
+the instance `$2` with `until = clock_timestamp() + $3`, and returns the jobs with the columns of `jobs` a worker needs.
+`waited`: seconds from `enqueued.at` to the claim. `flow_declared`: `true` declared, `false` undeclared, `NULL` without
+a flow. The service records both as `irisqo.job.queue.duration{job.flow}`.
 
-```sql
-SELECT * FROM claim_v1($1, $2, interval '30 seconds')
-```
+It reads `jobs` in the same statement: a second statement would use another snapshot, and a job enqueued meanwhile
+could be claimed without its row, stay in `claimed` and wait for the reaper.
 
-With the chance `p_flow_share` percent it calls `claim_flow_v1` first and `claim_plain_v1` with the rest, otherwise the
-other way round (`GET DIAGNOSTICS ROW_COUNT` counts the first part). A fixed order starved the second part: while the
-jobs without a flow filled every batch, no flow started at all; a chance per claim (as Sidekiq orders its queues) gives
-the flows about one claim in four, and the first part of a claim may take the whole batch. The flows go first only
-when `enqueued` has a job of a flow (one probe of `ix_enqueued_flow`): without one, the walk over the flows found
-nothing and cost a claim of jobs without a flow about 0.3 ms. The probe is `ORDER BY flow_key LIMIT 1`, not `EXISTS`:
-before the first `ANALYZE` of `enqueued` the planner took `EXISTS` for a seq scan, which reads every row when no
-job has a flow (8 ms for 200 000). `jit` is off: the planner overestimates the flow part and JIT compilation took about
-250 ms per call.
+### promote_flow_v1
 
-Each part is one statement after its checks: it deletes the rows from `enqueued` (`SKIP LOCKED`: a claim never waits),
-writes `history`, inserts into `claimed` and returns the jobs (`priority DESC`, `attempt`, `id`); the flow part also
-moves `next_at` of a rate-limited flow. The jobs without a flow keep their own one-statement function: they are the fast
-path of most claims.
+`promote_flow_v1(p_key text, p_max int) RETURNS int`: moves the head jobs of one flow, `waiting` -> `enqueued`
+(`at = now()`), as many as `least(concurrency - (claimed + enqueued), remaining, p_max)` (1 place undeclared, none
+paused), `SKIP LOCKED`; it
+advances `next_at` by the jobs moved and writes `enqueued` to `history` for each. The caller holds the lock of the flow (`promote_flows_v1`, or a change of the
+flow in the service); it takes none. A promotion is final: no function moves a job from `enqueued` back to `waiting`.
 
-### claim_plain_v1
+The promotion functions run with `enable_bitmapscan` and `enable_seqscan` off. A bitmap scan does not mark dead index
+entries: `ix_claimed_flow` grew to thousands of dead entries per live row, and one count read about 1300 heap blocks
+(1.5 ms instead of 0.01 ms). An index scan marks them.
 
-`claim_plain_v1(p_instance_id text, p_limit int, p_lease interval) RETURNS TABLE (id, meta, headers, body, schedule_id, key, attempt, waited)`:
-the jobs without a flow. Claims up to `p_limit` jobs (`priority DESC`, `attempt`, `id`; `FOR UPDATE SKIP LOCKED`, the
-partial index `ix_enqueued_candidates`) in one statement: `enqueued` -> `claimed`, `history`, and the jobs are returned.
+### promote_flows_v1
 
-### claim_flow_v1
+`promote_flows_v1(p_keys text[], p_max int) RETURNS int`: tries the locks of the names in a statement of their own
+and skips the ones taken (the only place that takes them in SQL). The locked undeclared names (no row in `flows`,
+nothing in `claimed` or `enqueued`) get one head job each in one statement; the locked declared ones go through
+`promote_flow_v1`. It moves at most `p_max` jobs in all, whatever the concurrency of the flows: the caller repeats for
+the rest. Called by the promoter of the service with the flows that lost or got a job.
 
-`claim_flow_v1(p_instance_id text, p_limit int, p_lease interval, p_declared_share int)` returns the
-columns of `claim_v1`: the jobs of the flows. A flow runs at most `concurrency` jobs at once (1 when it is not declared), starts
-nothing while it is paused, and limits the start rate by GCRA (below). No order is promised: a flow gives its jobs by
-`priority DESC`, `attempt`, `id`, but a retry or a released job goes back with its place lost.
+### promote_sweep_v1
 
-The declared and the undeclared flows are picked by their own functions, which only lock flows and choose the ids:
-with the chance `p_declared_share` percent `claim_declared_ids_v1` goes first and `claim_undeclared_ids_v1` gets the
-rest, otherwise the other way round. Ahead of the undeclared ones without that, a declared flow with a high
-`concurrency` and a backlog would take every batch. Then one statement claims all the chosen ids. The class of a name is
-found at the claim, not stored: declaring or removing a name with waiting jobs changes nothing else.
+`promote_sweep_v1(p_instance_id text, p_limit int, p_max int, p_declared_share int DEFAULT 50) RETURNS int`: the scheduler's pass.
+It picks up to `p_limit` flows with a free place and promotes them with `promote_flows_v1`; it returns at once when
+`waiting` is empty. With the chance `p_declared_share` percent the declared flows are picked first, otherwise the
+undeclared ones; the other class gets the rest.
 
-The rate is a leaky bucket kept in one timestamp, `next_at`: the time by which the starts so far are paid off. Every
-start adds `T = rate_period / rate` to it (`next_at = greatest(next_at, now()) + n * T`). The debt is
-`D = max(next_at - now(), 0)` and the bucket holds one period, so `remaining = floor((rate_period - D) * rate /
-rate_period)` starts are free right now: `rate` after an idle period, then one more every `T`. A flow is ready when
-`remaining >= 1` and takes at most `remaining` jobs. `NULL` `next_at` is an empty debt. A new declaration keeps the
-spent share of the bucket: `next_at = now() + D * new_period / old_period` (`NULL` without a rate), so a repeated `PUT`
-changes nothing, a new rate refills at its own pace and a shorter period shortens the debt in proportion. `flow_rate_free_v1(rate,
-rate_period, next_at)` computes `remaining`: the starts a flow can make right now, `2147483647` without a rate (so an
-undeclared flow is not limited). The flow list reads the same function (`rate_left`, `null` without a rate), so the UI
-and the claim agree. It has no `SET search_path` on purpose: a SQL function with a `SET` clause is not inlined into the
-query that calls it, and it uses only built-ins. Within any window of one period
-at most about `2 * rate` jobs can start (a full bucket, then its refill); the long-run rate is `rate / rate_period`.
+- `promote_declared_keys_v1(p_limit int) RETURNS text[]`: declared flows not paused, with a free start, a waiting job
+  and `claimed + enqueued < concurrency`; the least loaded first (`n / concurrency`, ties by chance).
+- `promote_undeclared_keys_v1(p_limit int, p_flow_cursor text, OUT o_keys text[], OUT o_after text)`: walks the names
+  of `waiting` (one probe of `ix_waiting_flow` per name) after `p_flow_cursor`, then from the start up to it, at most
+  `greatest(p_limit * 4, 256)` names; keeps those without a row in `flows` and without a job in `claimed` or
+  `enqueued`. `o_after`: the last kept name when `p_limit` were found, otherwise the last name looked at. The sweep
+  stores it in `instances.flow_cursor` after the promotion: the row lock it takes waits for the heartbeat, not the
+  heartbeat for the promotion. The `NOT EXISTS` checks carry `OFFSET 0`: without it the planner hashes the
+  whole walk and loses the order. Runs with `enable_seqscan` off.
 
-Both functions work in two steps. Step 1 locks the flows that can start a job. The locks are taken in a statement of
-their own: the next statement reads `claimed` after them, so two workers never fill the same free place. Step 2 reads
-`claimed`, `concurrency` and the rate again with its own snapshot, taken after the locks, and chooses the ids; `paused` is
-not checked again on purpose: a pause that commits between the two steps may let this claim start jobs, the next claim
-sees it.
+### flow_rate_free_v1
 
-`claim_declared_ids_v1(p_limit int) RETURNS bigint[]` walks the rows of `flows` (there are few). Step 1 keeps the flows
-that are not paused, have a free start (`remaining >= 1`), have waiting jobs and are not full, and tries their locks
-from the least loaded (`running / concurrency`, ties by chance, so that no name wins every tie). Step 2 takes up to
-`least(concurrency - running, remaining)` jobs of each locked flow (`priority DESC`, `attempt`, `id`) and fills the
-batch "by water level": every candidate job is ranked by the load its flow would have with it, `(running + k) /
-concurrency` for the `k`-th job of the flow, and the `p_limit` lowest ranks win. So the places are shared in proportion
-to `concurrency` within one claim: with 100 and 10 free and 64 places, 59 and 5. The weight is `concurrency` for now.
-
-`claim_undeclared_ids_v1(p_limit int, p_flow_cursor text, OUT o_ids bigint[], OUT o_after text)` walks the distinct waiting
-names (index skip scan on `ix_enqueued_flow`, one probe per name) in turn: first after `p_flow_cursor`, then from the start
-up to `p_flow_cursor`. It looks at `greatest(p_limit * 4, 256)` names at most (`seen`): a name whose job runs is passed over,
-and thousands of busy names made a claim walk them all (65 ms for 10 000 instead of 2 ms). `ready` keeps the names without a
-row in `flows` and without a job in `claimed`; the walk is lazy and stops after `p_limit` locked names. Step 2 takes one job
-of each locked name, again only when it has no row in `flows` and no job in `claimed`: a declaration that commits between the
-steps moves the name to the declared part. `o_after` is where the walk stopped: the last locked name when the places ran out,
-otherwise the last name looked at (`p_flow_cursor` when there was none). So an empty claim moves on too, and a free name
-behind many busy ones is reached within a few claims. `claim_flow_v1` reads `p_flow_cursor` from `instances.flow_cursor` of
-the instance and writes `o_after` back last, when it moved: each instance keeps its own, so a name waits about (ready names /
-batch) claims, not behind the names before it in the alphabet. An instance without a row walks from the start every time. In
-`ready` the `NOT EXISTS` checks carry `OFFSET 0`: without it the planner turns them into an anti join that hashes the whole
-walk, reads every name and loses the order. The function runs with `enable_seqscan` off: the planner scanned the small
-`flows` once per name (150 ms for 10 000 names instead of 50 ms).
-
-### Why the jobs are returned by the claim
-
-The claim functions read the jobs in the statement that claims them. Every statement of a plpgsql function takes a fresh
-snapshot, so a join with `jobs` outside the function (`... FROM claim_v1(..) c JOIN jobs j`) would use an older one and
-drop a job enqueued meanwhile: it would stay in `claimed` and never run until the lock reaper released it.
+`flow_rate_free_v1(rate, rate_period, next_at)` returns `remaining`, the starts a flow can make now
+([flow-control-v1.md](flow-control-v1.md)), `2147483647` without a rate. The flow list (`rate_left`) and the promotion
+both use it. It has no `SET search_path`: a SQL function with a `SET` clause is not inlined, and it uses only built-ins.

@@ -40,8 +40,8 @@ pub struct Completion {
     pub result: JobResult,
     /// The callback this outcome makes, built with the outcome and written with it.
     pub callback: Option<Box<JobCreate>>,
-    /// Writing it makes a job claimable: it frees a place of its flow or enqueues a callback.
-    pub wakes: bool,
+    /// The flow whose place the job frees.
+    pub flow_key: Option<String>,
 }
 
 impl Completion {
@@ -62,11 +62,11 @@ impl Completion {
 #[derive(Debug)]
 pub struct Retry {
     pub entry: JobEntry,
-    /// `None`: at once (`enqueued`), otherwise `scheduled` at this time.
+    /// `None`: at once (`enqueued`, or `waiting` for a job of a flow); otherwise `scheduled` at this time.
     pub at: Option<DateTime<Utc>>,
     pub message: String,
-    /// Writing it frees a place of the job's flow.
-    pub wakes: bool,
+    /// The flow whose place the job frees.
+    pub flow_key: Option<String>,
 }
 
 /// How a job attempt ends; [`complete`] writes it.
@@ -77,11 +77,12 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// Writing it enqueues a callback. A freed flow place wakes the loader from the promoter.
     #[must_use]
     pub fn wakes(&self) -> bool {
         match self {
-            Self::Done(completion) => completion.wakes,
-            Self::Retry(retry) => retry.wakes,
+            Self::Done(completion) => completion.callback.is_some(),
+            Self::Retry(_) => false,
         }
     }
 }
@@ -184,7 +185,11 @@ async fn job_attempt(app_state: &AppState, job_with_attempt: JobWithAttempt) -> 
     });
     Outcome::Done(Completion {
         job_id,
-        wakes: job.meta.flow_key.is_some() || callback.is_some(),
+        flow_key: job
+            .meta
+            .flow_key
+            .as_ref()
+            .map(|key| key.as_str().to_owned()),
         schedule_id: job.schedule_id,
         result,
         callback,
@@ -224,13 +229,22 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
     let instance_id = &app_state.instance_id;
     let (mut plain, mut scheduled) = (Vec::with_capacity(outcomes.len()), Vec::new());
     let mut retries = db::jobqueue::Retries::default();
+    // every outcome frees its flow place
+    let mut freed: Vec<String> = Vec::new();
     for outcome in outcomes {
         match outcome {
-            Outcome::Done(completion) if completion.schedule_id.is_some() => {
+            Outcome::Done(mut completion) if completion.schedule_id.is_some() => {
+                freed.extend(completion.flow_key.take());
                 scheduled.push(completion);
             }
-            Outcome::Done(completion) => plain.push(completion),
-            Outcome::Retry(retry) => retries.push(retry.entry, retry.at, retry.message),
+            Outcome::Done(mut completion) => {
+                freed.extend(completion.flow_key.take());
+                plain.push(completion);
+            }
+            Outcome::Retry(retry) => {
+                freed.extend(retry.flow_key);
+                retries.push(retry.entry, retry.at, retry.message);
+            }
         }
     }
     if !retries.is_empty() {
@@ -269,6 +283,10 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
         })
         .await
         .inspect_err(|err| error!({ instance_id, job_id }, "processed error {:?}", err));
+    }
+    // off the path of the next results
+    if !freed.is_empty() {
+        app_state.promote_later(freed.iter().map(String::as_str));
     }
     // written or given up: a job still claimed is released when its lease ends
     let done = plain.iter().chain(&scheduled).map(Completion::entry);
@@ -647,7 +665,7 @@ fn retry_or_error(
         entry,
         at: (delay > 0).then(|| Utc::now() + chrono::Duration::seconds(i64::from(delay))),
         message: error_message(&err),
-        wakes: meta.flow_key.is_some(),
+        flow_key: meta.flow_key.as_ref().map(|key| key.as_str().to_owned()),
     })
 }
 
