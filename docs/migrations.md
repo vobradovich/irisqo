@@ -52,8 +52,8 @@ SELECT version, description, installed_on, success FROM irisqo._sqlx_migrations 
 
 ## Versions and rollback
 
-The migrations only go forward: a new version adds migrations and never changes old ones (until the
-first release, `0001_init.sql` is still edited in place).
+The migrations only go forward: a new version adds migrations and never changes old ones (`0001_init.sql`
+is fixed since 0.4.0: a database migrated by it fails the checksum of an edited one).
 
 An older version on a newer database skips the migrations it does not know and starts, so an old pod
 restarted during a rollout, or a rollback to the previous image, works. It runs if the newer migrations

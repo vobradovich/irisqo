@@ -364,6 +364,8 @@ IRISQO_DB_URL=postgres://user:pass@localhost/irisqo cargo run --release -- --hel
 | `--shutdown-timeout` | 20 | s the running jobs get to finish on shutdown; keep it under the orchestrator grace period (30 s in Kubernetes) |
 | `--api-token` | — | bearer tokens of the API, comma separated, see [Authentication](#authentication) |
 | `--allow-targets` | — | private addresses and networks a job may call anyway, see [Targets](#targets) |
+| `--ca-file` | — | PEM file of CA certificates the calls to the targets trust besides the system store; the default `rustls` build only, another refuses to start. For Postgres: `?sslmode=verify-full&sslrootcert=/path` in the URL |
+| `--signing-key` | — | keys that sign the callbacks, comma separated (several: a rotation), each `whsec_` and the base64 of 24 to 64 bytes; better `IRISQO_SIGNING_KEY`: a flag shows in `ps`. See [Signature](docs/callbacks.md#signature) |
 | `--env` | production | `development`, `staging` or `production`: development serves `/echo` and `/error`; also `deployment.environment.name` in the telemetry |
 | `--no-migrate` | — | do not create the schema or run the migrations: apply them first with `irisqo migrations run`, see [Migrations](docs/migrations.md) |
 | `--no-create-schema` | — | the schema exists, do not create it: for a role without `CREATE` on the database, which `CREATE SCHEMA IF NOT EXISTS` needs even for an existing schema, see [Privileges](docs/migrations.md#privileges) |
