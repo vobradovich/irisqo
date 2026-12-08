@@ -10,6 +10,9 @@ use irisqo::{
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 
+/// A `--signing-key`: the key of the examples of the Standard Webhooks libraries.
+pub const SIGNING_KEY: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+
 /// App state for tests: default options on top of the per-test pool.
 pub fn state(pool: PgPool) -> Arc<AppState> {
     state_with(pool, &[])

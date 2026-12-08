@@ -75,7 +75,7 @@ xflags::xflags! {
         /// Bearer tokens for /to/* and /api/v1/*, comma separated, at least 16 characters
         /// each (better set by IRISQO_API_TOKEN: a flag shows in ps). Default: none, open
         optional --api-token list: ApiTokens
-        /// Keys that sign the callbacks, comma separated (several: a rotation), each whsec_ and the
+        /// Keys that sign the deliveries, comma separated (several: a rotation), each whsec_ and the
         /// base64 of 24 to 64 bytes (better set by IRISQO_SIGNING_KEY: a flag shows in ps).
         /// Default: none, not signed
         optional --signing-key list: SigningKeys

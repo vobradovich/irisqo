@@ -446,7 +446,7 @@ pub struct WorkerOptions {
     pub max_response_size: usize,
     /// On shutdown, how long the running jobs may finish; the rest are released.
     pub shutdown_timeout: Duration,
-    /// Sign the callbacks; `None`: they are not signed.
+    /// Sign the deliveries and the callbacks; `None`: they are not signed.
     pub signing_keys: Option<SigningKeys>,
 }
 

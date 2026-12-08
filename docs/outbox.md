@@ -32,10 +32,14 @@ Several services in one database: a schema each (`--db-schema`), each with its o
 - **Delivery at least once.** A job is retried by its `retry` until the target answers `2xx`: network
   errors, timeouts, `408`, `425`, `429` and `5xx` are retried, any other `4xx` fails the job at once
   ([Retries](../README.md#retries)). A crash, a failover or a lost answer runs the job again with
-  `attempt + 1`, so the target can get a request twice: it drops the repeats by `Irisqo-Job-Key`, the `key`
-  the service queued the job with (an ASCII one), or by `Irisqo-Job-Id`; both are the same on every attempt
-  ([Headers](../README.md#headers)). The key is the service's own, and it still catches a repeat queued
-  again after the first job is gone.
+  `attempt + 1`, so the target can get a request twice. Two repeats, two ids:
+  - a repeat of the delivery (the same job again): by `Irisqo-Job-Id`, the same on every attempt and signed
+    with `--signing-key` ([Signature](callbacks.md#signature)), so a replayed request is caught too. It is a
+    number of one database: a target of several deployments keeps their ids apart;
+  - a repeat of the work (the service queued it again, the first job is gone or was made in another
+    database): by `Irisqo-Job-Key`, the `key` the service queued the job with (an ASCII one). It is the
+    service's own and finds its own record. It is not signed: a check of the service's own mistakes, not
+    of a forged request.
 - **A dead letter, not a loss.** A job out of retries ends as `failed` and stays for `--retention-failed`
   (30 days), in the UI and the API. A `callback` with `"types": ["irisqo.job.failed"]` tells the service
   ([Callbacks](callbacks.md)); `POST /api/v1/jobs/{id}/retry` runs it once more.
