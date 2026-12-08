@@ -200,7 +200,7 @@ as long as it is held. The renewal skips a locked row (`SKIP LOCKED`), a later b
 
 ### 5. processed: finished
 
-With the response of the target (`outcome` and `headers`; the body only with `--store-response`).
+With the response of the target: `outcome`, `headers` and `body`, the body up to `--max-response-size`.
 
 ```sql
 CREATE TABLE processed (
