@@ -74,7 +74,7 @@ async fn serve(options: Options) {
         && !state.options.environment.is_development()
     {
         tracing::warn!(
-            "no --signing-key (IRISQO_SIGNING_KEY): webhooks go unsigned, and Standard Webhooks libraries refuse them"
+            "no --signing-key (IRISQO_SIGNING_KEY): deliveries go unsigned, and Standard Webhooks libraries refuse the webhooks"
         );
     }
     otel::metrics::register_pool_metrics(vec![

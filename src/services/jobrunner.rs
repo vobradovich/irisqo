@@ -301,8 +301,8 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
     app_state.held.remove(done.chain(retries.entries()));
 }
 
-/// Calls the target of the job. The body of the row is taken out: the one buffer is sent, and
-/// signed when the job is a callback.
+/// Calls the target of the job. The body of the row is taken out: the one buffer is signed and
+/// sent.
 async fn job_run_http(
     app_state: &AppState,
     job: &mut JobRow,
@@ -318,25 +318,21 @@ async fn job_run_http(
         .min(options.max_timeout);
     let delivery = job.meta.callback_as;
     let (mut req, body) = job.take_request()?;
-    // a webhook has the headers of the standard and none of ours
-    if delivery != Some(CallbackMode::Webhook) {
-        add_delivery_headers(
-            req.headers_mut(),
-            job_id,
-            attempt,
-            job.schedule_id.as_deref(),
-            job.key.as_deref(),
-        );
-    }
-    // the signed text has the body as it is sent
-    if let (Some(delivery), Some(key)) = (delivery, job.key.as_deref()) {
-        add_callback_headers(
-            req.headers_mut(),
-            delivery,
-            key,
-            &body,
-            options.signing_keys.as_ref(),
-        );
+    // the time and the signature are of this attempt, over the body as it is sent
+    let timestamp = Utc::now().timestamp();
+    let keys = options.signing_keys.as_ref();
+    let headers = req.headers_mut();
+    // every mode is named: a new one decides its headers and its signature
+    match delivery {
+        Some(CallbackMode::Webhook) => {
+            // a webhook has the headers of the standard and none of ours
+            if let Some(key) = job.key.as_deref() {
+                add_webhook_headers(headers, key, timestamp, &body, keys);
+            }
+        }
+        None | Some(CallbackMode::Relay) => {
+            add_delivery_headers(headers, job, attempt, timestamp, &body, keys);
+        }
     }
     let mut attrs = client_attrs(req.method(), req.uri());
     let span = tracing::info_span!(
@@ -492,49 +488,59 @@ async fn read_limited(
     }))
 }
 
-/// Lets the target recognize a redelivery (delivery is at least once): the same
-/// `irisqo-job-id` with a higher `irisqo-attempt`, and the `key` the job was queued with.
+/// The `Irisqo-*` headers of a delivery. They let the target recognize a redelivery (delivery
+/// is at least once) and, with signing keys, check that irisqo sent it.
 fn add_delivery_headers(
     headers: &mut hyper::HeaderMap,
-    job_id: i64,
+    job: &JobRow,
     attempt: i32,
-    schedule_id: Option<&str>,
-    key: Option<&str>,
-) {
-    headers.insert("irisqo-job-id", job_id.into());
-    headers.insert("irisqo-attempt", attempt.into());
-    if let Some(value) = schedule_id.and_then(|s| HeaderValue::from_str(s).ok()) {
-        headers.insert("irisqo-schedule-id", value);
-    }
-    // a key that is not a header value (not ASCII) is not sent, as in a relay
-    if let Some(value) = key.and_then(|k| HeaderValue::from_str(k).ok()) {
-        headers.insert("irisqo-job-key", value);
-    }
-}
-
-/// The headers a callback gets when it is sent: the key of its job, the time of this delivery
-/// and, when there are signing keys, the signature of `{key}.{timestamp}.{body}`. A webhook
-/// names them as the standard does, a relay as `Irisqo-*`.
-fn add_callback_headers(
-    headers: &mut hyper::HeaderMap,
-    delivery: CallbackMode,
-    key: &str,
+    timestamp: i64,
     body: &[u8],
     signing_keys: Option<&SigningKeys>,
 ) {
-    let (key_name, time_name, signature_name) = match delivery {
-        CallbackMode::Webhook => ("webhook-id", "webhook-timestamp", "webhook-signature"),
-        CallbackMode::Relay => ("irisqo-job-key", "irisqo-timestamp", "irisqo-signature"),
-    };
-    let timestamp = Utc::now().timestamp();
-    if let Ok(value) = HeaderValue::from_str(key) {
-        headers.insert(key_name, value);
+    headers.insert("irisqo-job-id", job.id.into());
+    headers.insert("irisqo-attempt", attempt.into());
+    if let Some(value) = job
+        .schedule_id
+        .as_deref()
+        .and_then(|s| HeaderValue::from_str(s).ok())
+    {
+        headers.insert("irisqo-schedule-id", value);
     }
-    headers.insert(time_name, timestamp.into());
+    // a key that is not a header value (not ASCII) is not sent, as in a relay
+    if let Some(value) = job
+        .key
+        .as_deref()
+        .and_then(|k| HeaderValue::from_str(k).ok())
+    {
+        headers.insert("irisqo-job-key", value);
+    }
+    headers.insert("irisqo-timestamp", timestamp.into());
+    // the job id: every job has one, and it has no `.` that a key may have
+    if let Some(keys) = signing_keys
+        && let Ok(value) = HeaderValue::from_str(&keys.sign(&job.id.to_string(), timestamp, body))
+    {
+        headers.insert("irisqo-signature", value);
+    }
+}
+
+/// The headers of the standard on a webhook: the key of its callback job, the time of this
+/// delivery and, when there are signing keys, the signature of `{key}.{timestamp}.{body}`.
+fn add_webhook_headers(
+    headers: &mut hyper::HeaderMap,
+    key: &str,
+    timestamp: i64,
+    body: &[u8],
+    signing_keys: Option<&SigningKeys>,
+) {
+    if let Ok(value) = HeaderValue::from_str(key) {
+        headers.insert("webhook-id", value);
+    }
+    headers.insert("webhook-timestamp", timestamp.into());
     if let Some(keys) = signing_keys
         && let Ok(value) = HeaderValue::from_str(&keys.sign(key, timestamp, body))
     {
-        headers.insert(signature_name, value);
+        headers.insert("webhook-signature", value);
     }
 }
 

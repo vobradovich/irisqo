@@ -6,8 +6,6 @@ use sqlx::PgPool;
 
 use crate::common;
 
-const SIGNING_KEY: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
-
 /// A `/to/` target that has a callback to `/echo?headers=1`, which answers with the headers it got.
 fn target(addr: SocketAddr, query: &str) -> String {
     let callback = format!("http%3A%2F%2F{addr}%2Fecho%3Fheaders%3D1");
@@ -159,7 +157,7 @@ async fn a_webhook_on_completed(pool: PgPool) -> anyhow::Result<()> {
 
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn a_webhook_is_signed_when_there_is_a_key(pool: PgPool) -> anyhow::Result<()> {
-    let state = common::state_with(pool.clone(), &["--signing-key", SIGNING_KEY]);
+    let state = common::state_with(pool.clone(), &["--signing-key", common::SIGNING_KEY]);
     let addr = common::spawn_app(&state).await;
     let id = job_id(&state, addr, &target(addr, "x=1")).await;
     common::run_enqueued(&state).await;
@@ -167,7 +165,7 @@ async fn a_webhook_is_signed_when_there_is_a_key(pool: PgPool) -> anyhow::Result
     common::run_enqueued(&state).await;
 
     let got = received(&pool, callback).await;
-    let keys: SigningKeys = SIGNING_KEY.parse().expect("key");
+    let keys: SigningKeys = common::SIGNING_KEY.parse().expect("key");
     let expected = keys.sign(
         &key(&pool, callback).await,
         got["webhook-timestamp"].parse()?,
@@ -253,7 +251,7 @@ async fn a_relay_sends_the_response_as_it_is(pool: PgPool) -> anyhow::Result<()>
 
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn a_relay_of_a_failure_sends_headers_only(pool: PgPool) -> anyhow::Result<()> {
-    let state = common::state_with(pool.clone(), &["--signing-key", SIGNING_KEY]);
+    let state = common::state_with(pool.clone(), &["--signing-key", common::SIGNING_KEY]);
     let addr = common::spawn_app(&state).await;
     let query = "_callback_mode=relay&_callback_types=irisqo.job.failed,irisqo.job.cancelled";
     let id = job_id(
@@ -275,15 +273,11 @@ async fn a_relay_of_a_failure_sends_headers_only(pool: PgPool) -> anyhow::Result
     assert_eq!(got["irisqo-event-type"], "irisqo.job.failed");
     assert_eq!(got["irisqo-parent-status"], "500");
     assert!(!got.contains_key("content-type"));
-    // a relay is signed as a webhook is: the same recipe, the names of Irisqo
-    let keys: SigningKeys = SIGNING_KEY.parse().expect("key");
+    // a relay is signed as any delivery: over its job id
+    let keys: SigningKeys = common::SIGNING_KEY.parse().expect("key");
     assert_eq!(
         got["irisqo-signature"],
-        keys.sign(
-            &got["irisqo-job-key"],
-            got["irisqo-timestamp"].parse()?,
-            b""
-        )
+        keys.sign(&got["irisqo-job-id"], got["irisqo-timestamp"].parse()?, b"")
     );
     Ok(())
 }

@@ -119,7 +119,8 @@ Runnable with `docker compose up`: [examples/outbox](examples/outbox/docker-comp
 - [x] Server-rendered UI (htmx, Pico CSS, no CDN)
 - [x] OpenTelemetry (traces, metrics, logs over OTLP), Prometheus `/metrics`
 - [x] SSRF protections, bearer auth, `problem+json` errors
-- [x] Callbacks of jobs: `webhook` (Standard Webhooks, signed) and `relay` (the response on to the next service, `Irisqo-Signature`) ([docs/callbacks.md](docs/callbacks.md))
+- [x] Signed deliveries: `Irisqo-Signature` on every delivery, with the keys of `--signing-key` ([docs/callbacks.md](docs/callbacks.md#signature))
+- [x] Callbacks of jobs: `webhook` (Standard Webhooks, signed) and `relay` (the response on to the next service, signed as any delivery) ([docs/callbacks.md](docs/callbacks.md))
 - [x] Roles: `--roles api,ui,worker,scheduler,retention` scale the parts apart; Docker image
 - [x] Migrations by the built-in migrator, or as a deploy step (`irisqo migrations run`)
 - [x] Retention per class: `--retention` for the completed and cancelled jobs, `--retention-failed` for the dead letters
@@ -177,10 +178,12 @@ The forwarded headers are stored for the target and never given back: the API
 `Accept-Language`, `User-Agent`, `Cache-Control`); any other value reads `••••`.
 
 Every delivery also carries:
-- `Irisqo-Job-Id` - the job, the same on every attempt: delivery is at least once, use it to drop duplicates;
+- `Irisqo-Job-Id` - the job, the same on every attempt and signed: delivery is at least once, use it to drop repeats of a delivery;
 - `Irisqo-Attempt` - the attempt, from 0;
-- `Irisqo-Job-Key` - the `key` of the job, when it has one in ASCII (a schedule run: `{schedule}-{ULID}`);
+- `Irisqo-Job-Key` - the `key` of the job, when it has one in ASCII (a schedule run: `{schedule}-{ULID}`): the service's own, use it to drop repeats of the work (the same work queued again); not signed;
 - `Irisqo-Schedule-Id` - the schedule of a schedule run (every run is a new job);
+- `Irisqo-Timestamp` - unix seconds, taken on every attempt: two attempts in one second can have the same time and signature, so drop repeats by `Irisqo-Job-Id`;
+- `Irisqo-Signature` - with `--signing-key`, `v1,<base64>`: HMAC-SHA256 of `{Irisqo-Job-Id}.{Irisqo-Timestamp}.{body}`, so the target checks that irisqo sent it ([Signature](docs/callbacks.md#signature));
 - `traceparent`/`tracestate` - the trace context (see Telemetry).
 
 ### Retries
@@ -365,7 +368,7 @@ IRISQO_DB_URL=postgres://user:pass@localhost/irisqo cargo run --release -- --hel
 | `--api-token` | — | bearer tokens of the API, comma separated, see [Authentication](#authentication) |
 | `--allow-targets` | — | private addresses and networks a job may call anyway, see [Targets](#targets) |
 | `--ca-file` | — | PEM file of CA certificates the calls to the targets trust besides the system store; the default `rustls` build only, another refuses to start. For Postgres: `?sslmode=verify-full&sslrootcert=/path` in the URL |
-| `--signing-key` | — | keys that sign the callbacks, comma separated (several: a rotation), each `whsec_` and the base64 of 24 to 64 bytes; better `IRISQO_SIGNING_KEY`: a flag shows in `ps`. See [Signature](docs/callbacks.md#signature) |
+| `--signing-key` | — | keys that sign the deliveries and the callbacks, comma separated (several: a rotation), each `whsec_` and the base64 of 24 to 64 bytes; better `IRISQO_SIGNING_KEY`: a flag shows in `ps`. See [Signature](docs/callbacks.md#signature) |
 | `--env` | production | `development`, `staging` or `production`: development serves `/echo` and `/error`; also `deployment.environment.name` in the telemetry |
 | `--no-migrate` | — | do not create the schema or run the migrations: apply them first with `irisqo migrations run`, see [Migrations](docs/migrations.md) |
 | `--no-create-schema` | — | the schema exists, do not create it: for a role without `CREATE` on the database, which `CREATE SCHEMA IF NOT EXISTS` needs even for an existing schema, see [Privileges](docs/migrations.md#privileges) |

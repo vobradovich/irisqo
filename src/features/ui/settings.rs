@@ -145,7 +145,7 @@ impl SettingsView {
                 })
                 .secret(),
                 Field::new(
-                    "Callback signing keys",
+                    "Signing keys",
                     if keys == 0 {
                         "not set".to_owned()
                     } else {
@@ -153,9 +153,9 @@ impl SettingsView {
                     },
                 )
                 .hint(if keys == 0 {
-                    "The callbacks are not signed."
+                    "The deliveries are not signed."
                 } else {
-                    "The callbacks are signed."
+                    "The deliveries and the callbacks are signed."
                 })
                 .secret(),
             ],

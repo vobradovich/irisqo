@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::StatusCode;
-use irisqo::{db, services::workerservice::WorkerService};
+use irisqo::{db, models::SigningKeys, services::workerservice::WorkerService};
 use sqlx::PgPool;
 
 use crate::common;
@@ -84,6 +84,50 @@ async fn delivery_carries_an_ascii_job_key(pool: PgPool) -> anyhow::Result<()> {
     let other = received_headers(&pool, ids[1]).await;
     assert!(!other.contains_key("irisqo-job-key"));
     assert!(other.contains_key("irisqo-job-id"));
+    Ok(())
+}
+
+/// Queues a POST of `hello` to `/echo?headers=1` and returns the id of the job.
+async fn post_echo(state: &irisqo::models::AppState, addr: std::net::SocketAddr) -> i64 {
+    let uri = format!("http://{addr}/to/http://{addr}/echo?headers=1");
+    let response = common::send(state, hyper::Method::POST, &uri, &[], "hello").await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    common::header(&response, "irisqo-job-id")
+        .and_then(|v| v.parse().ok())
+        .expect("irisqo-job-id")
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_signing_key_signs_the_job_id_the_time_and_the_body(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state_with(pool.clone(), &["--signing-key", common::SIGNING_KEY]);
+    let addr = common::spawn_app(&state).await;
+    let job_id = post_echo(&state, addr).await;
+
+    common::run_enqueued(&state).await;
+
+    let got = received_headers(&pool, job_id).await;
+    let keys: SigningKeys = common::SIGNING_KEY.parse().expect("key");
+    let timestamp: i64 = got["irisqo-timestamp"].parse()?;
+    assert_eq!(
+        got["irisqo-signature"],
+        keys.sign(&job_id.to_string(), timestamp, b"hello")
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn without_a_signing_key_a_delivery_has_its_time_and_no_signature(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let job_id = post_echo(&state, addr).await;
+
+    common::run_enqueued(&state).await;
+
+    let got = received_headers(&pool, job_id).await;
+    assert!(got["irisqo-timestamp"].parse::<i64>().is_ok());
+    assert!(!got.contains_key("irisqo-signature"));
     Ok(())
 }
 

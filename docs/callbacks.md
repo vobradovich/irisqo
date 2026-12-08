@@ -227,14 +227,15 @@ The headers are the ones of the standard, nothing else of irisqo's:
 POST https://me.example/hooks/irisqo
 Content-Type: application/json
 webhook-id: cb_01jc3k8x2m9q5r7t4v6w8y0z1a   ← the key of the callback job; the same on every retry
-webhook-timestamp: 1763028009             ← unix seconds, of this delivery; new on every retry
+webhook-timestamp: 1763028009             ← unix seconds, taken on every attempt
 webhook-signature: v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=     ← see Signature
 traceparent: …
 Authorization: Bearer cb-secret           ← from callback.headers
 ```
 
 - `webhook-id` is the key of the callback job, `cb_` and a new lowercase ULID, made when the
-  callback is made: use it to drop duplicates. It is the value of `Irisqo-Job-Key` in `relay`.
+  callback is made: use it to drop duplicates. In `relay` the same key is `Irisqo-Job-Key`,
+  but there it is not signed: a relay receiver drops duplicates by `Irisqo-Job-Id`.
   It is a key and not the id of the job: the id is a number inside one database, the same in
   another deployment of irisqo, and a receiver cannot tell the two apart by it. The standard
   asks that the id has no `.`, which `cb_` and a ULID have not.
@@ -257,8 +258,8 @@ Irisqo-Parent-Id: 42
 Irisqo-Parent-Key: order-42               ← when the job has a key
 Irisqo-Parent-Status: 201                 ← the HTTP status, when the job got a response
 Irisqo-Event-Type: irisqo.job.completed   ← the type: route on it without the body
-Irisqo-Timestamp: 1763028009              ← unix seconds, of this delivery; new on every retry
-Irisqo-Signature: v1,K5oZfzN95Z9UVu1…     ← see Signature
+Irisqo-Timestamp: 1763028009              ← unix seconds, taken on every attempt
+Irisqo-Signature: v1,K5oZfzN95Z9UVu1…     ← over Irisqo-Job-Id; see Signature
 traceparent: 00-4bf92f…-…-01              ← the trace of the job goes on
 Authorization: Bearer for-ship            ← from callback.headers
 
@@ -270,8 +271,8 @@ Authorization: Bearer for-ship            ← from callback.headers
   `Location` and the rest stay with irisqo: they were meant for irisqo, not for the next
   service. To see all of them, use `webhook`.
 - In `relay` `Irisqo-Job-Id`, `Irisqo-Job-Key` and `Irisqo-Attempt` are about the callback job
-  itself (its own key, for dropping duplicates), and `Irisqo-Parent-*` about the job that made it, the
-  `data.job` of a webhook. `Irisqo-Parent-Key` lets a receiver find its own record
+  itself (drop duplicates by `Irisqo-Job-Id`: it is signed, the key is not), and
+  `Irisqo-Parent-*` about the job that made it, the `data.job` of a webhook. `Irisqo-Parent-Key` lets a receiver find its own record
   (`order-42`) without parsing the body.
 - An empty response (204, `noop`) relays an empty body.
 - A header of `callback.headers` wins over one taken from the response.
@@ -327,39 +328,71 @@ retries, timeout and callback:
 
 ## Signature
 
-Both modes sign the delivery the same way: the values of the headers are the same, only the
-names differ.
+Every delivery is signed, not only a callback: a job's own delivery and a `relay` with the
+`Irisqo-*` names, a `webhook` with the names of the standard. The recipe is one; what differs
+is the id that is signed.
 
-| | `webhook` | `relay` |
+| | `webhook` | any other delivery, `relay` included |
 |---|---|---|
-| key of the callback job | `webhook-id` | `Irisqo-Job-Key` |
+| id | `webhook-id`: the key of the callback job | `Irisqo-Job-Id` |
 | time | `webhook-timestamp` | `Irisqo-Timestamp` |
 | signature | `webhook-signature` | `Irisqo-Signature` |
 
 - **Key.** `--signing-key` (`IRISQO_SIGNING_KEY`), as the standard writes a symmetric key:
   `whsec_` and the base64 of 24 to 64 random bytes (`openssl rand -base64 32`). The key is the
-  server's, one for every callback. The option takes several keys, comma separated, for rotation.
-- **What is signed.** `{key}.{timestamp}.{body}`: the key of the callback job and the time as
-  they are in the headers of this delivery, the body as the bytes sent (not parsed and written
-  again). The key has no `.` in it (`cb_` and a ULID). Not to be mixed up with the signing key
-  above: this one is the key of the job. The id of the job is not signed over and not used for
-  a signature at all: it is an id inside one database, not unique.
+  server's, one for every delivery. The option takes several keys, comma separated, for rotation.
+- **What is signed.** `{id}.{timestamp}.{body}`: the id and the time as they are in the
+  headers of this delivery, the body as the bytes sent (not parsed and written again; empty
+  when there is none). Not to be mixed up with the signing key above.
+- **The id.** A webhook signs its `webhook-id`, as the standard asks: `cb_` and a ULID, with no
+  `.` in it. Every other delivery signs `Irisqo-Job-Id`, a number: every job has one, while a
+  `key` is optional and may hold a `.` (`Irisqo-Job-Key` is not signed). The id is the same on
+  every attempt, so a receiver that drops repeats by it drops a replayed delivery too.
+- **Not signed: the URL and the method.** A delivery taken on its way to one path of a
+  receiver keeps its signature on another path. Drop repeats by `Irisqo-Job-Id` before
+  routing, across every handler, not per handler.
 - **How.** HMAC-SHA256 with the key (the bytes of the base64 part, without `whsec_`), the
   result in base64, written `v1,<base64>`.
 - **Rotation.** With several keys the header holds one `v1,…` per key, separated by a space,
   the first key first. The receiver accepts the delivery when any of them matches.
-- **Every attempt.** The time and the signature are made when the delivery is sent, not when
-  the callback is made: a retry has a new time and a new signature. A receiver should refuse a
-  time that is too far from its own (five minutes, say), and keep the keys it has seen for as
-  long.
+- **`relay` in 0.4** was signed over `Irisqo-Job-Key`; now it is signed over `Irisqo-Job-Id`,
+  as every delivery: a receiver written for 0.4 changes the id it checks.
+- **Every attempt.** The time is taken when the attempt is sent, not when the job is made,
+  in whole seconds, and the signature is made with it: two attempts in the same second (a
+  retry without a delay) can have the same time and the same signature. The time is for
+  freshness: a receiver refuses one too far from its own (five minutes, say). Repeats of a
+  delivery are dropped by the id, which is the same on every attempt; keep the ids seen for at
+  least as long. A repeat of the work (the same work queued again as a new job) has a new id:
+  `Irisqo-Job-Key`, the service's own key, catches it; it is not signed.
 - **The signature is not required, but without it this is not Standard Webhooks.** Without
-  `--signing-key` the key and the time are sent, the signature header is not: the body and the
-  headers have the form of the standard, and its libraries refuse such a delivery (they need
-  `webhook-signature`). Check it by hand then, or with a secret header of `callback.headers`.
-  A worker outside development warns about it at start. In production a key is recommended.
-- A `webhook` receiver checks it with any Standard Webhooks library. A `relay` receiver does
-  the same by hand: the recipe above, with the `Irisqo-*` names.
-- Only callbacks are signed. The deliveries of the other jobs are not.
+  `--signing-key` the id and the time are sent, the signature header is not: the body and the
+  headers have the form of the standard, and its libraries refuse such a webhook (they need
+  `webhook-signature`). Check it by hand then, or with a secret header of the job
+  (`Irisqo-Forward-*`, `callback.headers`). A worker outside development warns about it at
+  start. In production a key is recommended.
+- A `webhook` receiver checks it with any Standard Webhooks library. Any other receiver does
+  the same by hand: the recipe above, with the `Irisqo-*` names:
+
+```python
+import base64, hashlib, hmac, time
+
+def from_irisqo(headers, body: bytes, key: str) -> bool:
+    """True when irisqo signed this delivery with `key` within five minutes."""
+    job_id = headers.get("Irisqo-Job-Id")
+    timestamp = headers.get("Irisqo-Timestamp")
+    signatures = headers.get("Irisqo-Signature")
+    if not job_id or not signatures or not timestamp:
+        return False
+    if not (timestamp.isascii() and timestamp.isdigit()):
+        return False
+    if abs(time.time() - int(timestamp)) > 300:
+        return False
+    secret = base64.b64decode(key.removeprefix("whsec_"))
+    signed = f"{job_id}.{timestamp}.".encode() + body
+    mac = base64.b64encode(hmac.new(secret, signed, hashlib.sha256).digest()).decode()
+    # a rotation: one valid signature of the list is enough
+    return any(hmac.compare_digest(f"v1,{mac}", s) for s in signatures.split(" "))
+```
 
 ## Delivery
 
@@ -368,10 +401,14 @@ names differ.
   doubled when an instance stops or a write is repeated. An attempt lost with a stopped
   instance records no outcome (the job is released and runs again), so it makes no callback;
   the attempt that ends the job does.
-- **At least once.** A callback can arrive twice. Use `webhook-id` (`Irisqo-Job-Key` in
-  `relay`) to drop duplicates: it is the same on every retry and unique across deployments.
-  The id of the job (`data.job.id`, `Irisqo-Parent-Id`) is not: two deployments of irisqo
-  can give the same ids.
+- **At least once.** A callback can arrive twice. Drop duplicates by the id that is signed:
+  `webhook-id` in `webhook`, `Irisqo-Job-Id` in `relay`; both are the same on every retry.
+  `webhook-id` is unique across deployments, a job id (`Irisqo-Job-Id`, `data.job.id`,
+  `Irisqo-Parent-Id`) is not: two deployments of irisqo can give the same ids, so a receiver
+  of several keeps their ids apart (by the signing key that matched, say). `Irisqo-Job-Key`
+  is not signed: a replayed relay with another key still has a valid signature. The work a
+  callback reports is found by the key of its job (`Irisqo-Parent-Key`, `data.job.key`),
+  the service's own.
 - **Its own retries.** A callback that fails is retried with its policy and ends `failed` like
   any job. It does not change the status of the job that made it.
 - **Its own defaults.** A callback is retried hard and for long, as the standard asks, and not

@@ -7,7 +7,7 @@ use sha2::Sha256;
 /// The prefix of a signing key, as Standard Webhooks writes a symmetric one.
 const PREFIX: &str = "whsec_";
 
-/// `--signing-key`: the keys that sign the callbacks, comma separated (several: a rotation).
+/// `--signing-key`: the keys that sign the deliveries, comma separated (several: a rotation).
 /// Each is `whsec_` and the base64 of 24 to 64 random bytes: `openssl rand -base64 32`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SigningKeys(Vec<Vec<u8>>);
@@ -20,15 +20,15 @@ impl SigningKeys {
     }
 
     /// The value of the signature header for a delivery: `v1,<base64>` for every key, separated
-    /// by a space. The signed text is `{key}.{timestamp}.{body}`: the key of the callback job,
-    /// the time as it is in the header, the body as it is sent.
-    pub fn sign(&self, job_key: &str, timestamp: i64, body: &[u8]) -> String {
+    /// by a space. The signed text is `{id}.{timestamp}.{body}`: the job id (the key of a
+    /// webhook), the time as it is in the header, the body as it is sent.
+    pub fn sign(&self, id: &str, timestamp: i64, body: &[u8]) -> String {
         self.0
             .iter()
             .map(|secret| {
                 let mut mac =
                     Hmac::<Sha256>::new_from_slice(secret).expect("HMAC takes a key of any length");
-                mac.update(job_key.as_bytes());
+                mac.update(id.as_bytes());
                 mac.update(b".");
                 mac.update(timestamp.to_string().as_bytes());
                 mac.update(b".");
@@ -73,12 +73,14 @@ impl fmt::Debug for SigningKeys {
     }
 }
 
+/// The key of the examples of the Standard Webhooks libraries.
+#[cfg(test)]
+const TEST_KEY: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+
 #[test]
 fn the_signature_of_the_standard() {
     // the example of the Standard Webhooks libraries
-    let keys: SigningKeys = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
-        .parse()
-        .expect("key");
+    let keys: SigningKeys = TEST_KEY.parse().expect("key");
     assert_eq!(
         keys.sign(
             "msg_p5jXN8AQM9LWM0D4loKWxJek",
@@ -88,10 +90,7 @@ fn the_signature_of_the_standard() {
         "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
     );
     // a rotation: one signature per key, the first key first
-    let two: SigningKeys =
-        "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw, whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
-            .parse()
-            .expect("keys");
+    let two: SigningKeys = format!("{TEST_KEY}, {TEST_KEY}").parse().expect("keys");
     assert_eq!(two.sign("a", 1, b"b").split(' ').count(), 2);
 }
 
