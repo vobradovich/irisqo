@@ -18,6 +18,9 @@ pub const CLAIM_LEASE: Duration = Duration::from_secs(30);
 const _: () = assert!(HEARTBEAT_INTERVAL.as_secs() * 3 <= INSTANCE_EXPIRE.as_secs());
 const _: () = assert!(HEARTBEAT_INTERVAL.as_secs() * 3 <= CLAIM_LEASE.as_secs());
 
+/// The longest timeout of a job in milliseconds, as `enqueue_v1` takes it: an `int32` of the API.
+pub const MAX_TIMEOUT: u32 = 999_999_999;
+
 const DEFAULT_DB_CONNECTIONS: u32 = 32;
 pub const DEFAULT_SCHEMA: &str = "irisqo";
 const DEFAULT_PORT: u16 = 8102;
@@ -150,6 +153,11 @@ impl Options {
         }
         if self.worker.workers == 0 {
             return Err(ConfigError::new("worker.workers must be at least 1"));
+        }
+        if self.worker.max_timeout > MAX_TIMEOUT {
+            return Err(ConfigError::new(format!(
+                "worker.max_timeout must be at most {MAX_TIMEOUT}"
+            )));
         }
         if self.worker.timeout > self.worker.max_timeout {
             return Err(ConfigError::new(
@@ -440,7 +448,7 @@ pub struct WorkerOptions {
     pub prefetch: u16,
     /// The timeout of a job that sets none, in milliseconds; not above `max_timeout`.
     pub timeout: u32,
-    /// Upper bound for the per-job `_timeout`, in milliseconds.
+    /// Upper bound for the per-job `_timeout`, in milliseconds; at most [`MAX_TIMEOUT`].
     pub max_timeout: u32,
     /// The longest response body a job takes: a longer one fails the job.
     pub max_response_size: usize,
@@ -544,6 +552,7 @@ fn a_setting_that_cannot_work_is_named() {
     assert!(bad(|o| o.db.connections = 8).contains("above 8"));
     assert!(bad(|o| o.worker.workers = 0).contains("worker.workers"));
     assert!(bad(|o| o.worker.timeout = o.worker.max_timeout + 1).contains("max_timeout"));
+    assert!(bad(|o| o.worker.max_timeout = MAX_TIMEOUT + 1).contains("at most 999999999"));
     assert!(bad(|o| o.trace_url = Some("http://t/".into())).contains("{trace_id}"));
     for url in [
         "ftp://irisqo.example",

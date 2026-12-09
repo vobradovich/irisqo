@@ -395,7 +395,7 @@ paths:
       summary: |-
         The response of the target as it came: its status, the body and the `content-*` headers;
         `204` when the job did not get an HTTP response. The attempt is in `irisqo-attempt`.
-      operationId: get_job_result_raw
+      operationId: get_job_result_bytes
       parameters:
       - name: id
         in: path
@@ -405,6 +405,20 @@ paths:
           type: integer
           format: int64
       responses:
+        '200':
+          description: 'The target answered 200: its body and `content-*` headers'
+          headers:
+            irisqo-attempt:
+              schema:
+                type: integer
+                format: int32
+              description: The attempt of the result
+          content:
+            '*/*':
+              schema:
+                type: string
+                format: binary
+                description: The body of the response as it came.
         '204':
           description: The job did not get an HTTP response
           headers:
@@ -428,7 +442,11 @@ paths:
                 format: int32
               description: The attempt of the result
           content:
-            '*/*': {}
+            '*/*':
+              schema:
+                type: string
+                format: binary
+                description: The body of the response as it came.
   /api/v1/jobs/{id}/retry:
     post:
       tags:
@@ -660,11 +678,7 @@ components:
           $ref: '#/components/schemas/CallbackType'
     FlowKey:
       type: string
-      description: |-
-        The key of a flow, as `enqueue_v1` checks it: 1 to 128 characters of `a-z 0-9 . _ : -`, the
-        first a letter or a digit. Only [`FlowKey::try_from`] (and the deserialization, which uses it)
-        makes one, so a `FlowKey` is always valid. It has no `sqlx::Type` on purpose: the derive would
-        add `Decode`, which builds one from a database value without the check. Bind [`FlowKey::as_str`].
+      description: 'The key of a flow: 1 to 128 characters of `a-z 0-9 . _ : -`, the first a letter or a digit.'
     FlowRequest:
       type: object
       description: |-
@@ -840,6 +854,7 @@ components:
           - 'null'
           format: int32
           description: Milliseconds; the default of a callback when absent.
+          maximum: 999999999
           minimum: 1
         types:
           type:
@@ -935,6 +950,7 @@ components:
             - 'null'
             format: int32
             description: Milliseconds; the API stores `--timeout` (default 3000) when the request has none.
+            maximum: 999999999
             minimum: 0
           traceparent:
             type:
@@ -950,18 +966,8 @@ components:
     JobRequest:
       type: object
       description: |-
-        JSON job format v1, as `enqueue_v1` takes it, the `/to/` query and the "New job" form: the one
-        description of a job that every way to create one fills (JSON by serde, `/to/` and the form
-        by [`JobRequest::with_params`]) and [`JobRequest::validate`] checks.
-
-        `url` (an `http` job, or `noop://…`: the `noop` sink) with `method` (`POST`), `retry` (an
-        object, `policy` of `fixed`, `fibonacci`, `exponential` with `count`, `delay`, which `fixed`
-        may leave out to retry at once, and `max_delay` of the last two; or its text,
-        `5|exponential|2`), `callback` (an object, see [`JobCallback`]), `delay` (seconds) or `at`,
-        `timeout` (milliseconds), `flow_key`, `priority`, `headers`, `body` or `body_base64`, `key`;
-        `cron` or `interval` with `tz` (of `cron`) and `until` repeat the job.
-        The retry policy defaults to none, the timeout to `--timeout` when the job runs. Fields that
-        are not known are ignored.
+        A job, JSON format v1 (docs/json-v1.md): a request to `url`, repeated with `cron` or
+        `interval`. No retries without `retry`; fields that are not known are ignored.
       required:
       - url
       properties:
@@ -1000,6 +1006,7 @@ components:
           - 'null'
           format: int32
           description: Seconds from now; not together with `at`.
+          maximum: 999999999
           minimum: 0
         flow_key:
           oneOf:
@@ -1021,7 +1028,7 @@ components:
           - 'null'
           format: int32
           description: Repeats the job every so many seconds.
-          minimum: 0
+          minimum: 1
         key:
           type:
           - string
@@ -1058,6 +1065,7 @@ components:
           - 'null'
           format: int32
           description: Milliseconds; `--timeout` when absent.
+          maximum: 999999999
           minimum: 1
         tz:
           type:
@@ -1175,11 +1183,13 @@ components:
             type: integer
             format: int32
             description: The number of retries before fail job.
+            maximum: 9999
             minimum: 0
           delay:
             type: integer
             format: int32
             description: The delay in seconds between retries.
+            maximum: 604800
             minimum: 0
           policy:
             type: string
@@ -1196,11 +1206,13 @@ components:
             type: integer
             format: int32
             description: The number of retries before fail job.
+            maximum: 9999
             minimum: 0
           delay:
             type: integer
             format: int32
             description: The base delay in seconds between retries.
+            maximum: 604800
             minimum: 0
           max_delay:
             type:
@@ -1208,6 +1220,7 @@ components:
             - 'null'
             format: int32
             description: The longest delay in seconds; 24 hours when absent.
+            maximum: 604800
             minimum: 0
           policy:
             type: string
@@ -1224,11 +1237,13 @@ components:
             type: integer
             format: int32
             description: The number of retries before fail job.
+            maximum: 9999
             minimum: 0
           delay:
             type: integer
             format: int32
             description: The base delay in seconds between retries.
+            maximum: 604800
             minimum: 0
           max_delay:
             type:
@@ -1236,16 +1251,15 @@ components:
             - 'null'
             format: int32
             description: The longest delay in seconds; 24 hours when absent.
+            maximum: 604800
             minimum: 0
           policy:
             type: string
             enum:
             - exponential
       description: |-
-        The retry policy of a job; a job without one (`Option::None`) is not retried.
-        In JSON an object, `{"policy": "exponential", "count": 5, "delay": 2, "max_delay": 300}`, or
-        the text of `_retry` (see [`JobRetry::deserialize_optional`]). Fields that are not known are
-        ignored: a stored policy stays readable by a version that does not know them.
+        The retry policy of a job: `{"policy": "exponential", "count": 5, "delay": 2, "max_delay": 300}`;
+        a job without one is not retried. Fields that are not known are ignored.
     JobRow:
       type: object
       required:
@@ -1319,38 +1333,7 @@ components:
         data:
           type: array
           items:
-            type: object
-            description: 'A declared flow: a row of `flows`.'
-            required:
-            - flow_id
-            - concurrency
-            - rate_period
-            - paused
-            properties:
-              concurrency:
-                type: integer
-                format: int32
-                description: Jobs of the flow running at once.
-              flow_id:
-                type: string
-              next_at:
-                type:
-                - string
-                - 'null'
-                format: date-time
-                description: When the rate limit lets the next job start.
-              paused:
-                type: boolean
-              rate:
-                type:
-                - integer
-                - 'null'
-                format: int32
-                description: Jobs started per `rate_period`, `null` without a limit.
-              rate_period:
-                type: integer
-                format: int32
-                description: Whole seconds.
+            $ref: '#/components/schemas/FlowRow'
         limit:
           type: integer
           format: int32
@@ -1367,22 +1350,7 @@ components:
         data:
           type: array
           items:
-            type: object
-            description: Row entity for `instances` queries.
-            required:
-            - instance_id
-            - seen_at
-            properties:
-              instance_id:
-                type: string
-              seen_at:
-                type: string
-                format: date-time
-              stopped_at:
-                type:
-                - string
-                - 'null'
-                format: date-time
+            $ref: '#/components/schemas/InstanceRow'
         limit:
           type: integer
           format: int32
@@ -1399,31 +1367,7 @@ components:
         data:
           type: array
           items:
-            type: object
-            required:
-            - id
-            - attempt
-            - instance_id
-            - at
-            - kind
-            properties:
-              at:
-                type: string
-                format: date-time
-              attempt:
-                type: integer
-                format: int32
-              id:
-                type: integer
-                format: int64
-              instance_id:
-                type: string
-              kind:
-                $ref: '#/components/schemas/HistoryKind'
-              message:
-                type:
-                - string
-                - 'null'
+            $ref: '#/components/schemas/JobHistoryRow'
         limit:
           type: integer
           format: int32
@@ -1440,37 +1384,7 @@ components:
         data:
           type: array
           items:
-            type: object
-            required:
-            - schedule_id
-            - rule
-            - tz
-            - paused
-            properties:
-              next_at:
-                type:
-                - string
-                - 'null'
-                format: date-time
-              next_id:
-                type:
-                - integer
-                - 'null'
-                format: int64
-              paused:
-                type: boolean
-              rule:
-                type: string
-              schedule_id:
-                type: string
-              tz:
-                type: string
-                description: The IANA zone of a cron schedule.
-              until:
-                type:
-                - string
-                - 'null'
-                format: date-time
+            $ref: '#/components/schemas/ScheduleRow'
         limit:
           type: integer
           format: int32
@@ -1487,25 +1401,7 @@ components:
         data:
           type: array
           items:
-            type: object
-            description: |-
-              A name that jobs use but nobody declared: it runs one job at a time. Only the names
-              with jobs in `waiting`, `enqueued` or `claimed` are listed.
-            required:
-            - flow_id
-            - waiting
-            - processing
-            properties:
-              flow_id:
-                type: string
-              processing:
-                type: integer
-                format: int64
-                description: Claimed by an instance.
-              waiting:
-                type: integer
-                format: int64
-                description: Enqueued, waiting for a free place; counted up to 101.
+            $ref: '#/components/schemas/UndeclaredFlowRow'
         limit:
           type: integer
           format: int32
@@ -1547,7 +1443,7 @@ components:
           - 'null'
           items:
             $ref: '#/components/schemas/ParamError'
-          description: Every invalid parameter, for [`super::INVALID_PARAMS_TYPE`].
+          description: Every invalid parameter, with the `type` of invalid parameters (docs/problems.md).
         status:
           type: integer
           format: int32

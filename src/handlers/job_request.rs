@@ -22,18 +22,11 @@ use utoipa::{
     openapi::schema::{KnownFormat, ObjectBuilder, OneOfBuilder, SchemaFormat, Type},
 };
 
-/// JSON job format v1, as `enqueue_v1` takes it, the `/to/` query and the "New job" form: the one
-/// description of a job that every way to create one fills (JSON by serde, `/to/` and the form
-/// by [`JobRequest::with_params`]) and [`JobRequest::validate`] checks.
-///
-/// `url` (an `http` job, or `noop://…`: the `noop` sink) with `method` (`POST`), `retry` (an
-/// object, `policy` of `fixed`, `fibonacci`, `exponential` with `count`, `delay`, which `fixed`
-/// may leave out to retry at once, and `max_delay` of the last two; or its text,
-/// `5|exponential|2`), `callback` (an object, see [`JobCallback`]), `delay` (seconds) or `at`,
-/// `timeout` (milliseconds), `flow_key`, `priority`, `headers`, `body` or `body_base64`, `key`;
-/// `cron` or `interval` with `tz` (of `cron`) and `until` repeat the job.
-/// The retry policy defaults to none, the timeout to `--timeout` when the job runs. Fields that
-/// are not known are ignored.
+/// A job, JSON format v1 (docs/json-v1.md): a request to `url`, repeated with `cron` or
+/// `interval`. No retries without `retry`; fields that are not known are ignored.
+// As `enqueue_v1` takes it, the `/to/` query and the "New job" form: the one description of a job
+// that every way to create one fills (JSON by serde, `/to/` and the form by
+// `JobRequest::with_params`) and `JobRequest::validate` checks.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct JobRequest {
     /// An HTTP method, for an `http` url, in any case (`post` is `POST`, as in `enqueue_v1`);
@@ -50,7 +43,7 @@ pub struct JobRequest {
     #[schema(schema_with = JobRetry::request_schema)]
     pub(crate) retry: Option<JobRetry>,
     /// Milliseconds; `--timeout` when absent.
-    #[schema(value_type = Option<u32>, minimum = 1)]
+    #[schema(value_type = Option<u32>, minimum = 1, maximum = 999_999_999)]
     pub(crate) timeout: Option<NonZeroU32>,
     /// Flow key of the job: 1 to 128 characters of `a-z 0-9 . _ : -`; an empty one is none.
     #[serde(default, deserialize_with = "FlowKey::deserialize_optional")]
@@ -71,6 +64,7 @@ pub struct JobRequest {
     #[schema(schema_with = at_schema)]
     pub(crate) at: Option<DateTime<Utc>>,
     /// Seconds from now; not together with `at`.
+    #[schema(maximum = 999_999_999)]
     pub(crate) delay: Option<u32>,
     /// A repeated key returns the existing job. With `cron` or `interval` it is the id of the
     /// schedule (a new one when absent), and a repeated key changes the schedule.
@@ -79,6 +73,7 @@ pub struct JobRequest {
     /// not both.
     pub(crate) cron: Option<String>,
     /// Repeats the job every so many seconds.
+    #[schema(minimum = 1)]
     pub(crate) interval: Option<u32>,
     /// The IANA zone of `cron` (`Europe/Berlin`), default UTC; only with `cron` or `interval`.
     #[serde(default, deserialize_with = "zone")]

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use utoipa::openapi::{Array, Ref, RefOr, Schema};
 
 pub mod callbacks;
 pub mod echo;
@@ -30,5 +31,12 @@ impl Paging {
 pub struct PagingResult<T> {
     limit: i32,
     offset: i32,
+    #[schema(schema_with = rows::<T>)]
     data: Vec<T>,
+}
+
+/// `data` as a `$ref` to the row, so a generator makes one class of it: utoipa inlines a generic
+/// argument.
+fn rows<T: utoipa::ToSchema>() -> RefOr<Schema> {
+    Array::new(Ref::from_schema_name(T::name())).into()
 }

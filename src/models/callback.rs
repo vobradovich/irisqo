@@ -104,7 +104,7 @@ pub struct JobCallback {
     pub retry: Option<JobRetry>,
     /// Milliseconds; the default of a callback when absent.
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    #[schema(value_type = Option<u32>, minimum = 1)]
+    #[schema(value_type = Option<u32>, minimum = 1, maximum = 999_999_999)]
     pub timeout: Option<NonZeroU32>,
     /// An empty one is none.
     #[serde(
