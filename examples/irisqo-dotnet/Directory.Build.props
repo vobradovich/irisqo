@@ -1,0 +1,13 @@
+<Project>
+  <PropertyGroup>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- the IDE rules of .editorconfig are checked by the build too -->
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <!-- makes the build check the XML comments (a broken cref, a malformed tag) and find unused usings (IDE0005) -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- no comment is demanded of every public member: it is written where it says why -->
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+</Project>
