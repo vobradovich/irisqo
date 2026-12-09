@@ -20,7 +20,7 @@ pub struct Problem {
     pub status: StatusCode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// Every invalid parameter, for [`super::INVALID_PARAMS_TYPE`].
+    /// Every invalid parameter, with the `type` of invalid parameters (docs/problems.md).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub errors: Option<Vec<ParamError>>,
     /// To find the request in traces and logs.

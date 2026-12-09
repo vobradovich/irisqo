@@ -90,6 +90,8 @@ integration-tests = []
 anyhow = "1"
 # docs/webhook.yaml is written by a test
 utoipa = { version = "6", features = ["chrono", "yaml"] }
+# docs/openapi-3.0.yaml is written by a test, as utoipa writes YAML
+yaml_serde = "0.10"
 rcgen = "0.14"
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 

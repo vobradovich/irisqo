@@ -42,16 +42,25 @@ pub(crate) async fn result_by_id(
     Ok(Json(job_result).into_response())
 }
 
+/// The body of the response as it came.
+#[derive(utoipa::ToSchema)]
+#[schema(value_type = String, format = Binary)]
+#[allow(dead_code)] // described, never built
+struct RawBody(Vec<u8>);
+
 /// The response of the target as it came: its status, the body and the `content-*` headers;
 /// `204` when the job did not get an HTTP response. The attempt is in `irisqo-attempt`.
 #[utoipa::path(
     get,
     path = "/api/v1/jobs/{id}/result/raw",
-    operation_id = "get_job_result_raw",
+    // not `_raw`: openapi-generator's typescript-fetch names a helper of `get_job_result` so
+    operation_id = "get_job_result_bytes",
     tag = "jobs",
     params(("id" = i64, Path, description = "The id of the job")),
     responses(
-        (status = "default", description = "The status of the target's response, its body and `content-*` headers", content_type = "*/*",
+        (status = 200, description = "The target answered 200: its body and `content-*` headers", body = inline(RawBody), content_type = "*/*",
+            headers(("irisqo-attempt" = i32, description = "The attempt of the result"))),
+        (status = "default", description = "The status of the target's response, its body and `content-*` headers", body = inline(RawBody), content_type = "*/*",
             headers(("irisqo-attempt" = i32, description = "The attempt of the result"))),
         (status = 204, description = "The job did not get an HTTP response",
             headers(("irisqo-attempt" = i32, description = "The attempt of the result"))),

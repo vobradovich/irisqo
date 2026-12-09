@@ -40,9 +40,9 @@ returns. `/to/` and the "New job" form take the same fields as flat parameters.
 | `body_base64` | string | — | Base64 of a binary body. Not together with `body`. |
 | `key` | string | — | A repeated key returns the existing job. Sent to the target as `Irisqo-Job-Key` when it is ASCII. With `cron` or `interval`, the schedule id. |
 | `at` | string or number | now | RFC 3339 time or unix seconds. Not together with `delay`. A time in the past runs now. |
-| `delay` | number | — | Seconds from now. Not together with `at`. |
+| `delay` | number | — | Seconds from now, up to 999999999. Not together with `at`. |
 | `retry` | object or string | no retries | See [Retry](#retry). |
-| `timeout` | number | `--timeout` (3000) | Milliseconds, at least 1. |
+| `timeout` | number | `--timeout` (3000) | Milliseconds, 1 to 999999999; capped by `--max-timeout`. |
 | `flow_key` | string | — | 1 to 128 characters of `a-z 0-9 . _ : -`, starting with a letter or digit. Empty is none. |
 | `priority` | number | 0 | 32-bit integer. Higher runs first among the jobs with a flow, or among those without (the two share the claims); a job of a flow once promoted; equal ones go new jobs before retries, then oldest first. A steady stream of higher ones delays the lower ones without a bound. |
 | `callback` | object | no callback | See [Callback](#callback). |
@@ -52,7 +52,8 @@ returns. `/to/` and the "New job" form take the same fields as flat parameters.
 | `until` | string or number | — | See [Schedules](#schedules). |
 
 Unknown fields: the API ignores them, `enqueue_v1` refuses them (in the job, the callback and a
-retry policy). `traceparent` and `tracestate` are taken from the request headers by the API;
+retry policy). The OpenAPI 3.0 description ([openapi-3.0.yaml](openapi-3.0.yaml)), for client
+generators, has the first form of each choice only: `retry` an object, `at` and `until` a time. `traceparent` and `tracestate` are taken from the request headers by the API;
 `enqueue_v1` accepts them as fields.
 
 ### Retry

@@ -2,39 +2,47 @@ use super::Error;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::fmt;
 
-/// The retry policy of a job; a job without one (`Option::None`) is not retried.
-/// In JSON an object, `{"policy": "exponential", "count": 5, "delay": 2, "max_delay": 300}`, or
-/// the text of `_retry` (see [`JobRetry::deserialize_optional`]). Fields that are not known are
-/// ignored: a stored policy stays readable by a version that does not know them.
+/// The retry policy of a job: `{"policy": "exponential", "count": 5, "delay": 2, "max_delay": 300}`;
+/// a job without one is not retried. Fields that are not known are ignored.
+// Also the text of `_retry` (`JobRetry::deserialize_optional`). Unknown fields are ignored so that
+// a stored policy stays readable by a version that does not know them.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "policy", rename_all = "snake_case")]
 pub enum JobRetry {
     /// The same delay before every retry; no delay retries at once.
     Fixed {
         /// The number of retries before fail job.
+        #[schema(maximum = 9999)]
         count: u16,
         /// The delay in seconds between retries.
         #[serde(default)]
+        #[schema(maximum = 604_800)]
         delay: u32,
     },
     /// `delay` × 1, 1, 2, 3, 5, 8, …
     Fibonacci {
         /// The number of retries before fail job.
+        #[schema(maximum = 9999)]
         count: u16,
         /// The base delay in seconds between retries.
+        #[schema(maximum = 604_800)]
         delay: u32,
         /// The longest delay in seconds; 24 hours when absent.
         #[serde(skip_serializing_if = "Option::is_none", default)]
+        #[schema(maximum = 604_800)]
         max_delay: Option<u32>,
     },
     /// `delay` × 1, 2, 4, 8, 16, …
     Exponential {
         /// The number of retries before fail job.
+        #[schema(maximum = 9999)]
         count: u16,
         /// The base delay in seconds between retries.
+        #[schema(maximum = 604_800)]
         delay: u32,
         /// The longest delay in seconds; 24 hours when absent.
         #[serde(skip_serializing_if = "Option::is_none", default)]
+        #[schema(maximum = 604_800)]
         max_delay: Option<u32>,
     },
 }
@@ -121,7 +129,8 @@ impl JobRetry {
         deserializer.deserialize_option(Policy)
     }
 
-    /// The schema of what [`Self::deserialize_optional`] takes: the object, its text or null.
+    /// The schema of what [`Self::deserialize_optional`] takes: the object, its text or null. The
+    /// first, the object, is the one `docs/openapi-3.0.yaml` keeps.
     pub fn request_schema() -> utoipa::openapi::Schema {
         use utoipa::{
             ToSchema,

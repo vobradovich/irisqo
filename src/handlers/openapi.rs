@@ -1,11 +1,15 @@
 //! The description of the API (OpenAPI 3.1) at `GET /api/v1/openapi.json`: the SDKs are generated
-//! from it, checked in as `docs/openapi.yaml` (`irisqo openapi` prints it as JSON).
+//! from it, checked in as `docs/openapi.yaml` (`irisqo openapi` prints it as JSON), and as
+//! `docs/openapi-3.0.yaml` for the generators that do not read 3.1 (see `compat`).
 
 use super::{job_request::JobRequest, jobs};
 use crate::features::{callbacks::CallbackWebhook, flows, history, instances, results, schedules};
 use crate::models::{JobCreateRow, ParamError, Problem};
 use axum::{Json, Router, routing::get};
 use utoipa::{Modify, OpenApi};
+
+#[cfg(test)]
+mod compat;
 
 #[derive(OpenApi)]
 #[openapi(
@@ -136,6 +140,58 @@ mod tests {
         check_spec("openapi.yaml", &ApiDoc::openapi().to_yaml().expect("yaml"));
     }
 
+    /// `docs/openapi-3.0.yaml` and `docs/webhook-3.0.yaml` are the same descriptions in 3.0.
+    #[test]
+    fn the_3_0_specs_are_up_to_date() {
+        for (file, doc) in [
+            ("openapi-3.0.yaml", ApiDoc::openapi()),
+            ("webhook-3.0.yaml", WebhookDoc::openapi()),
+        ] {
+            let doc = compat::downgrade(serde_json::to_value(doc).expect("json"));
+            check_spec(file, &yaml_serde::to_string(&doc).expect("yaml"));
+        }
+    }
+
+    /// A description is read in the docs of an SDK: no link to a Rust item in it.
+    #[test]
+    fn descriptions_have_no_rust_doc_link() {
+        for doc in [ApiDoc::openapi(), WebhookDoc::openapi()] {
+            let doc = serde_json::to_string(&doc).expect("json");
+            assert!(
+                !doc.contains("[`"),
+                "a rustdoc link in a description: {doc}"
+            );
+        }
+    }
+
+    /// A client checks the limits that `enqueue_v1` and the API check: the schema says them.
+    #[test]
+    fn the_description_has_the_limits_of_a_job() {
+        use crate::models::JobRetry;
+        let doc = serde_json::to_value(ApiDoc::openapi()).expect("json");
+        let schemas = &doc["components"]["schemas"];
+        for timeout in [
+            &schemas["JobRequest"]["properties"]["timeout"],
+            &schemas["JobCallback"]["properties"]["timeout"],
+            &schemas["JobMeta"]["allOf"][1]["properties"]["timeout"],
+        ] {
+            // `MAX_TIMEOUT` of the options, the longest `--max-timeout`
+            assert_eq!(timeout["maximum"], 999_999_999, "{timeout}");
+        }
+        let job = &schemas["JobRequest"]["properties"];
+        assert_eq!(job["delay"]["maximum"], 999_999_999);
+        assert_eq!(job["interval"]["minimum"], 1);
+        for policy in schemas["JobRetry"]["oneOf"].as_array().expect("policies") {
+            let fields = &policy["properties"];
+            assert_eq!(fields["count"]["maximum"], JobRetry::MAX_COUNT, "{policy}");
+            for field in ["delay", "max_delay"] {
+                if let Some(delay) = fields.get(field) {
+                    assert_eq!(delay["maximum"], JobRetry::MAX_DELAY, "{policy}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_description_has_the_job_api() {
         let doc = serde_json::to_value(ApiDoc::openapi()).expect("json");
@@ -191,6 +247,11 @@ mod tests {
         assert_eq!(
             schemas["JobRequest"]["required"],
             serde_json::json!(["url"])
+        );
+        // a page refers to its row: one class of it
+        assert_eq!(
+            schemas["PagingResult_FlowRow"]["properties"]["data"]["items"],
+            serde_json::json!({ "$ref": "#/components/schemas/FlowRow" })
         );
         // a job repeats with the fields of a schedule
         for field in ["cron", "interval", "tz", "until"] {

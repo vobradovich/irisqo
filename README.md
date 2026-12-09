@@ -250,6 +250,7 @@ the first; one that is not there runs when the clock jumps over it; a frequent r
 
 All endpoints, with their fields and responses, are in the OpenAPI description: `GET {{host}}/api/v1/openapi.json`.
 The same description is checked in as [docs/openapi.yaml](docs/openapi.yaml), the contract the SDKs are generated from (`UPDATE_SPEC=1 cargo test` refreshes it); `irisqo openapi` prints it as JSON.
+For the generators that do not read OpenAPI 3.1 or its unions (NSwag, Refitter, Kiota), [docs/openapi-3.0.yaml](docs/openapi-3.0.yaml) is the same API in 3.0, stricter: `retry` is only the object, `at` and `until` only a time, a tagged union (`JobRetry`, the `sink` of `JobMeta`, the `result` of `JobResultMeta`) is one object with the tag as an enum.
 
 ### Errors
 Errors are `application/problem+json` ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)).
@@ -359,7 +360,7 @@ IRISQO_DB_URL=postgres://user:pass@localhost/irisqo cargo run --release -- --hel
 | `--max-interval` | 1000 | ms, longest pause between polls of an empty queue |
 | `--no-wake` | — | a job queued by the API, the UI or the scheduler of this process does not wake its worker: it waits for the next poll (fewer, larger claims, a delay up to `--max-interval`) |
 | `--prefetch` | 4 | jobs a worker holds and runs at once; in flight in all: `workers x prefetch` (64 by default), one fetch takes that many |
-| `--timeout` / `--max-timeout` | 3000 / 300000 | default and max request timeout, ms |
+| `--timeout` / `--max-timeout` | 3000 / 300000 | default and max request timeout, ms; `--max-timeout` at most 999999999 (the longest `timeout` of `enqueue_v1`) |
 | `--retention` | 7d | how long a completed or cancelled job is kept (and a stopped instance listed): `7d`, `2d10h`, `12h`; `0` keeps them; a schedule paused for longer goes with its cancelled run and cannot be resumed |
 | `--retention-failed` | 30d | how long a failed job (a dead letter) is kept, `0` keeps them |
 | `--trace-url` | — | UI link to a trace, `{trace_id}` is replaced |

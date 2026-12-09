@@ -453,7 +453,9 @@ Other cases:
 - [`webhook.yaml`](webhook.yaml): the endpoint of a receiver (OpenAPI 3.1), its headers and its
   body, for a server generator (`openapi-generator`, `oapi-codegen`...): put the path of your
   `callback.url` in place of `/irisqo-webhook`. A test keeps it up to date
-  (`UPDATE_SPEC=1 cargo test` writes it).
+  (`UPDATE_SPEC=1 cargo test` writes it). [`webhook-3.0.yaml`](webhook-3.0.yaml) is the same in
+  OpenAPI 3.0, for the generators that do not read 3.1 (NSwag): the kinds of `result` are one
+  object there, `result` an enum and the fields of each kind optional.
 
 ### Job list
 

@@ -97,6 +97,7 @@ pub struct JobMeta {
     pub retry: Option<JobRetry>,
     /// Milliseconds; the API stores `--timeout` (default 3000) when the request has none.
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[schema(maximum = 999_999_999)]
     pub timeout: Option<u32>,
     /// Flow key of the job.
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -173,10 +174,10 @@ pub fn deserialize_uri_of<'de, D: serde::Deserializer<'de>>(
     Uri::try_from(url).map_err(|_| serde::de::Error::custom(format!("{field}: is not a valid URL")))
 }
 
-/// The key of a flow, as `enqueue_v1` checks it: 1 to 128 characters of `a-z 0-9 . _ : -`, the
-/// first a letter or a digit. Only [`FlowKey::try_from`] (and the deserialization, which uses it)
-/// makes one, so a `FlowKey` is always valid. It has no `sqlx::Type` on purpose: the derive would
-/// add `Decode`, which builds one from a database value without the check. Bind [`FlowKey::as_str`].
+/// The key of a flow: 1 to 128 characters of `a-z 0-9 . _ : -`, the first a letter or a digit.
+// As `enqueue_v1` checks it. Only `FlowKey::try_from` (and the deserialization, which uses it)
+// makes one, so a `FlowKey` is always valid. It has no `sqlx::Type` on purpose: the derive would
+// add `Decode`, which builds one from a database value without the check. Bind `FlowKey::as_str`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(try_from = "String")]
 pub struct FlowKey(String);
