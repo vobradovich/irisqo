@@ -1,0 +1,62 @@
+# A .NET service on irisqo (README.md): the shop queues its jobs with enqueue_v1 in its own transaction, irisqo
+# runs them by calling the endpoints of the shop, signed.
+#
+#   docker compose up -d --build
+#   curl -i -X POST localhost:8080/orders -H 'content-type: application/json' -d '{"item": "book"}'
+#   curl localhost:8080/orders            # "confirmed" in a moment; a receipt follows (a continuation)
+#   open http://localhost:8102/ui         # the queue: jobs, history, the schedule daily-report
+#   docker compose down -v
+x-signing-key: &signing-key whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw  # an example: openssl rand -base64 32
+
+services:
+  postgres:  # the database of the shop, and the schema irisqo in it
+    image: postgres:18
+    environment:
+      POSTGRES_PASSWORD: shop
+      POSTGRES_DB: shop
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d shop"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:  # the deploy step: creates the schema irisqo and exits
+    build: ../..
+    command: [migrations, run]
+    environment:
+      IRISQO_DB_URL: postgres://postgres:shop@postgres/shop
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  irisqo:  # every role: the API (the shop declares its schedule there) and the UI, the workers
+    build: ../..
+    command: [--no-migrate]
+    environment:
+      IRISQO_DB_URL: postgres://postgres:shop@postgres/shop
+      IRISQO_SIGNING_KEY: *signing-key
+      IRISQO_ALLOW_TARGETS: 172.30.43.0/24  # the shop: private addresses are refused otherwise
+    ports:
+      - "127.0.0.1:8102:8102"  # no --api-token: this host only
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  shop:
+    build: .
+    environment:
+      ConnectionStrings__Shop: Host=postgres;Username=postgres;Password=shop;Database=shop
+      Irisqo__BaseUrl: http://irisqo:8102
+      Shop__Url: http://shop:8080  # where irisqo calls the shop
+      Irisqo__SigningKeys__0: *signing-key
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.43.0/24

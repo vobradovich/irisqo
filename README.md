@@ -143,6 +143,7 @@ Runnable with `docker compose up`: [examples/outbox](examples/outbox/docker-comp
 - [Flow control v1](docs/flow-control-v1.md): flows, concurrency and rate (beta)
 - [Migrations](docs/migrations.md): runs, privileges, poolers
 - [Problems](docs/problems.md): the errors of the API
+- [.NET example](examples/irisqo-dotnet): an ASP.NET Core service whose activities are its own endpoints: `enqueue_v1` in an EF Core transaction, the client, signed deliveries without repeats
 
 
 ## API
