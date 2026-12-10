@@ -31,6 +31,8 @@ returns. `/to/` and the "New job" form take the same fields as flat parameters.
 
 ### Fields
 
+An optional field set to `null` is the same as one left out, in `retry` and `callback` too.
+
 | Field | Type | Default | Rules |
 |-------|------|---------|-------|
 | `url` | string | — | Required. `http://` or `https://` is the `http` sink; `noop://…` is the `noop` sink (completes at once, does nothing). |
