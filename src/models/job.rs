@@ -151,6 +151,13 @@ pub fn parse_method(method: &str) -> Option<Method> {
     Method::from_bytes(method.to_ascii_uppercase().as_bytes()).ok()
 }
 
+/// `null` as absent, for `deserialize_with` next to `#[serde(default)]`: as `enqueue_v1` reads it.
+pub fn null_as_default<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// An optional HTTP method as [`parse_method`], for `deserialize_with`; the error names `field`.
 pub fn deserialize_method_of<'de, D: serde::Deserializer<'de>>(
     field: &str,

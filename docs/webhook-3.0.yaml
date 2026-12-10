@@ -1,140 +1,41 @@
-components:
-  schemas:
-    CallbackType:
-      description: 'The type of an event that can make a callback: how a job ended.'
-      enum:
-      - irisqo.job.completed
-      - irisqo.job.failed
-      - irisqo.job.cancelled
-      type: string
-    CallbackWebhook:
-      description: The body of a `webhook` callback, as Standard Webhooks has it.
-      properties:
-        data:
-          $ref: '#/components/schemas/WebhookData'
-        timestamp:
-          description: When the outcome was recorded.
-          format: date-time
-          type: string
-        type:
-          $ref: '#/components/schemas/CallbackType'
-      required:
-      - type
-      - timestamp
-      - data
-      type: object
-    JobResultMeta:
-      properties:
-        error:
-          type: string
-        result:
-          enum:
-          - none
-          - cancelled
-          - timeout
-          - error
-          - http
-          type: string
-        span_id:
-          nullable: true
-          type: string
-        status_code:
-          example: 200
-          format: int32
-          minimum: 0
-          type: integer
-        trace_id:
-          description: Trace and span of the attempt that produced the result.
-          nullable: true
-          type: string
-        version:
-          example: HTTP/1.1
-          type: string
-      required:
-      - result
-      type: object
-    WebhookData:
-      properties:
-        job:
-          $ref: '#/components/schemas/WebhookJob'
-        result:
-          $ref: '#/components/schemas/WebhookResult'
-      required:
-      - job
-      - result
-      type: object
-    WebhookJob:
-      properties:
-        attempt:
-          description: The last attempt, from 0.
-          format: int32
-          type: integer
-        id:
-          format: int64
-          type: integer
-        key:
-          nullable: true
-          type: string
-        method:
-          nullable: true
-          type: string
-        schedule_id:
-          nullable: true
-          type: string
-        url:
-          nullable: true
-          type: string
-      required:
-      - id
-      - attempt
-      type: object
-    WebhookResult:
-      properties:
-        meta:
-          $ref: '#/components/schemas/JobResultMeta'
-        url:
-          description: '`GET /api/v1/jobs/{id}/result` after `--public-url`, or the path alone; only with a response.'
-          example: https://irisqo.example/api/v1/jobs/42/result
-          nullable: true
-          type: string
-      required:
-      - meta
-      type: object
+openapi: 3.0.3
 info:
+  title: irisqo webhook receiver
+  description: 'The endpoint that gets the webhooks of irisqo (Standard Webhooks): its path is any `callback.url`. See docs/callbacks.md.'
   contact:
     name: irisqo
     url: https://irisqo.dev
-  description: 'The endpoint that gets the webhooks of irisqo (Standard Webhooks): its path is any `callback.url`. See docs/callbacks.md.'
   license:
     name: MIT
-  title: irisqo webhook receiver
   version: 0.4.0
-openapi: 3.0.3
 paths:
   /irisqo-webhook:
     post:
+      tags:
+      - webhooks
+      summary: 'A webhook of irisqo: `irisqo.job.completed`, `irisqo.job.failed` or `irisqo.job.cancelled`.'
       operationId: receive_irisqo_webhook
       parameters:
-      - description: 'The key of the callback job, the same on every retry: drop duplicates by it'
+      - name: webhook-id
         in: header
-        name: webhook-id
+        description: 'The key of the callback job, the same on every retry: drop duplicates by it'
         required: true
         schema:
           type: string
-      - description: 'Unix seconds of this delivery: refuse one too far from now'
+      - name: webhook-timestamp
         in: header
-        name: webhook-timestamp
+        description: 'Unix seconds of this delivery: refuse one too far from now'
         required: true
         schema:
-          format: int64
           type: integer
-      - description: '`v1,<base64>` per signing key, separated by a space; absent without --signing-key'
+          format: int64
+      - name: webhook-signature
         in: header
-        name: webhook-signature
+        description: '`v1,<base64>` per signing key, separated by a space; absent without --signing-key'
         required: false
         schema:
-          nullable: true
           type: string
+          nullable: true
       requestBody:
         content:
           application/json:
@@ -144,6 +45,105 @@ paths:
       responses:
         '204':
           description: Received; any 2xx is a delivery. 408, 425, 429, 5xx and no response are retried; any other status fails the callback at once
-      summary: 'A webhook of irisqo: `irisqo.job.completed`, `irisqo.job.failed` or `irisqo.job.cancelled`.'
-      tags:
-      - webhooks
+components:
+  schemas:
+    CallbackType:
+      type: string
+      description: 'The type of an event that can make a callback: how a job ended.'
+      enum:
+      - irisqo.job.completed
+      - irisqo.job.failed
+      - irisqo.job.cancelled
+    CallbackWebhook:
+      type: object
+      description: The body of a `webhook` callback, as Standard Webhooks has it.
+      required:
+      - type
+      - timestamp
+      - data
+      properties:
+        data:
+          $ref: '#/components/schemas/WebhookData'
+        timestamp:
+          type: string
+          format: date-time
+          description: When the outcome was recorded.
+        type:
+          $ref: '#/components/schemas/CallbackType'
+    JobResultMeta:
+      type: object
+      required:
+      - result
+      properties:
+        result:
+          type: string
+          enum:
+          - none
+          - cancelled
+          - timeout
+          - error
+          - http
+        error:
+          type: string
+        status_code:
+          type: integer
+          format: int32
+          example: 200
+          minimum: 0
+        version:
+          type: string
+          example: HTTP/1.1
+        span_id:
+          type: string
+          nullable: true
+        trace_id:
+          type: string
+          description: Trace and span of the attempt that produced the result.
+          nullable: true
+    WebhookData:
+      type: object
+      required:
+      - job
+      - result
+      properties:
+        job:
+          $ref: '#/components/schemas/WebhookJob'
+        result:
+          $ref: '#/components/schemas/WebhookResult'
+    WebhookJob:
+      type: object
+      required:
+      - id
+      - attempt
+      properties:
+        attempt:
+          type: integer
+          format: int32
+          description: The last attempt, from 0.
+        id:
+          type: integer
+          format: int64
+        key:
+          type: string
+          nullable: true
+        method:
+          type: string
+          nullable: true
+        schedule_id:
+          type: string
+          nullable: true
+        url:
+          type: string
+          nullable: true
+    WebhookResult:
+      type: object
+      required:
+      - meta
+      properties:
+        meta:
+          $ref: '#/components/schemas/JobResultMeta'
+        url:
+          type: string
+          description: '`GET /api/v1/jobs/{id}/result` after `--public-url`, or the path alone; only with a response.'
+          example: https://irisqo.example/api/v1/jobs/42/result
+          nullable: true

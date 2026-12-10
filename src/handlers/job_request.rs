@@ -426,7 +426,7 @@ fn normalize_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::CallbackType;
+    use crate::models::{CallbackMode, CallbackType};
 
     #[test]
     fn json_job_preparation() -> anyhow::Result<()> {
@@ -518,6 +518,17 @@ mod tests {
             })
         );
         assert_eq!(callback.types, Some(vec![CallbackType::Failed]));
+
+        // `null` is absent, as `enqueue_v1` reads it: a webhook
+        let spec = serde_json::from_str(
+            r#"{"url":"noop://x","callback":{"url":"https://example.com/cb","mode":null}}"#,
+        )?;
+        let callback = prepare(spec)
+            .expect("callback")
+            .meta
+            .callback
+            .expect("callback");
+        assert_eq!(callback.mode, CallbackMode::Webhook);
         for (meta, parameter) in [
             (
                 r#"{"url":"noop://x","callback":{"url":"https://example.com","method":"GET"}}"#,

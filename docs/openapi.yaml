@@ -832,7 +832,9 @@ components:
           - 'null'
           description: '`POST` when absent; only `POST` and `PUT` pass the check of the input.'
         mode:
-          $ref: '#/components/schemas/CallbackMode'
+          oneOf:
+          - $ref: '#/components/schemas/CallbackMode'
+          - type: 'null'
         priority:
           type:
           - integer
@@ -1186,7 +1188,9 @@ components:
             maximum: 9999
             minimum: 0
           delay:
-            type: integer
+            type:
+            - integer
+            - 'null'
             format: int32
             description: The delay in seconds between retries.
             maximum: 604800

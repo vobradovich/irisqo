@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     FlowKey, JobRetry, MILLISECONDS_RULE, PRIORITY_RULE, ParamError, Params,
-    job::{deserialize_method_of, deserialize_uri_of, parse_method},
+    job::{deserialize_method_of, deserialize_uri_of, null_as_default, parse_method},
 };
 
 /// The format of a callback: what it sends and how.
@@ -85,7 +85,8 @@ pub struct JobCallback {
     )]
     #[schema(value_type = Option<String>)]
     pub method: Option<Method>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
+    #[schema(nullable)]
     pub mode: CallbackMode,
     /// The types that make a callback: the three outcomes for a `webhook`, `completed` for a
     /// `relay` when absent.

@@ -1,4 +1,4 @@
-use super::Error;
+use super::{Error, job::null_as_default};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::fmt;
 
@@ -15,8 +15,8 @@ pub enum JobRetry {
         #[schema(maximum = 9999)]
         count: u16,
         /// The delay in seconds between retries.
-        #[serde(default)]
-        #[schema(maximum = 604_800)]
+        #[serde(default, deserialize_with = "null_as_default")]
+        #[schema(maximum = 604_800, nullable)]
         delay: u32,
     },
     /// `delay` × 1, 1, 2, 3, 5, 8, …
@@ -322,6 +322,11 @@ mod tests {
     fn deserialize() {
         let read = |s: &str| serde_json::from_str::<JobRetry>(s).ok();
         assert_eq!(read(r#"{"policy":"fixed","count":3}"#), Some(fixed(3, 0)));
+        // `null` is absent, as `enqueue_v1` reads it
+        assert_eq!(
+            read(r#"{"policy":"fixed","count":3,"delay":null}"#),
+            Some(fixed(3, 0))
+        );
         assert_eq!(
             read(r#"{"policy":"exponential","count":3,"delay":1,"max_delay":9}"#),
             Some(JobRetry::Exponential {
@@ -333,6 +338,7 @@ mod tests {
         // a backoff needs its delay, a policy its kind
         for s in [
             r#"{"policy":"fibonacci","count":3}"#,
+            r#"{"policy":"fibonacci","count":3,"delay":null}"#,
             r#"{"count":3}"#,
             r#"{"policy":"fixd","count":3}"#,
         ] {
