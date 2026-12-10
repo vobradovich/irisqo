@@ -90,7 +90,7 @@ pub fn job_headers(job: &JobCreateRow) -> HeaderMap {
     put("location", Some(&format!("/api/v1/jobs/{}", job.id)));
     put("irisqo-job-id", Some(&job.id.to_string()));
     put("irisqo-schedule-id", job.schedule_id.as_deref());
-    put("irisqo-key", job.key.as_deref());
+    put("irisqo-job-key", job.key.as_deref());
     headers
 }
 
