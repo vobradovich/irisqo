@@ -174,7 +174,7 @@ Errors are named by field, for `/to/` too: `delay`, `retry`, `callback.url`, `ca
 
 - `retry` is always stored as the object; absent means no retries (for a callback: its default).
 - Absent optional fields are left out.
-- `body`, `headers`, `key`, `schedule_id` and `parent_id` of a job are not in `meta`.
+- `body`, `headers`, `key`, `schedule_id`, `parent_id` and `scheduled_at` (the time of a schedule run by its rule) of a job are not in `meta`.
 
 ## `/to/`
 

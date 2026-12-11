@@ -62,6 +62,18 @@ kept the schema compatible, otherwise restore a backup taken before the upgrade.
 So the migrations only add: nothing is dropped or renamed in the release that stops using it. One release
 adds the new column, table or function and uses both, the next one drops the old.
 
+A migration that alters a table of the queue starts with `SET LOCAL lock_timeout = '5s'`. Its `ALTER TABLE` takes
+the table's strongest lock: behind a long transaction on the table (a report, `pg_dump`) it would wait, and every
+claim and enqueue would wait behind it. With the limit the run fails instead, and the start or the deploy step is
+repeated.
+
+## The migrations
+
+| Migration | Release | What it does | An older binary on it |
+|---|---|---|---|
+| `0001_init` | 0.4.0 | the schema: the state tables, `jobs`, `history`, `schedules`, `flows`, `instances`, the functions | — |
+| `0002_jobs_scheduled_at` | next | adds `jobs.scheduled_at` (`Irisqo-Scheduled-At`); metadata only. The run each schedule has waiting is delivered without the header, the runs after it with | works; its schedule runs are delivered without the header |
+
 ## Privileges
 
 The migrations and the servers connect as the same role, which owns the tables and functions; the
@@ -86,6 +98,9 @@ each migration under `-- migration N: name`.
 ```bash
 irisqo migrations sql --db-schema irisqo | psql "$DATABASE_URL" -v ON_ERROR_STOP=1
 ```
+
+A `SET LOCAL` in a migration acts only in a transaction: run the script with `psql --single-transaction`, or let
+the tool apply each migration in its own.
 
 Start the servers with `--no-migrate` then: with an empty `_sqlx_migrations` they would apply everything
 again and fail. A database that irisqo has already migrated needs a baseline in the other tool at the

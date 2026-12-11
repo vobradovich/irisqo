@@ -1,7 +1,8 @@
 # SQL schema
 
-The whole schema is in [`sql/migrations/0001_init.sql`](../sql/migrations/0001_init.sql) (no comments there:
-a migration is checksummed as a whole file, a comment changes the checksum). This page describes it.
+The schema is made by the migrations of [`sql/migrations`](../sql/migrations) (the list and how they run:
+[docs/migrations.md](migrations.md#the-migrations)). No comments there: a migration is checksummed as a whole file,
+a comment changes the checksum. This page describes the schema as they leave it.
 
 The migration runs with `search_path = <schema>`, so no name in it is schema-qualified.
 
@@ -70,7 +71,7 @@ CREATE TABLE schedules (
     rule        text NOT NULL,                -- '300' or '0 9 * * 1-5'
     tz          text NOT NULL DEFAULT 'UTC',  -- of a cron schedule
     next_id     bigint NULL,                  -- the waiting run
-    next_at     timestamptz NULL,
+    next_at     timestamptz NULL,             -- the time of the next run
     until       timestamptz NULL,
     paused      boolean NOT NULL DEFAULT false
 );
@@ -88,12 +89,17 @@ CREATE TABLE jobs (
     key         text NULL,       -- idempotency key, unique
     schedule_id text NULL REFERENCES schedules ON DELETE SET NULL,
     -- the job this one answers
-    parent_id   bigint NULL REFERENCES jobs ON DELETE SET NULL
+    parent_id   bigint NULL REFERENCES jobs ON DELETE SET NULL,
+    -- the time of a schedule run by its rule
+    scheduled_at timestamptz NULL
 );
 CREATE UNIQUE INDEX ux_jobs_key  ON jobs (key) WHERE key IS NOT NULL;
 CREATE INDEX ix_jobs_schedule_id ON jobs (schedule_id) WHERE schedule_id IS NOT NULL;
 CREATE INDEX ix_jobs_parent_id   ON jobs (parent_id, id) WHERE parent_id IS NOT NULL;
 ```
+
+`scheduled_at` (`Irisqo-Scheduled-At`) is written with the run, the same value as `schedules.next_at`, and never
+updated: `next_at` moves on to the next run, so a retry, even from the dead letters, still tells which run it is.
 
 ## States
 

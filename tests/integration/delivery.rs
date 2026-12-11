@@ -18,6 +18,18 @@ async fn received_headers(pool: &PgPool, job_id: i64) -> HashMap<String, String>
     serde_json::from_slice(&body).expect("headers json")
 }
 
+/// `jobs.scheduled_at` of a job, in unix seconds as `Irisqo-Scheduled-At` has it.
+async fn scheduled_at(pool: &PgPool, job_id: i64) -> String {
+    let at: i64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM scheduled_at)::bigint FROM jobs WHERE id = $1",
+    )
+    .bind(job_id)
+    .fetch_one(pool)
+    .await
+    .expect("scheduled_at");
+    at.to_string()
+}
+
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn only_allowed_headers_are_forwarded(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state(pool.clone());
@@ -53,6 +65,7 @@ async fn only_allowed_headers_are_forwarded(pool: PgPool) -> anyhow::Result<()> 
     assert_eq!(got.get("irisqo-job-id"), Some(&job_id.to_string()));
     assert_eq!(got.get("irisqo-attempt").map(String::as_str), Some("0"));
     assert!(!got.contains_key("irisqo-schedule-id"));
+    assert!(!got.contains_key("irisqo-scheduled-at"));
     assert!(!got.contains_key("irisqo-job-key"));
     Ok(())
 }
@@ -193,7 +206,7 @@ async fn history_keeps_the_error_of_a_failed_connection(pool: PgPool) -> anyhow:
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
-async fn schedule_run_has_its_schedule_id(pool: PgPool) -> anyhow::Result<()> {
+async fn schedule_run_has_its_schedule_id_and_time(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state(pool.clone());
     let addr = common::spawn_app(&state).await;
     let response = common::create(
@@ -206,11 +219,90 @@ async fn schedule_run_has_its_schedule_id(pool: PgPool) -> anyhow::Result<()> {
         .and_then(|v| v.parse().ok())
         .expect("job-id");
     let schedule_id = common::header(&response, "irisqo-schedule-id").expect("irisqo-schedule-id");
+    let next_at: i64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM next_at)::bigint FROM schedules WHERE schedule_id = $1",
+    )
+    .bind(&schedule_id)
+    .fetch_one(&pool)
+    .await?;
     common::enqueue_all_scheduled(&state).await;
     common::run_enqueued(&state).await;
 
     let got = received_headers(&pool, job_id).await;
     assert_eq!(got.get("irisqo-schedule-id"), Some(&schedule_id));
+    // the time of the rule, not of the run made early here
+    assert_eq!(got.get("irisqo-scheduled-at"), Some(&next_at.to_string()));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn schedule_run_retried_from_the_dead_letters_keeps_its_time(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let response = common::create(
+        &state,
+        addr,
+        &format!("http://{addr}/echo?headers=1&status=500&_interval=60"),
+    )
+    .await;
+    let job_id: i64 = common::header(&response, "irisqo-job-id")
+        .and_then(|v| v.parse().ok())
+        .expect("job-id");
+    let at = scheduled_at(&pool, job_id).await;
+    common::enqueue_all_scheduled(&state).await;
+    common::run_enqueued(&state).await;
+    assert_eq!(
+        common::processed_status(&pool, job_id).await.as_deref(),
+        Some("failed")
+    );
+
+    // the schedule has gone on to its next run; this one is no longer its latest
+    db::jobqueue::requeue_job(&pool, job_id, &state.instance_id).await?;
+    common::run_enqueued(&state).await;
+
+    let got = received_headers(&pool, job_id).await;
+    assert_eq!(got.get("irisqo-attempt").map(String::as_str), Some("1"));
+    assert_eq!(got.get("irisqo-scheduled-at"), Some(&at));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn schedule_run_declared_again_while_running_keeps_its_time(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let url = format!("http://{addr}/echo?headers=1&status=503");
+    let response = common::create(&state, addr, &format!("{url}&_retry=1&_interval=60")).await;
+    let job_id: i64 = common::header(&response, "irisqo-job-id")
+        .and_then(|v| v.parse().ok())
+        .expect("job-id");
+    let schedule_id = common::header(&response, "irisqo-schedule-id").expect("schedule-id");
+    let at = scheduled_at(&pool, job_id).await;
+    common::enqueue_all_scheduled(&state).await;
+    let running = common::fetch(&state, 10).await;
+
+    // declared again while the run is claimed: it goes on, the schedule takes a new run
+    let declared = common::send(
+        &state,
+        hyper::Method::PUT,
+        &format!("http://{addr}/api/v1/schedules/{schedule_id}"),
+        &[("content-type", "application/json")],
+        &format!(r#"{{"url":"{url}","interval":120}}"#),
+    )
+    .await;
+    assert_eq!(declared.status(), StatusCode::OK);
+    for job in running {
+        irisqo::services::jobrunner::job_run(&state, job).await;
+    }
+    // its retry, after the schedule moved on
+    common::run_enqueued(&state).await;
+
+    let got = received_headers(&pool, job_id).await;
+    assert_eq!(got.get("irisqo-attempt").map(String::as_str), Some("1"));
+    assert_eq!(got.get("irisqo-scheduled-at"), Some(&at));
     Ok(())
 }
 

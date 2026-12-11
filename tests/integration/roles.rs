@@ -88,13 +88,16 @@ async fn the_heartbeat_writes_the_effective_roles(pool: PgPool) -> anyhow::Resul
     Ok(())
 }
 
-#[sqlx::test(migrations = "./sql/migrations")]
-async fn ready_wants_the_schema(pool: PgPool) -> anyhow::Result<()> {
-    assert_eq!(status(&pool, "worker", "/ready").await, 200);
-    // not migrated, or an older schema
-    sqlx::query("DROP FUNCTION promote_flows_v1(text[], int)")
-        .execute(&pool)
-        .await?;
+/// Fails when a new migration leaves `require_schema` checking the one before.
+#[sqlx::test(migrations = false)]
+async fn ready_wants_the_latest_migration(pool: PgPool) -> anyhow::Result<()> {
+    static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./sql/migrations");
+    let (latest, older) = MIGRATOR.migrations.split_last().expect("a migration");
+    for migration in older {
+        sqlx::raw_sql(migration.sql.as_str()).execute(&pool).await?;
+    }
     assert_eq!(status(&pool, "worker", "/ready").await, 503);
+    sqlx::raw_sql(latest.sql.as_str()).execute(&pool).await?;
+    assert_eq!(status(&pool, "worker", "/ready").await, 200);
     Ok(())
 }

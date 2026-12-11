@@ -1106,6 +1106,11 @@ components:
         schedule_id:
           type: string
           nullable: true
+        scheduled_at:
+          type: string
+          format: date-time
+          description: The time of a schedule run by its rule, sent as `Irisqo-Scheduled-At`.
+          nullable: true
     PagingResult_FlowRow:
       type: object
       required:

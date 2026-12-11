@@ -394,7 +394,7 @@ pub const CLAIM_SQL: &str = "
         INSERT INTO claimed(id, attempt, flow_key, priority, instance_id, until)
         SELECT id, attempt, flow_key, priority, $2, clock_timestamp() + $3 FROM b
     )
-    SELECT j.id, j.meta, j.headers, j.body, j.schedule_id, j.key, b.attempt,
+    SELECT j.id, j.meta, j.headers, j.body, j.schedule_id, j.key, j.scheduled_at, b.attempt,
            extract(epoch FROM now() - b.at)::float8 AS waited,
            CASE WHEN b.flow_key IS NULL THEN NULL
                 ELSE EXISTS (SELECT 1 FROM flows AS f WHERE f.flow_id = b.flow_key) END AS flow_declared

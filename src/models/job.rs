@@ -29,6 +29,9 @@ pub struct JobRow {
     // not in what the claim returns: the runner does not need it
     #[sqlx(default)]
     pub parent_id: Option<i64>,
+    /// The time of a schedule run by its rule, sent as `Irisqo-Scheduled-At`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::FromRow)]
@@ -321,6 +324,7 @@ mod tests {
             schedule_id: None,
             key: None,
             parent_id: None,
+            scheduled_at: None,
         };
         // act
         let req = job.take_request();
@@ -353,6 +357,7 @@ mod tests {
             schedule_id: None,
             key: None,
             parent_id: None,
+            scheduled_at: None,
         };
         // act
         let req = job.take_request();
