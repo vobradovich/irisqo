@@ -182,6 +182,8 @@ Every delivery also carries:
 - `Irisqo-Attempt` - the attempt, from 0;
 - `Irisqo-Job-Key` - the `key` of the job, when it has one in ASCII (a schedule run: `{schedule}-{ULID}`): the service's own, use it to drop repeats of the work (the same work queued again); not signed;
 - `Irisqo-Schedule-Id` - the schedule of a schedule run (every run is a new job);
+- `Irisqo-Scheduled-At` - unix seconds, the time of a schedule run by its rule, the same on every attempt (a run late
+  after downtime has the time of the rule, not of its start); not signed;
 - `Irisqo-Timestamp` - unix seconds, taken on every attempt: two attempts in one second can have the same time and signature, so drop repeats by `Irisqo-Job-Id`;
 - `Irisqo-Signature` - with `--signing-key`, `v1,<base64>`: HMAC-SHA256 of `{Irisqo-Job-Id}.{Irisqo-Timestamp}.{body}`, so the target checks that irisqo sent it ([Signature](docs/callbacks.md#signature));
 - `traceparent`/`tracestate` - the trace context (see Telemetry).

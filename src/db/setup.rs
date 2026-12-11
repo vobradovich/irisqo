@@ -45,16 +45,15 @@ pub async fn refuse_read_only(conn: &mut PgConnection) -> Result<(), sqlx::Error
     Ok(())
 }
 
-/// Refuses a schema without `promote_flows_v1` (the latest migration): not migrated, or older.
+/// Refuses a schema without `jobs.scheduled_at` (the latest migration): not migrated, or older.
 /// Not `_sqlx_migrations`: `migrations_sql` does not create it.
 pub async fn require_schema(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
-    let migrated: bool =
-        sqlx::query_scalar("SELECT to_regprocedure('promote_flows_v1(text[], int)') IS NOT NULL")
-            .fetch_one(conn)
-            .await?;
+    const SQL: &str = "SELECT EXISTS (SELECT 1 FROM pg_attribute
+        WHERE attrelid = to_regclass('jobs') AND attname = 'scheduled_at' AND NOT attisdropped)";
+    let migrated: bool = sqlx::query_scalar(SQL).fetch_one(conn).await?;
     if !migrated {
         return Err(sqlx::Error::Configuration(
-            "the schema has no promote_flows_v1: run the migrations".into(),
+            "the schema has no jobs.scheduled_at: run the migrations".into(),
         ));
     }
     Ok(())

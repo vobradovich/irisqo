@@ -507,6 +507,9 @@ fn add_delivery_headers(
     {
         headers.insert("irisqo-schedule-id", value);
     }
+    if let Some(at) = job.scheduled_at {
+        headers.insert("irisqo-scheduled-at", at.timestamp().into());
+    }
     // a key that is not a header value (not ASCII) is not sent, as in a relay
     if let Some(value) = job
         .key

@@ -54,7 +54,8 @@ pub async fn upsert(
     RETURNING next_id, (xmax = 0) AS created";
     const SQL_RUN: &str = "
     WITH a AS (
-        INSERT INTO jobs(meta, headers, body, key, schedule_id) VALUES ($1, $2, $3, $4, $5) RETURNING id
+        INSERT INTO jobs(meta, headers, body, key, schedule_id, scheduled_at)
+        VALUES ($1, $2, $3, $4, $5, $6::timestamptz) RETURNING id
     ), b AS (
         UPDATE schedules SET next_id = a.id, next_at = $6::timestamptz
         FROM a WHERE schedules.schedule_id = $5
@@ -144,8 +145,8 @@ where
         -- locked even when paused: a resume in flight is waited for, not missed
         SELECT schedule_id, next_id, paused FROM schedules WHERE schedule_id = $5 FOR UPDATE
     ), a AS (
-        INSERT INTO jobs(meta, headers, body, schedule_id, key)
-        SELECT j.meta, j.headers, j.body, s.schedule_id, s.schedule_id || '-' || $4::text
+        INSERT INTO jobs(meta, headers, body, schedule_id, key, scheduled_at)
+        SELECT j.meta, j.headers, j.body, s.schedule_id, s.schedule_id || '-' || $4::text, $2::timestamptz
         FROM s INNER JOIN jobs AS j ON j.id = s.next_id
         -- only the latest run continues the schedule (a manually retried old run does not)
         WHERE s.next_id = $1 AND NOT s.paused
