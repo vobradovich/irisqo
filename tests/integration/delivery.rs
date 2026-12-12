@@ -284,7 +284,7 @@ async fn schedule_run_declared_again_while_running_keeps_its_time(
     common::enqueue_all_scheduled(&state).await;
     let running = common::fetch(&state, 10).await;
 
-    // declared again while the run is claimed: it goes on, the schedule takes a new run
+    // declared again while the run is claimed: it goes on and stays the current run
     let declared = common::send(
         &state,
         hyper::Method::PUT,
@@ -297,7 +297,7 @@ async fn schedule_run_declared_again_while_running_keeps_its_time(
     for job in running {
         irisqo::services::jobrunner::job_run(&state, job).await;
     }
-    // its retry, after the schedule moved on
+    // its retry, still the current run of the new declaration
     common::run_enqueued(&state).await;
 
     let got = received_headers(&pool, job_id).await;

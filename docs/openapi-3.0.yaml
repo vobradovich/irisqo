@@ -579,7 +579,7 @@ paths:
     post:
       tags:
       - schedules
-      summary: Pauses the schedule and cancels its pending run; a running job finishes.
+      summary: Pauses the schedule and cancels its pending run; a running job and its retries finish.
       operationId: pause_schedule
       parameters:
       - name: id

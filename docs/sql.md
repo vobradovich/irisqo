@@ -87,7 +87,7 @@ CREATE TABLE schedules (
 | Column | Role |
 |---|---|
 | `next_id` | The current run: the only job that advances the schedule, once. `NULL` when there is none. |
-| `next_at` | The time of the next run. `NULL`: the schedule is finished. It moves on also on a pause, so a slot is counted once. |
+| `next_at` | The time of the next run, by the current declaration: the slot of the current run (its `jobs.scheduled_at`), or the first time of a declaration changed during it. `NULL`: the schedule is finished. It moves on also on a pause, so a slot is counted once. |
 | `last_id` | The last run created, the answer of a declaration. Not a foreign key: the job may be deleted. |
 | `paused` | No run is created until a resume. |
 
@@ -96,10 +96,10 @@ version, in statements after the lock, which see a new snapshot: a completion th
 
 | Operation | Effect |
 |---|---|
-| `upsert` | One `INSERT … ON CONFLICT DO UPDATE … WHERE` the stored `rule`, `tz`, `until`, `start_at`, `delay`, `meta` without the trace context, `headers` and `body` are distinct: it locks the row also when they are not, and returns nothing then (unchanged: nothing more). New (`last_id IS NULL`) or changed: cancels the pending run and creates the next one, unless paused (`next_id = NULL`, `next_at` is the time it runs at after a resume). No run by `until`: `400`, the declaration rolled back. |
+| `upsert` | One `INSERT … ON CONFLICT DO UPDATE … WHERE` the stored `rule`, `tz`, `until`, `start_at`, `delay`, `meta` without the trace context, `headers` and `body` are distinct: it locks the row also when they are not, and returns nothing then (unchanged: nothing more). New (`last_id IS NULL`) or changed: cancels the pending run and creates the next one, unless paused (`next_id = NULL`, `next_at` is the time it runs at after a resume). Changed while `next_id` has started (in `claimed`, or a retry with `attempt > 0`): only `next_at` = the first time of the new declaration; the result of the run creates the next run at it. No run by `until`: `400`, the declaration rolled back. |
 | `create_run` | The one way to create a run: the job from the declaration, key `{schedule_id}-{ulid}`, `scheduled_at = next_at`, its `scheduled` and `history` rows; `next_id = last_id = id`. |
-| `advance` | Only when `next_id = job_id`: the time is `next(max(next_at, now))`. Creates the run; on a pause only `next_id = NULL` and `next_at`; no time left: both `NULL`. |
-| `pause` | `paused = true`, cancels the pending run. `next_id` stays: a manual retry of that run takes its slot. |
+| `advance` | Only when `next_id = job_id`. The time is `next(max(next_at, now))` when `next_at` is the run's own `scheduled_at` (or that is `NULL`, a run from before `0002`); else `next_at` moved by a declaration: `next_at` if it is ahead, `next(now)` if it has passed. Creates the run; on a pause only `next_id = NULL` and `next_at`; no time left: both `NULL`. |
+| `pause` | `paused = true`, cancels the pending run if it has not started (`attempt = 0`); a running one and its retries go on. `next_id` stays: a manual retry of that run takes its slot. |
 | `resume` | `paused = false`. Nothing more while `next_id` is pending or running (any queue table). Else a run at `next_at` if it is ahead, at `next(now)` if it has passed; with `next_at` `NULL` it stays finished. |
 | `delete` | Deletes the schedule and its run still in `scheduled`. |
 
@@ -108,7 +108,11 @@ Why:
 - The comparison covers only the columns of the declaration, no clock, queue or history: the same request is the same
   whatever the schedule is doing. `upsert` takes `ScheduleCreate` apart field by field, so a new field must be named
   there, next to the comparison; the compiler does not check that the comparison has it.
-- A running job of a replaced run goes on and advances nothing: its id is not `next_id` any more.
+- `next_at` always belongs to the current declaration, the time of a run to `jobs.scheduled_at`: a resume and `advance`
+  read the declaration's time from `next_at`, and `advance` tells a used slot (the two equal) from a moved one.
+- A changed declaration does not replace a run that has started: a new run beside it would run at the same time, and
+  its retries are the same work. Only a pending run that never started is replaced. The check is the cancel itself, at
+  `attempt = 0` in the `DELETE`: a check before it would miss a claim committed in between, and two runs would run.
 - `advance` runs in the transaction of the result, so the result and the next run are one transition. A rule that no
   longer parses (a cron library that changed) is logged and stops the schedule (`next_id = NULL`): an error would roll
   the result back and the job would be delivered again after its lease, for ever. A resume of it is a server error.

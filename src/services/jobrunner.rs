@@ -36,6 +36,8 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 pub struct Completion {
     pub job_id: i64,
     pub schedule_id: Option<String>,
+    /// The time of the schedule's run (`jobs.scheduled_at`): it tells `advance` a used slot.
+    pub scheduled_at: Option<DateTime<Utc>>,
     pub result: JobResult,
     /// The callback this outcome makes, built with the outcome and written with it.
     pub callback: Option<Box<JobCreate>>,
@@ -190,6 +192,7 @@ async fn job_attempt(app_state: &AppState, job_with_attempt: JobWithAttempt) -> 
             .as_ref()
             .map(|key| key.as_str().to_owned()),
         schedule_id: job.schedule_id,
+        scheduled_at: job.scheduled_at,
         result,
         callback,
     })
@@ -585,9 +588,11 @@ async fn processed_scheduled(app_state: &AppState, completion: &Completion) -> R
     let Completion {
         job_id,
         schedule_id,
+        scheduled_at,
         result,
         callback,
-        ..
+        // taken in `complete`: the place is freed for every outcome
+        flow_key: _,
     } = completion;
     let job_id = *job_id;
     // Result and next schedule run are written atomically
@@ -600,9 +605,15 @@ async fn processed_scheduled(app_state: &AppState, completion: &Completion) -> R
         return Ok(());
     }
     if let Some(schedule_id) = schedule_id.as_deref()
-        && let Some(next_id) =
-            features::schedules::advance(&mut tx, schedule_id, job_id, Utc::now(), instance_id)
-                .await?
+        && let Some(next_id) = features::schedules::advance(
+            &mut tx,
+            schedule_id,
+            job_id,
+            *scheduled_at,
+            Utc::now(),
+            instance_id,
+        )
+        .await?
     {
         debug!({ instance_id, job_id, next_id }, "==> next run of the schedule");
     }

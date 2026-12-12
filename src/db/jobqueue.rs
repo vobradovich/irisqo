@@ -488,15 +488,36 @@ pub async fn cancel(
     instance_id: &str,
     taken_back: Option<&str>,
 ) -> Result<Freed, Error> {
+    cancel_attempts_to(conn, job_id, instance_id, taken_back, i32::MAX).await
+}
+
+/// [`cancel`] of a job that has never started (attempt 0): its retry, like a running job, stays.
+pub async fn cancel_unstarted(
+    conn: &mut sqlx::PgConnection,
+    job_id: i64,
+    instance_id: &str,
+    taken_back: Option<&str>,
+) -> Result<Freed, Error> {
+    cancel_attempts_to(conn, job_id, instance_id, taken_back, 0).await
+}
+
+/// [`cancel`] of the attempts up to `max_attempt`.
+async fn cancel_attempts_to(
+    conn: &mut sqlx::PgConnection,
+    job_id: i64,
+    instance_id: &str,
+    taken_back: Option<&str>,
+    max_attempt: i32,
+) -> Result<Freed, Error> {
     const SQL_SOURCE: &str = "
     SELECT meta, key, schedule_id FROM jobs WHERE id = $1 AND meta ? 'callback'";
     const SQL_CANCEL: &str = "
     WITH s AS (
-        DELETE FROM scheduled WHERE id = $1 RETURNING id, attempt
+        DELETE FROM scheduled WHERE id = $1 AND attempt <= $8 RETURNING id, attempt
     ), e AS (
-        DELETE FROM enqueued WHERE id = $1 RETURNING id, attempt, flow_key
+        DELETE FROM enqueued WHERE id = $1 AND attempt <= $8 RETURNING id, attempt, flow_key
     ), w AS (
-        DELETE FROM waiting WHERE id = $1 RETURNING id, attempt
+        DELETE FROM waiting WHERE id = $1 AND attempt <= $8 RETURNING id, attempt
     ), c AS (
         SELECT id, attempt FROM s UNION ALL SELECT id, attempt FROM e UNION ALL SELECT id, attempt FROM w
     ), hist AS (
@@ -570,6 +591,7 @@ pub async fn cancel(
             .bind(spawned.as_ref().and_then(JobCreate::body_bytes))
             .bind(spawned.as_ref().and_then(|job| job.key.as_deref()))
             .bind(taken_back.unwrap_or("cancelled by a user"))
+            .bind(max_attempt)
             .fetch_optional(&mut *conn)
             .await?;
         if let Some(flow) = cancelled {

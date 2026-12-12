@@ -44,7 +44,7 @@ struct Declared {
 }
 
 /// Declares a schedule (docs/sql.md): a new one gets its first run, an unchanged declaration
-/// changes nothing, a changed one replaces the pending run.
+/// changes nothing, a changed one replaces the pending run or follows the running one.
 pub async fn upsert(
     pool: &Pool<Postgres>,
     declaration: ScheduleCreate,
@@ -115,7 +115,20 @@ pub async fn upsert(
     if let Some(next_id) = declared.next_id {
         let message = Some("replaced: the schedule was declared again");
         // no promoter here: a promoted run taken back frees its place at the scheduler's pass
-        let _ = db::jobqueue::cancel(&mut tx, next_id, instance_id, message).await?;
+        let db::jobqueue::Freed(cancelled) =
+            db::jobqueue::cancel_unstarted(&mut tx, next_id, instance_id, message).await?;
+        // running, or its retry waiting: it goes on, and its result makes the next run
+        if cancelled.is_none() && queued(&mut tx, next_id).await? {
+            // the time of the declaration; the run keeps its own in `jobs.scheduled_at`
+            sqlx::query("UPDATE schedules SET next_at = $2::timestamptz WHERE schedule_id = $1")
+                .bind(&schedule_id)
+                .bind(at)
+                .execute(&mut *tx)
+                .await?;
+            let last = last_run(&mut tx).await?;
+            tx.commit().await?;
+            return Ok((last, Stored::EXISTING));
+        }
     }
     let row = if declared.paused {
         // the old run has no right to advance the schedule
@@ -131,6 +144,21 @@ pub async fn upsert(
         queued: !declared.paused,
     };
     Ok((row, stored))
+}
+
+/// The job is in a queue table: pending or running. A statement of its own: a new snapshot, after
+/// a claim or a completion that the caller's lock or cancel waited for.
+async fn queued(conn: &mut PgConnection, job_id: i64) -> Result<bool, Error> {
+    const SQL: &str = "
+    SELECT EXISTS (SELECT 1 FROM scheduled WHERE id = $1)
+        OR EXISTS (SELECT 1 FROM enqueued WHERE id = $1)
+        OR EXISTS (SELECT 1 FROM waiting WHERE id = $1)
+        OR EXISTS (SELECT 1 FROM claimed WHERE id = $1)";
+    let queued = sqlx::query_scalar::<_, bool>(SQL)
+        .bind(job_id)
+        .fetch_one(conn)
+        .await?;
+    Ok(queued)
 }
 
 /// Leaves a locked schedule with no current run and its next time `at`; `None` finishes it.
@@ -183,12 +211,13 @@ async fn create_run(
     Ok(run)
 }
 
-/// Advances the schedule after its current run `job_id` is processed, in the transaction of the
-/// result (docs/sql.md). Returns the id of the next run, if one is created.
+/// Advances the schedule after its current run `job_id`, due at `scheduled_at`, is processed, in
+/// the transaction of the result (docs/sql.md). Returns the id of the next run, if one is created.
 pub async fn advance(
     tx: &mut Transaction<'_, Postgres>,
     schedule_id: &str,
     job_id: i64,
+    scheduled_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
     instance_id: &str,
 ) -> Result<Option<i64>, Error> {
@@ -213,9 +242,15 @@ pub async fn advance(
             return Ok(None);
         }
     };
-    // not before the time of the run: an early run must not schedule the next at its own time
-    let from = row.next_at.map_or(now, |at| at.max(now));
-    match (schedule.next(from), row.paused) {
+    let next = match (row.next_at, scheduled_at) {
+        // a declaration during the run gave the time of its first run
+        (Some(at), Some(run_at)) if at > now && at != run_at => Some(at),
+        // the slot of this run (one from before `scheduled_at` has none): an early run does not
+        // schedule the next at its own time
+        (Some(at), _) if at > now => schedule.next(at),
+        _ => schedule.next(now),
+    };
+    match (next, row.paused) {
         (Some(next), false) => Ok(Some(
             create_run(tx, schedule_id, next, instance_id).await?.id,
         )),
@@ -226,7 +261,7 @@ pub async fn advance(
     }
 }
 
-/// Pauses a schedule: no more runs, and its pending run (if it is not running) is
+/// Pauses a schedule: no more runs, and its pending run (if it has not started) is
 /// cancelled. Returns `false` when there is no such schedule.
 pub async fn pause(
     pool: &Pool<Postgres>,
@@ -245,7 +280,7 @@ pub async fn pause(
     if let Some(next_id) = next_id {
         let message = Some("the schedule was paused");
         // no promoter here: a promoted run taken back frees its place at the scheduler's pass
-        let _ = db::jobqueue::cancel(&mut tx, next_id, instance_id, message).await?;
+        let _ = db::jobqueue::cancel_unstarted(&mut tx, next_id, instance_id, message).await?;
     }
     tx.commit().await?;
     Ok(true)
@@ -263,12 +298,6 @@ pub async fn resume(
     const SQL: &str = "
     UPDATE schedules SET paused = false WHERE schedule_id = $1
     RETURNING schedule_id, rule, tz, until, next_id, next_at, last_id, paused";
-    // a statement of its own: a new snapshot, after a completion that held the lock
-    const SQL_PENDING: &str = "
-    SELECT EXISTS (SELECT 1 FROM scheduled WHERE id = $1)
-        OR EXISTS (SELECT 1 FROM enqueued WHERE id = $1)
-        OR EXISTS (SELECT 1 FROM waiting WHERE id = $1)
-        OR EXISTS (SELECT 1 FROM claimed WHERE id = $1)";
     let mut tx = pool.begin().await?;
     let Some(row) = sqlx::query_as::<_, ScheduleRow>(SQL)
         .bind(schedule_id)
@@ -282,12 +311,7 @@ pub async fn resume(
         sqlx::Error::Decode(format!("the rule of the schedule {schedule_id}: {err:?}").into())
     })?;
     let pending = match row.next_id {
-        Some(next_id) => {
-            sqlx::query_scalar::<_, bool>(SQL_PENDING)
-                .bind(next_id)
-                .fetch_one(&mut *tx)
-                .await?
-        }
+        Some(next_id) => queued(&mut tx, next_id).await?,
         None => false,
     };
     if !pending {

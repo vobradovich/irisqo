@@ -102,7 +102,8 @@ async fn flow_and_priority_reach_the_tables(pool: PgPool) -> anyhow::Result<()> 
         .await?;
     let mut tx = pool.begin().await?;
     let next =
-        irisqo::features::schedules::advance(&mut tx, "s", id, chrono::Utc::now(), "t").await?;
+        irisqo::features::schedules::advance(&mut tx, "s", id, None, chrono::Utc::now(), "t")
+            .await?;
     tx.commit().await?;
     assert!(next.is_some());
     assert_eq!(stored().await?, [(None, 3), (None, 3)]);
@@ -425,7 +426,8 @@ async fn a_run_after_a_cancelled_one_has_its_own_key(pool: PgPool) -> anyhow::Re
 
     // the run that continues the schedule comes after the time of the cancelled one
     let mut tx = pool.begin().await?;
-    let next = irisqo::features::schedules::advance(&mut tx, "nightly", run, at, "test").await?;
+    let next =
+        irisqo::features::schedules::advance(&mut tx, "nightly", run, None, at, "test").await?;
     tx.commit().await?;
     assert!(next.is_some());
     let key: String = sqlx::query_scalar("SELECT key FROM jobs WHERE id = $1")
@@ -471,6 +473,7 @@ async fn a_run_that_finishes_during_a_declaration_does_not_continue_the_old_sche
                 &mut tx,
                 "nightly",
                 old_run,
+                None,
                 chrono::Utc::now(),
                 "test",
             )

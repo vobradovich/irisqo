@@ -125,7 +125,7 @@ pub(crate) async fn get_by_id(
     Ok(Json(schedule).into_response())
 }
 
-/// Pauses the schedule and cancels its pending run; a running job finishes.
+/// Pauses the schedule and cancels its pending run; a running job and its retries finish.
 #[utoipa::path(
     post,
     path = "/api/v1/schedules/{id}/pause",
