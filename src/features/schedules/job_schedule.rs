@@ -49,16 +49,14 @@ impl JobSchedule {
         })
     }
 
-    /// The field that makes a schedule with no run from `from` on: `until` when it ends it,
-    /// else its rule (`cron`, `interval`); `None` when it runs.
-    pub fn never_runs(&self, from: DateTime<Utc>) -> Option<&'static str> {
-        self.next(from)
-            .is_none()
-            .then_some(match (&self.until, &self.rule) {
-                (Some(_), _) => "until",
-                (None, ScheduleRule::Interval(_)) => "interval",
-                (None, ScheduleRule::Cron(_)) => "cron",
-            })
+    /// The first run from `from` on, or the field that leaves none: `until` when it ends the
+    /// schedule, else its rule (`cron`, `interval`).
+    pub fn first_run(&self, from: DateTime<Utc>) -> Result<DateTime<Utc>, &'static str> {
+        self.next(from).ok_or(match (&self.until, &self.rule) {
+            (Some(_), _) => "until",
+            (None, ScheduleRule::Interval(_)) => "interval",
+            (None, ScheduleRule::Cron(_)) => "cron",
+        })
     }
 
     /// `true` when `at` is a usable time: from 1970 (unix 0, as `enqueue_v1` takes it) up to

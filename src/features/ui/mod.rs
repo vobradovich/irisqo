@@ -251,9 +251,17 @@ async fn create_job_from_form(
     let form = JobForm::from_pairs(&body).with_limits(&state.options.worker);
     let outcome = match form.prepare(&state.options.worker, &state.targets, Utc::now()) {
         Err(errors) => Err(errors),
-        Ok(job) => create_job(&state, job).await.map_err(|err| {
-            error!("ui create_job error {:?}", err);
-            BTreeMap::from([("form", "it could not be stored, try again.".to_owned())])
+        Ok(job) => create_job(&state, job).await.map_err(|err| match err {
+            // what only the store can check: a schedule with no run before its `until`
+            Error::InvalidParams(param_errors) => {
+                let mut errors = BTreeMap::new();
+                form::add_field_errors(&mut errors, param_errors);
+                errors
+            }
+            err => {
+                error!("ui create_job error {:?}", err);
+                BTreeMap::from([("form", "it could not be stored, try again.".to_owned())])
+            }
         }),
     };
     let (status, form, trigger) = match outcome {

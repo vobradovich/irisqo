@@ -276,14 +276,8 @@ impl JobRequest {
             self.delay
                 .map(|secs| now + chrono::Duration::seconds(i64::from(secs)))
         });
+        // a schedule with no run is refused by its upsert: declared again as it is, it is not
         let schedule = self.schedule(&mut errors);
-        // a schedule runs at least once; a time of the past is now
-        if let Some(parameter) = schedule
-            .as_ref()
-            .and_then(|schedule| schedule.never_runs(at.map_or(now, |at| at.max(now))))
-        {
-            errors.add(parameter, "the schedule has no run before it ends");
-        }
         if self.key.as_deref().is_some_and(|key| !is_key(key)) {
             errors.add("key", KEY_RULE);
         }
@@ -785,11 +779,11 @@ mod tests {
     }
 
     #[test]
-    fn a_schedule_runs_at_least_once() {
-        let errors = declare(&format!(
+    fn the_request_leaves_a_schedule_with_no_run_before_until_to_its_upsert() {
+        let job = declare(&format!(
             r#"{{{META},"interval":3600,"until":"1970-01-01T00:00:01Z"}}"#
         ))
-        .expect_err("no run before until");
-        assert_eq!(schedule_parameters(&errors), ["until"]);
+        .expect("valid: the declaration is as it is declared again");
+        assert!(job.schedule.is_some());
     }
 }
