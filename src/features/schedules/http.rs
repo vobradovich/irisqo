@@ -34,11 +34,8 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// Declares a schedule: created with its first run, or changed (it keeps its id, the waiting run
-/// is cancelled and replaced by one with the new job and rule; a paused schedule is resumed).
-/// Returns `201` for a new schedule or `200` for an update, with the next run's identifiers
-/// in the body and headers.
-/// The same as `POST /api/v1/jobs` with the id as `key` and `cron` or `interval`.
+/// Creates or updates a schedule: an unchanged declaration changes nothing, a changed one keeps
+/// the pause. The same as `POST /api/v1/jobs` with the id as `key` (docs/json-v1.md).
 #[utoipa::path(
     put,
     path = "/api/v1/schedules/{id}",
@@ -48,7 +45,7 @@ pub fn routes(state: Arc<AppState>) -> Router {
     request_body = JobRequest,
     responses(
         (status = 201, description = "The first run of a new schedule", body = JobCreateRow),
-        (status = 200, description = "The next run of an updated schedule", body = JobCreateRow),
+        (status = 200, description = "The new run, or the last one when none was created", body = JobCreateRow),
         (status = 400, description = "Invalid fields (RFC 9457 problem with `errors`)", body = Problem, content_type = "application/problem+json"),
     )
 )]
@@ -71,13 +68,13 @@ pub(crate) async fn upsert(
             }
             Error::InvalidParams(errors)
         })?;
-    let (run, status) = create_job(&state, job).await?;
+    let (run, stored) = create_job(&state, job).await?;
     let mut headers = job_headers(&run);
     // the schedule is what was declared
     if let Ok(location) = HeaderValue::from_str(&format!("/api/v1/schedules/{schedule_id}")) {
         headers.insert("location", location);
     }
-    Ok((status, headers, Json(run)))
+    Ok((stored.status(), headers, Json(run)))
 }
 
 /// A page of the schedules, by id.
@@ -128,7 +125,7 @@ pub(crate) async fn get_by_id(
     Ok(Json(schedule).into_response())
 }
 
-/// Pauses the schedule and cancels its pending run.
+/// Pauses the schedule and cancels its pending run; a running job finishes.
 #[utoipa::path(
     post,
     path = "/api/v1/schedules/{id}/pause",
@@ -156,7 +153,7 @@ fn found_status(found: bool) -> StatusCode {
     }
 }
 
-/// Resumes the schedule: its next run is scheduled when none is pending.
+/// Resumes a paused or stopped schedule; a finished one stays finished.
 #[utoipa::path(
     post,
     path = "/api/v1/schedules/{id}/resume",

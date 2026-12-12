@@ -279,7 +279,7 @@ async fn retention_purges_old_data_only(pool: PgPool) -> anyhow::Result<()> {
     let response = common::create(&state, addr, &format!("http://{addr}/echo?_interval=60")).await;
     assert_eq!(response.status(), StatusCode::CREATED);
     common::enqueue_all_scheduled(&state).await;
-    sqlx::query("UPDATE schedules SET paused = true")
+    sqlx::query("UPDATE schedules SET until = now()")
         .execute(&pool)
         .await?;
     common::run_enqueued(&state).await;
@@ -2326,7 +2326,7 @@ async fn a_job_created_in_an_idle_flow_is_promoted_by_the_promoter(
             },
             ..irisqo::models::JobCreate::default()
         };
-        irisqo::handlers::http::create_job(&state, job).await?;
+        irisqo::handlers::http::create_job(&state, irisqo::models::NewJob::Job(job)).await?;
     }
     assert_eq!(flow_queue(&pool, "q").await, (0, 2));
     // the first takes the free place, the second waits for it

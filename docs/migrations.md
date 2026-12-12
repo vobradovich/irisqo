@@ -73,6 +73,38 @@ repeated.
 |---|---|---|---|
 | `0001_init` | 0.4.0 | the schema: the state tables, `jobs`, `history`, `schedules`, `flows`, `instances`, the functions | — |
 | `0002_jobs_scheduled_at` | next | adds `jobs.scheduled_at` (`Irisqo-Scheduled-At`); metadata only. The run each schedule has waiting is delivered without the header, the runs after it with | works; its schedule runs are delivered without the header |
+| `0003_schedule_declaration` | next | adds the declaration to `schedules` (`start_at`, `delay`, `meta`, `headers`, `body`) and `last_id`; fills them from the `next_id` job, deletes the schedules whose job is gone, finishes the ones whose `until` has passed or whose last run is done; see [Upgrading to the schedule declaration](#upgrading-to-the-schedule-declaration) | not compatible: see below |
+
+## Upgrading to the schedule declaration
+
+`0003_schedule_declaration` is a breaking change: an old instance does not keep the stored declaration (a schedule it
+changes keeps the old request in it), so old and new instances cannot run together. No rolling update.
+
+1. Stop every instance of the old version.
+2. Back up the database.
+3. Run the migrations (`irisqo migrations run`, or the first new instance).
+4. Start the new version.
+
+**Roll back** only by restoring the backup: on the new schema the old version cannot insert a schedule (`meta` is
+`NOT NULL`).
+
+**Existing schedules** (the details are in [sql.md](sql.md#migration-0003)):
+
+- The declaration is copied from the current run. A schedule whose run retention deleted is deleted; the next
+  declaration creates it again (`201`).
+- The `at` and `delay` they were declared with cannot be recovered, so the first declaration with either is a change:
+  the pause stays and the run is created again. A `delay` counts from that declaration (`next(now + delay)`); with an
+  `until` that leaves no run it is refused (`400`) and changes nothing: declare it without `delay`, or with a later
+  `until`.
+- A schedule whose `until` has passed, or whose last run is done, is finished; a pending last run is kept and finishes
+  it. A schedule whose run was cancelled is stopped: `resume` goes on.
+
+**The API changes**: an unchanged declaration changes nothing (it used to replace the run and lift the pause), a
+changed one keeps the pause, and a cancelled or deleted current run is continued only by `resume`.
+
+**Limitation**: a run retried by hand on a pause, which finished before the upgrade, did not move `next_at`. A `resume`
+after the upgrade, before that time, runs that slot once more. It needs a pause, a manual retry, the upgrade and an
+early `resume`, so it is rare; SQL cannot restore the time (a cron rule is evaluated in Rust).
 
 ## Privileges
 

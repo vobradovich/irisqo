@@ -169,6 +169,64 @@ async fn form_creates_the_job(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_schedule_form_sent_again_queues_no_job_and_says_so(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let body = "method=POST&url=https%3A%2F%2Fexample.com&repeat=interval&interval=60&when=now&retry=none&key=nightly";
+    let url = format!("http://{addr}/ui/jobs");
+    let (_, headers, html) = send(&state, Method::POST, &url, true, body).await;
+    assert!(headers.contains_key("hx-trigger"));
+    assert!(html.contains("queued, schedule"), "{html}");
+
+    let (status, headers, html) = send(&state, Method::POST, &url, true, body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("hx-trigger"), "no new job to list");
+    assert!(html.contains("declared, no job queued"), "{html}");
+    assert_eq!(common::count(&pool, "SELECT count(*) FROM jobs").await, 1);
+
+    // retention deleted the last run: no link to it
+    sqlx::query("DELETE FROM jobs").execute(&pool).await?;
+    let (_, _, html) = send(&state, Method::POST, &url, true, body).await;
+    assert!(html.contains("(deleted)"), "{html}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_job_form_sent_again_with_its_key_says_the_job_exists(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let body =
+        "method=POST&url=https%3A%2F%2Fexample.com&repeat=once&when=now&retry=none&key=order-1";
+    let url = format!("http://{addr}/ui/jobs");
+    send(&state, Method::POST, &url, true, body).await;
+    let (status, headers, html) = send(&state, Method::POST, &url, true, body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("hx-trigger"), "no new job to list");
+    assert!(html.contains("already exists with this key"), "{html}");
+
+    // the key of a run of a schedule: still a job sent again, not a declaration
+    let (_, _, _) = send(
+        &state,
+        Method::POST,
+        &url,
+        true,
+        "method=POST&url=https%3A%2F%2Fexample.com&repeat=interval&interval=60&when=now&retry=none&key=nightly",
+    )
+    .await;
+    let run_key: String = sqlx::query_scalar("SELECT key FROM jobs WHERE schedule_id = 'nightly'")
+        .fetch_one(&pool)
+        .await?;
+    let body = format!(
+        "method=POST&url=https%3A%2F%2Fexample.com&repeat=once&when=now&retry=none&key={run_key}"
+    );
+    let (_, _, html) = send(&state, Method::POST, &url, true, body.leak()).await;
+    assert!(html.contains("already exists with this key"), "{html}");
+    Ok(())
+}
+
 /// The store checks that a schedule has a run before its `until`; the form shows it by field.
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn a_schedule_form_with_no_run_left_shows_the_error_of_until(

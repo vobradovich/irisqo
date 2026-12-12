@@ -53,32 +53,52 @@ pub struct JobCreate {
     pub headers: Option<HashMap<String, String>>,
     pub body: Bytes,
     pub at: Option<DateTime<Utc>>,
-    pub schedule: Option<JobSchedule>,
     pub key: Option<String>,
 }
 
 impl JobCreate {
-    /// The rules every way to create a job shares: the timeout is capped by `--max-timeout`, a
-    /// time that has passed means now, the trace context is the one of this request unless the
-    /// job brings its own.
+    /// The rules every way to create a job shares: the meta is normalized, a time that has
+    /// passed means now.
     #[must_use]
     pub fn normalized(mut self, options: &WorkerOptions, now: DateTime<Utc>) -> Self {
-        self.meta.timeout = self.meta.timeout.map(|ms| ms.min(options.max_timeout));
-        if let Some(callback) = self.meta.callback.as_mut() {
-            callback.timeout = callback
-                .timeout
-                .and_then(|ms| std::num::NonZeroU32::new(ms.get().min(options.max_timeout)));
-        }
+        self.meta = self.meta.normalized(options);
         self.at = self.at.filter(|at| *at > now);
-        if self.meta.traceparent.is_none() {
-            (self.meta.traceparent, self.meta.tracestate) = crate::otel::current_trace_headers();
-        }
         self
     }
 
     /// The body as it is stored: none when it is empty.
     pub fn body_bytes(&self) -> Option<&[u8]> {
         (!self.body.is_empty()).then_some(self.body.as_ref())
+    }
+}
+
+/// What creating a job or declaring a schedule stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stored {
+    /// A new job or schedule (`201`, else `200`).
+    pub created: bool,
+    /// A new job was queued: none for an unchanged declaration or one changed while paused.
+    pub queued: bool,
+}
+
+impl Stored {
+    /// A new job, or a new schedule with its first run.
+    pub const NEW: Self = Self {
+        created: true,
+        queued: true,
+    };
+    /// The job of the key, or an unchanged schedule.
+    pub const EXISTING: Self = Self {
+        created: false,
+        queued: false,
+    };
+
+    pub fn status(self) -> hyper::StatusCode {
+        if self.created {
+            hyper::StatusCode::CREATED
+        } else {
+            hyper::StatusCode::OK
+        }
     }
 }
 
@@ -122,6 +142,83 @@ pub struct JobMeta {
     /// mode it is sent in, which says how its delivery is finished and signed.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub callback_as: Option<CallbackMode>,
+}
+
+impl JobMeta {
+    /// The timeout is capped by `--max-timeout`, the trace context is the one of this request
+    /// unless the job brings its own.
+    #[must_use]
+    pub fn normalized(mut self, options: &WorkerOptions) -> Self {
+        self.timeout = self.timeout.map(|ms| ms.min(options.max_timeout));
+        if let Some(callback) = self.callback.as_mut() {
+            callback.timeout = callback
+                .timeout
+                .and_then(|ms| std::num::NonZeroU32::new(ms.get().min(options.max_timeout)));
+        }
+        if self.traceparent.is_none() {
+            (self.traceparent, self.tracestate) = crate::otel::current_trace_headers();
+        }
+        self
+    }
+}
+
+/// The declaration of a schedule, stored and compared as declared (docs/sql.md).
+#[derive(Debug, Clone)]
+pub struct ScheduleCreate {
+    /// The id of the schedule; a new one when absent.
+    pub key: Option<String>,
+    pub schedule: JobSchedule,
+    /// `at` as declared, also after it has passed.
+    pub start_at: Option<DateTime<Utc>>,
+    /// `delay` as declared, in seconds.
+    pub delay: Option<i32>,
+    pub meta: JobMeta,
+    pub headers: Option<HashMap<String, String>>,
+    /// The body, none when it is empty, as `jobs.body`.
+    pub body: Option<Bytes>,
+}
+
+impl ScheduleCreate {
+    /// The time of the first run's rule from `now`: a run is always in the future, a start that
+    /// has passed counts as now.
+    pub fn start_from(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        match (self.start_at, self.delay) {
+            (Some(at), _) => at.max(now),
+            (None, Some(secs)) => now + chrono::Duration::seconds(i64::from(secs)),
+            (None, None) => now,
+        }
+    }
+}
+
+/// What a request makes: a job, or a schedule declared.
+#[derive(Debug, Clone)]
+pub enum NewJob {
+    Job(JobCreate),
+    Schedule(ScheduleCreate),
+}
+
+#[cfg(test)]
+impl NewJob {
+    pub fn into_job(self) -> Option<JobCreate> {
+        match self {
+            NewJob::Job(job) => Some(job),
+            NewJob::Schedule(_) => None,
+        }
+    }
+
+    pub fn into_meta(self) -> JobMeta {
+        match self {
+            NewJob::Job(job) => job.meta,
+            NewJob::Schedule(schedule) => schedule.meta,
+        }
+    }
+
+    pub fn into_schedule(self) -> Option<ScheduleCreate> {
+        match self {
+            NewJob::Schedule(schedule) => Some(schedule),
+            NewJob::Job(_) => None,
+        }
+    }
 }
 
 /// Serializes the meta of a job as the API shows it: the values of the callback headers meant

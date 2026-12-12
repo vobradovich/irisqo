@@ -30,12 +30,63 @@ pub struct ScheduleRowView {
     pub rule_hint: String,
     pub next: String,
     pub next_title: String,
-    /// The status class of the last run.
-    pub last_status: &'static str,
-    pub last_label: &'static str,
-    pub last_run_at: String,
-    pub last_id: Option<i64>,
-    pub active: bool,
+    /// The status class and the label of the last processed run.
+    pub run_status: &'static str,
+    pub run_label: &'static str,
+    pub run_at: String,
+    pub run_id: Option<i64>,
+    pub state: ScheduleState,
+}
+
+/// What a schedule does now, from the row alone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScheduleState {
+    Paused,
+    /// No time left (`next_at` is `NULL`); a resume does nothing.
+    Finished,
+    Active,
+    /// Time left but no run pending or running (it was cancelled or deleted, or the rule does not
+    /// parse); a resume goes on.
+    Stopped,
+}
+
+impl ScheduleState {
+    fn of(view: &ScheduleView) -> Self {
+        if view.paused {
+            Self::Paused
+        } else if view.next_at.is_none() {
+            Self::Finished
+        } else if view.pending {
+            Self::Active
+        } else {
+            Self::Stopped
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Paused => "Paused",
+            Self::Finished => "Finished",
+            Self::Active => "Active",
+            Self::Stopped => "Stopped",
+        }
+    }
+
+    /// The class of the label: green when active.
+    pub fn class(self) -> &'static str {
+        match self {
+            Self::Active => "state-active",
+            Self::Paused | Self::Finished | Self::Stopped => "muted",
+        }
+    }
+
+    pub fn can_pause(self) -> bool {
+        self == Self::Active
+    }
+
+    pub fn can_resume(self) -> bool {
+        matches!(self, Self::Paused | Self::Stopped)
+    }
 }
 
 fn rule_hint(rule: &str, tz: &str, until: Option<DateTime<Utc>>) -> String {
@@ -60,18 +111,25 @@ fn rule_hint(rule: &str, tz: &str, until: Option<DateTime<Utc>>) -> String {
 
 impl ScheduleRowView {
     fn new(view: &ScheduleView, now: DateTime<Utc>) -> Self {
-        let (method, url) = match view.meta.as_ref().map(|m| &m.sink) {
-            Some(JobSink::Http(http)) => (http.method.to_string(), http.url.to_string()),
-            Some(JobSink::Noop) | None => ("-".into(), "noop".into()),
+        let (method, url) = match &view.meta.sink {
+            JobSink::Http(http) => (http.method.to_string(), http.url.to_string()),
+            JobSink::Noop => ("-".into(), "noop".into()),
         };
+        let state = ScheduleState::of(view);
         let (next, next_title) = match (view.pending, view.next_at) {
             // overdue: how long ago it was due, until the scheduler picks it up
             (true, Some(at)) => (relative((at - now).num_seconds()), utc(at)),
             (true, None) => ("pending".into(), String::new()),
-            (false, _) if view.paused => ("-".into(), "paused".into()),
-            (false, _) => ("-".into(), "no next run".into()),
+            (false, _) => {
+                let title = match state {
+                    ScheduleState::Paused => "paused",
+                    ScheduleState::Stopped => "stopped: resume to run",
+                    ScheduleState::Finished | ScheduleState::Active => "no next run",
+                };
+                ("-".into(), title.into())
+            }
         };
-        let (last_status, last_label) = match view.last_status.clone().map(JobStatus::from) {
+        let (run_status, run_label) = match view.run_status.clone().map(JobStatus::from) {
             Some(status) => (status.as_str(), status.label()),
             None => (JobStatus::Cancelled.as_str(), "Not yet"),
         };
@@ -83,14 +141,14 @@ impl ScheduleRowView {
             rule_hint: rule_hint(&view.rule, &view.tz, view.until),
             next,
             next_title,
-            last_status,
-            last_label,
-            last_run_at: view
-                .last_run_at
+            run_status,
+            run_label,
+            run_at: view
+                .run_at
                 .map(|at| relative((at - now).num_seconds()))
                 .unwrap_or_default(),
-            last_id: view.last_id,
-            active: !view.paused,
+            run_id: view.run_id,
+            state,
         }
     }
 }

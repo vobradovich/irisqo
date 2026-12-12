@@ -1,0 +1,991 @@
+//! Schedule declarations, runs, pause and resume, retention and the migration `0003`.
+
+use std::{net::SocketAddr, sync::Arc};
+
+use chrono::{DateTime, Duration, Utc};
+use hyper::{Method, StatusCode};
+use irisqo::{
+    db,
+    models::JobWithAttempt,
+    services::{jobrunner, retentionservice::RetentionService},
+};
+use sqlx::PgPool;
+
+use crate::common;
+
+/// The state of a schedule that is not its declaration.
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+struct Row {
+    next_id: Option<i64>,
+    next_at: Option<DateTime<Utc>>,
+    last_id: Option<i64>,
+    paused: bool,
+}
+
+#[derive(Debug)]
+struct Declared {
+    status: StatusCode,
+    id: i64,
+    key: Option<String>,
+}
+
+struct Api {
+    state: Arc<irisqo::AppState>,
+    addr: SocketAddr,
+    pool: PgPool,
+}
+
+impl Api {
+    async fn new(pool: PgPool) -> Self {
+        let state = common::state(pool.clone());
+        let addr = common::spawn_app(&state).await;
+        Self { state, addr, pool }
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        json: &str,
+    ) -> hyper::Response<hyper::body::Incoming> {
+        let uri = format!("http://{}/api/v1/{path}", self.addr);
+        let headers = [("content-type", "application/json")];
+        common::send(&self.state, method, &uri, &headers, json).await
+    }
+
+    async fn post(&self, path: &str) -> StatusCode {
+        self.call(Method::POST, path, "").await.status()
+    }
+
+    async fn declare(&self, schedule_id: &str, json: &str) -> Declared {
+        let response = self
+            .call(Method::PUT, &format!("schedules/{schedule_id}"), json)
+            .await;
+        Declared {
+            status: response.status(),
+            id: common::header(&response, "irisqo-job-id")
+                .and_then(|id| id.parse().ok())
+                .unwrap_or_default(),
+            key: common::header(&response, "irisqo-job-key"),
+        }
+    }
+
+    async fn row(&self, schedule_id: &str) -> Row {
+        sqlx::query_as(
+            "SELECT next_id, next_at, last_id, paused FROM schedules WHERE schedule_id = $1",
+        )
+        .bind(schedule_id)
+        .fetch_one(&self.pool)
+        .await
+        .expect("the schedule")
+    }
+
+    async fn runs(&self, schedule_id: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM jobs WHERE schedule_id = $1")
+            .bind(schedule_id)
+            .fetch_one(&self.pool)
+            .await
+            .expect("count")
+    }
+
+    /// Takes the run `next_id` of the schedule to the workers, as the scheduler does when its time
+    /// comes, and claims it: it is running.
+    async fn start(&self, schedule_id: &str) -> Vec<JobWithAttempt> {
+        sqlx::query(
+            "UPDATE scheduled SET at = to_timestamp(1)
+            WHERE id = (SELECT next_id FROM schedules WHERE schedule_id = $1)",
+        )
+        .bind(schedule_id)
+        .execute(&self.pool)
+        .await
+        .expect("make the run due");
+        db::jobqueue::enqueue_scheduled(&self.pool, &self.state.instance_id, 10_000)
+            .await
+            .expect("enqueue_scheduled");
+        common::fetch(&self.state, 1000).await
+    }
+
+    async fn finish(&self, jobs: Vec<JobWithAttempt>) {
+        for job in jobs {
+            jobrunner::job_run(&self.state, job).await;
+        }
+    }
+
+    /// The run `next_id` of the schedule runs and completes.
+    async fn complete(&self, schedule_id: &str) {
+        let jobs = self.start(schedule_id).await;
+        assert_eq!(jobs.len(), 1);
+        self.finish(jobs).await;
+    }
+
+    /// Declares the schedule again as it is: `200` with its last run, and nothing changed.
+    async fn assert_same(&self, schedule_id: &str, json: &str) -> Declared {
+        let before = (self.row(schedule_id).await, self.runs(schedule_id).await);
+        let declared = self.declare(schedule_id, json).await;
+        assert_eq!(declared.status, StatusCode::OK, "{schedule_id}");
+        assert_eq!(Some(declared.id), before.0.last_id, "{schedule_id}");
+        let after = (self.row(schedule_id).await, self.runs(schedule_id).await);
+        assert_eq!(before, after, "{schedule_id}");
+        declared
+    }
+}
+
+fn interval(extra: &str) -> String {
+    format!(r#"{{"url":"noop://x","interval":3600{extra}}}"#)
+}
+
+/// The next full hour: the time of the first run of an interval of an hour.
+fn next_hour() -> i64 {
+    (Utc::now().timestamp() / 3600 + 1) * 3600
+}
+
+fn time(secs: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(secs, 0).expect("a time")
+}
+
+const YEAR_2100: i64 = 4_102_444_800;
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn the_same_declaration_changes_nothing_whatever_the_schedule_is_doing(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool).await;
+    // two runs at most: the first is within the hour, the second an hour after it
+    let json = interval(&format!(r#","until":{}"#, Utc::now().timestamp() + 7200));
+
+    assert_eq!(
+        api.declare("waiting", &json).await.status,
+        StatusCode::CREATED
+    );
+    api.assert_same("waiting", &json).await;
+
+    api.declare("running", &json).await;
+    let jobs = api.start("running").await;
+    api.assert_same("running", &json).await;
+    api.finish(jobs).await;
+    // the run that went on is the last one now
+    api.assert_same("running", &json).await;
+
+    api.declare("paused", &json).await;
+    assert_eq!(
+        api.post("schedules/paused/pause").await,
+        StatusCode::NO_CONTENT
+    );
+    api.assert_same("paused", &json).await;
+    assert!(api.row("paused").await.paused);
+
+    // both of its runs are done, and the second left no time before `until`
+    api.declare("ended", &json).await;
+    api.complete("ended").await;
+    api.complete("ended").await;
+    assert_eq!(api.row("ended").await.next_at, None);
+    api.assert_same("ended", &json).await;
+
+    let cancelled = api.declare("cancelled", &json).await;
+    assert_eq!(
+        api.post(&format!("jobs/{}/cancel", cancelled.id)).await,
+        StatusCode::NO_CONTENT
+    );
+    api.assert_same("cancelled", &json).await;
+
+    let deleted = api.declare("deleted", &json).await;
+    let response = api
+        .call(Method::DELETE, &format!("jobs/{}", deleted.id), "")
+        .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let again = api.assert_same("deleted", &json).await;
+    assert_eq!(again.key, None, "the job is gone, so is its key");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn each_field_of_the_declaration_alone_changes_the_schedule(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let base = r#"{"url":"noop://x","cron":"0 9 * * *"}"#;
+    let variants = [
+        ("rule", r#"{"url":"noop://x","cron":"0 10 * * *"}"#),
+        (
+            "tz",
+            r#"{"url":"noop://x","cron":"0 9 * * *","tz":"Europe/Berlin"}"#,
+        ),
+        (
+            "until",
+            r#"{"url":"noop://x","cron":"0 9 * * *","until":4102444800}"#,
+        ),
+        (
+            "start_at",
+            r#"{"url":"noop://x","cron":"0 9 * * *","at":4102444800}"#,
+        ),
+        (
+            "delay",
+            r#"{"url":"noop://x","cron":"0 9 * * *","delay":600}"#,
+        ),
+        (
+            "url",
+            r#"{"url":"http://localhost:1/x","cron":"0 9 * * *"}"#,
+        ),
+        (
+            "meta",
+            r#"{"url":"noop://x","cron":"0 9 * * *","timeout":1234}"#,
+        ),
+        (
+            "headers",
+            r#"{"url":"noop://x","cron":"0 9 * * *","headers":{"x-a":"1"}}"#,
+        ),
+        (
+            "body",
+            r#"{"url":"noop://x","cron":"0 9 * * *","body":"payload"}"#,
+        ),
+    ];
+    for (field, json) in variants {
+        let id = format!("changed-{field}");
+        let first = api.declare(&id, base).await;
+        assert_eq!(first.status, StatusCode::CREATED, "{field}");
+        let changed = api.declare(&id, json).await;
+        assert_eq!(changed.status, StatusCode::OK, "{field}");
+        assert_ne!(changed.id, first.id, "{field}: a new run");
+        assert_eq!(
+            common::processed_status(&pool, first.id).await.as_deref(),
+            Some("cancelled"),
+            "{field}: the old run is taken back"
+        );
+        assert_eq!(api.row(&id).await.next_id, Some(changed.id), "{field}");
+        api.assert_same(&id, json).await;
+    }
+
+    // the trace context of the declaration is not part of it
+    let traced = "{\"traceparent\": \"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01\", \"tracestate\": \"a=b\"}";
+    sqlx::query("UPDATE schedules SET meta = meta || $1::jsonb WHERE schedule_id = 'changed-rule'")
+        .bind(traced)
+        .execute(&pool)
+        .await?;
+    api.assert_same("changed-rule", variants[0].1).await;
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT meta FROM schedules WHERE schedule_id = 'changed-rule'")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        stored["tracestate"], "a=b",
+        "the declaration is not rewritten"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_start_in_the_past_declared_twice_is_the_same_and_without_it_a_change(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool).await;
+    let past = interval(r#","at":1000000000"#);
+    assert_eq!(api.declare("s", &past).await.status, StatusCode::CREATED);
+    api.assert_same("s", &past).await;
+    let without = api.declare("s", &interval("")).await;
+    assert_eq!(without.status, StatusCode::OK);
+    assert_eq!(api.row("s").await.last_id, Some(without.id), "a new run");
+    assert_eq!(api.runs("s").await, 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_delay_declared_again_later_is_the_same(pool: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(pool).await;
+    let json = r#"{"url":"noop://x","interval":1,"delay":3}"#;
+    assert_eq!(api.declare("s", json).await.status, StatusCode::CREATED);
+    // the first run is at least 3 s from the first declaration, and `until` is just after it
+    let until = Utc::now().timestamp() + 5;
+    let ending = format!(r#"{{"url":"noop://x","interval":1,"delay":3,"until":{until}}}"#);
+    assert_eq!(api.declare("t", &ending).await.status, StatusCode::CREATED);
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    api.assert_same("s", json).await;
+    api.assert_same("t", &ending).await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_delay_over_the_limit_is_refused(pool: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(pool).await;
+    let response = api
+        .call(
+            Method::PUT,
+            "schedules/s",
+            r#"{"url":"noop://x","interval":60,"delay":1000000000}"#,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_declaration_with_no_run_before_until_is_refused_and_changes_nothing(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool).await;
+    let json = interval("");
+    api.declare("s", &json).await;
+    let before = (api.row("s").await, api.runs("s").await);
+    let none = interval(r#","until":1"#);
+    assert_eq!(
+        api.declare("s", &none).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        api.declare("new", &none).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(before, (api.row("s").await, api.runs("s").await));
+    // the declaration written before the refusal is rolled back
+    api.assert_same("s", &json).await;
+    let created = common::count(
+        &api.pool,
+        "SELECT count(*) FROM schedules WHERE schedule_id = 'new'",
+    )
+    .await;
+    assert_eq!(created, 0, "the schedule that was refused is not there");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_changed_declaration_of_a_paused_schedule_leaves_it_paused_with_no_run(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let old = api.declare("s", &interval("")).await;
+    api.post("schedules/s/pause").await;
+
+    let changed = interval(&format!(r#","at":{YEAR_2100},"timeout":4321"#));
+    let declared = api.declare("s", &changed).await;
+    assert_eq!(declared.status, StatusCode::OK);
+    assert_eq!(declared.id, old.id, "the last run, no new one");
+    assert_eq!(
+        api.row("s").await,
+        Row {
+            next_id: None,
+            next_at: Some(time(YEAR_2100 + 3600)),
+            last_id: Some(old.id),
+            paused: true,
+        }
+    );
+    assert_eq!(api.runs("s").await, 1);
+    api.assert_same("s", &changed).await;
+
+    // the old run, retried by hand, is not a slot of the new declaration
+    let before = api.row("s").await;
+    assert_eq!(
+        api.post(&format!("jobs/{}/retry", old.id)).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(common::run_enqueued(&api.state).await, 1);
+    assert_eq!(api.row("s").await, before);
+    assert_eq!(api.runs("s").await, 1);
+
+    // resumed, it runs at the time of the new declaration with its request
+    assert_eq!(api.post("schedules/s/resume").await, StatusCode::NO_CONTENT);
+    let row = api.row("s").await;
+    assert!(!row.paused);
+    assert_eq!(row.next_at, Some(time(YEAR_2100 + 3600)));
+    let (at, timeout): (DateTime<Utc>, i64) = sqlx::query_as(
+        "SELECT sc.at, (j.meta->>'timeout')::bigint FROM scheduled AS sc
+        JOIN jobs AS j ON j.id = sc.id WHERE sc.id = $1",
+    )
+    .bind(row.next_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((at, timeout), (time(YEAR_2100 + 3600), 4321));
+    Ok(())
+}
+
+/// One declaration of the schedule `id`, its run retried by hand on a pause and completed, then
+/// the schedule resumed and declared as it was: a time runs once.
+async fn pause_retry_resume_declare(api: &Api, id: &str, json: &str) -> (Declared, Row) {
+    let run = api.declare(id, json).await;
+    assert_eq!(run.status, StatusCode::CREATED);
+    assert_eq!(
+        api.post(&format!("schedules/{id}/pause")).await,
+        StatusCode::NO_CONTENT
+    );
+    let retry = format!("jobs/{}/retry", run.id);
+    assert_eq!(api.post(&retry).await, StatusCode::NO_CONTENT);
+    assert_eq!(common::run_enqueued(&api.state).await, 1);
+    assert_eq!(
+        common::processed_status(&api.pool, run.id).await.as_deref(),
+        Some("completed")
+    );
+    let after = api.row(id).await;
+    assert_eq!(after.next_id, None, "a slot is counted once");
+    // a second retry of the same run does not move the time on
+    assert_eq!(api.post(&retry).await, StatusCode::NO_CONTENT);
+    assert_eq!(common::run_enqueued(&api.state).await, 1);
+    assert_eq!(api.row(id).await, after);
+
+    assert_eq!(
+        api.post(&format!("schedules/{id}/resume")).await,
+        StatusCode::NO_CONTENT
+    );
+    let resumed = api.row(id).await;
+    api.assert_same(id, json).await;
+    assert_eq!(api.row(id).await, resumed);
+    (run, resumed)
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_slot_retried_on_a_pause_is_delivered_once_of_a_regular_interval(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let slot = next_hour();
+    let (run, row) = pause_retry_resume_declare(&api, "s", &interval("")).await;
+    assert_eq!(row.next_at, Some(time(slot + 3600)));
+    assert_ne!(row.next_id, Some(run.id));
+    let at: Vec<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT scheduled_at FROM jobs WHERE schedule_id = 's' ORDER BY id")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(at, [time(slot), time(slot + 3600)], "one run for each slot");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_slot_retried_on_a_pause_is_delivered_once_of_a_future_start(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let json = interval(&format!(r#","at":{YEAR_2100}"#));
+    let (_, row) = pause_retry_resume_declare(&api, "s", &json).await;
+    assert_eq!(row.next_at, Some(time(YEAR_2100 + 7200)));
+    let at: Vec<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT scheduled_at FROM jobs WHERE schedule_id = 's' ORDER BY id")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(at, [time(YEAR_2100 + 3600), time(YEAR_2100 + 7200)]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn the_last_slot_run_early_on_a_pause_leaves_nothing_to_resume(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool).await;
+    // the first run is the last one: its time is `until`
+    let json = interval(&format!(r#","until":{}"#, next_hour()));
+    let (run, row) = pause_retry_resume_declare(&api, "s", &json).await;
+    assert_eq!(
+        row,
+        Row {
+            next_id: None,
+            next_at: None,
+            last_id: Some(run.id),
+            paused: false,
+        }
+    );
+    assert_eq!(api.runs("s").await, 1);
+    assert_eq!(api.post("schedules/s/resume").await, StatusCode::NO_CONTENT);
+    assert_eq!(api.row("s").await, row);
+    assert_eq!(api.runs("s").await, 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn cancelling_or_deleting_the_current_run_stops_the_schedule_until_a_resume(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool).await;
+    let json = interval("");
+    for (id, delete) in [("cancelled", false), ("deleted", true)] {
+        let run = api.declare(id, &json).await;
+        let before = api.row(id).await;
+        let status = if delete {
+            api.call(Method::DELETE, &format!("jobs/{}", run.id), "")
+                .await
+                .status()
+        } else {
+            api.post(&format!("jobs/{}/cancel", run.id)).await
+        };
+        assert_eq!(status, StatusCode::NO_CONTENT, "{id}");
+        assert_eq!(api.row(id).await, before, "{id}: the schedule is as it was");
+
+        api.assert_same(id, &json).await;
+        assert_eq!(
+            common::count(&api.pool, "SELECT count(*) FROM scheduled").await,
+            0
+        );
+
+        // resumed, with no pause: the run is made at its time
+        assert_eq!(
+            api.post(&format!("schedules/{id}/resume")).await,
+            StatusCode::NO_CONTENT
+        );
+        let after = api.row(id).await;
+        assert_ne!(after.next_id, before.next_id, "{id}");
+        assert_eq!(after.next_id, after.last_id, "{id}");
+        assert_eq!(
+            after.next_at, before.next_at,
+            "{id}: its time is still ahead"
+        );
+        assert_eq!(
+            common::count(&api.pool, "SELECT count(*) FROM scheduled").await,
+            1,
+            "{id}"
+        );
+        assert_eq!(
+            api.post(&format!("schedules/{id}/resume")).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(api.row(id).await, after, "{id}");
+        sqlx::query("DELETE FROM scheduled")
+            .execute(&api.pool)
+            .await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_pause_longer_than_the_retention_keeps_the_schedule_and_resume_makes_a_run(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let json = interval("");
+    let old = api.declare("s", &json).await;
+    api.post("schedules/s/pause").await;
+    sqlx::query("UPDATE processed SET at = now() - interval '400 days'")
+        .execute(&pool)
+        .await?;
+    RetentionService::new(Arc::clone(&api.state)).purge().await;
+    assert_eq!(api.runs("s").await, 0, "the job is gone");
+    assert_eq!(
+        common::count(&pool, "SELECT count(*) FROM schedules").await,
+        1
+    );
+
+    let same = api.assert_same("s", &json).await;
+    assert_eq!((same.id, same.key), (old.id, None));
+    assert_eq!(api.post("schedules/s/resume").await, StatusCode::NO_CONTENT);
+    let row = api.row("s").await;
+    assert_ne!(row.next_id, Some(old.id));
+    assert_eq!(row.next_id, row.last_id);
+    assert_eq!(api.runs("s").await, 1, "a run from the declaration");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn retention_deletes_only_a_schedule_that_has_ended_unpaused_without_jobs(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let insert = "INSERT INTO schedules(schedule_id, rule, meta, next_id, next_at, paused)
+        VALUES ($1, '60', '{\"sink\": \"noop\"}', $2, $3, $4)";
+    let later = Utc::now() + Duration::hours(1);
+    for (id, next_id, next_at, paused) in [
+        ("ended", None, None, false),
+        ("ended-paused", None, None, true),
+        ("paused", None, Some(later), true),
+        ("stopped", None, Some(later), false),
+        ("lost-job", Some(999_999_i64), Some(later), false),
+    ] {
+        sqlx::query(insert)
+            .bind(id)
+            .bind(next_id)
+            .bind(next_at)
+            .bind(paused)
+            .execute(&pool)
+            .await?;
+    }
+    // a finished schedule with a job left
+    sqlx::query(
+        "INSERT INTO schedules(schedule_id, rule, meta) VALUES ('ended-with-job', '60', '{}')",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query("INSERT INTO jobs(meta, schedule_id) VALUES ('{}', 'ended-with-job')")
+        .execute(&pool)
+        .await?;
+
+    assert_eq!(db::retention::purge_schedules(&pool).await?, 1);
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT schedule_id FROM schedules ORDER BY schedule_id")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(
+        left,
+        [
+            "ended-paused",
+            "ended-with-job",
+            "lost-job",
+            "paused",
+            "stopped"
+        ]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn retention_leaves_a_schedule_that_a_declaration_in_flight_gives_a_time(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO schedules(schedule_id, rule, meta) VALUES ('s', '60', '{}')")
+        .execute(&pool)
+        .await?;
+    // a declaration that has the row, and has not committed
+    let mut declaration = pool.begin().await?;
+    sqlx::query("UPDATE schedules SET next_at = now() + interval '1 hour'")
+        .execute(&mut *declaration)
+        .await?;
+    let purge = tokio::spawn({
+        let pool = pool.clone();
+        async move { db::retention::purge_schedules(&pool).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    declaration.commit().await?;
+    assert_eq!(
+        purge.await??,
+        0,
+        "the row is looked at again, with its time"
+    );
+    assert_eq!(
+        common::count(&pool, "SELECT count(*) FROM schedules").await,
+        1
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_schedule_paused_past_its_until_ends_on_resume_and_retention_deletes_it(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    api.declare("s", &interval("")).await;
+    api.post("schedules/s/pause").await;
+    // the time passes: its slot and its end are behind
+    sqlx::query(
+        "UPDATE schedules SET next_at = now() - interval '2 hours', until = now() - interval '1 hour'",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(api.post("schedules/s/resume").await, StatusCode::NO_CONTENT);
+    let row = api.row("s").await;
+    assert_eq!((row.next_id, row.next_at, row.paused), (None, None, false));
+    assert_eq!(api.runs("s").await, 1, "no run was made");
+
+    sqlx::query("DELETE FROM jobs").execute(&pool).await?;
+    assert_eq!(db::retention::purge_schedules(&pool).await?, 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn the_ui_shows_what_a_schedule_is_doing_and_its_button(pool: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let json = interval(&format!(r#","until":{}"#, next_hour()));
+    for id in ["active", "finished", "stopped"] {
+        api.declare(id, &json).await;
+    }
+    api.declare(
+        "paused",
+        &json.replace("noop://x", "http://localhost:1/hook"),
+    )
+    .await;
+    api.post("schedules/paused/pause").await;
+    api.complete("finished").await;
+    let run = api.row("stopped").await.next_id.expect("a run");
+    assert_eq!(
+        api.post(&format!("jobs/{run}/cancel")).await,
+        StatusCode::NO_CONTENT
+    );
+    // a job that retention deleted is shown by the declaration
+    sqlx::query("UPDATE jobs SET meta = '{\"sink\": \"noop\"}' WHERE schedule_id = 'active'")
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM jobs WHERE schedule_id = 'paused'")
+        .execute(&pool)
+        .await?;
+
+    let uri = format!("http://{}/ui/schedules", api.addr);
+    let (status, _, html) = crate::ui::send(&api.state, Method::GET, &uri, false, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let row = |id: &str| {
+        let from = html.find(&format!("title=\"{id}\"")).expect(id);
+        let rest = &html[from..];
+        &rest[..rest.find("</tr>").expect("the end of the row")]
+    };
+    assert!(
+        row("paused").contains("http://localhost:1/hook"),
+        "the declaration shows the request of a job that is gone"
+    );
+    for (id, label, pause, resume) in [
+        ("active", "Active", true, false),
+        ("paused", "Paused", false, true),
+        ("finished", "Finished", false, false),
+        ("stopped", "Stopped", false, true),
+    ] {
+        let html = row(id);
+        assert!(html.contains(&format!(">{label}</span>")), "{id}: {html}");
+        for (action, shown) in [("pause", pause), ("resume", resume)] {
+            let form = format!("action=\"/ui/schedules/{id}/{action}\"");
+            assert_eq!(html.contains(&form), shown, "{id} {action}: {html}");
+        }
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_rule_that_does_not_parse_stops_the_schedule_and_keeps_the_result_of_the_run(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let run = api.declare("s", &interval("")).await;
+    sqlx::query("UPDATE schedules SET rule = 'not a rule'")
+        .execute(&pool)
+        .await?;
+    api.complete("s").await;
+    assert_eq!(
+        common::processed_status(&pool, run.id).await.as_deref(),
+        Some("completed")
+    );
+    assert_eq!(
+        common::count(&pool, "SELECT count(*) FROM claimed").await,
+        0
+    );
+    let row = api.row("s").await;
+    assert_eq!(row.next_id, None);
+    assert!(
+        row.next_at.is_some() && !row.paused,
+        "stopped: not paused, not ended"
+    );
+    assert_eq!(api.runs("s").await, 1);
+
+    // a resume cannot say when: a server error that changes nothing
+    let before = api.row("s").await;
+    assert_eq!(
+        api.post("schedules/s/resume").await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(api.row("s").await, before);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn the_run_after_a_changed_declaration_has_its_request_and_a_retried_run_its_own(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let timeout = |id: i64| {
+        sqlx::query_scalar::<_, i64>("SELECT (meta->>'timeout')::bigint FROM jobs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+    };
+    let old = interval(r#","timeout":111"#);
+    let new = interval(r#","timeout":222"#);
+    api.declare("s", &old).await;
+    api.complete("s").await;
+    let second = api.row("s").await.next_id.expect("the second run");
+    assert_eq!(timeout(second).await?, 111);
+
+    // the second run is taken back by the new declaration, and retried by hand
+    let third = api.declare("s", &new).await;
+    assert_eq!(timeout(third.id).await?, 222);
+    assert_eq!(
+        api.post(&format!("jobs/{second}/retry")).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(common::run_enqueued(&api.state).await, 1);
+    assert_eq!(timeout(second).await?, 111, "a job is not changed");
+    assert_eq!(api.row("s").await.next_id, Some(third.id));
+
+    // the third run goes on with the new request
+    api.complete("s").await;
+    let fourth = api.row("s").await.next_id.expect("the fourth run");
+    assert_ne!(fourth, third.id);
+    assert_eq!(timeout(fourth).await?, 222);
+    Ok(())
+}
+
+/// The schedule as `0002` left it, and then `0003`.
+#[sqlx::test(migrations = false)]
+async fn the_migration_copies_the_declaration_and_ends_a_schedule_whose_last_run_is_done(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./sql/migrations");
+    let migration = |version| MIGRATOR.migrations.iter().find(|m| m.version == version);
+    for version in [1, 2] {
+        let sql = &migration(version).expect("migration").sql;
+        sqlx::raw_sql(sql.as_str()).execute(&pool).await?;
+    }
+    let latest = migration(3).expect("0003");
+    let past = "now() - interval '1 day'";
+    let live = old_schedule(&pool, "live", "NULL", "scheduled").await?;
+    old_schedule(&pool, "ended", past, "processed").await?;
+    // before `0003` a finished schedule still had its last run as `next_id`
+    let later = "now() + interval '30 seconds'";
+    old_schedule(&pool, "done", later, "processed").await?;
+    old_schedule(&pool, "cancelled", later, "cancelled").await?;
+    old_schedule(&pool, "paused", later, "processed").await?;
+    sqlx::query("UPDATE schedules SET paused = true WHERE schedule_id = 'paused'")
+        .execute(&pool)
+        .await?;
+    let last = old_schedule(&pool, "last", past, "scheduled").await?;
+    let others = ["enqueued", "waiting", "claimed"];
+    for kind in others {
+        old_schedule(&pool, kind, past, kind).await?;
+    }
+    // a schedule whose job retention deleted
+    sqlx::query("INSERT INTO schedules(schedule_id, rule, next_id) VALUES ('lost', '60', 424242)")
+        .execute(&pool)
+        .await?;
+
+    sqlx::raw_sql(latest.sql.as_str()).execute(&pool).await?;
+
+    let ids: Vec<String> = sqlx::query_scalar("SELECT schedule_id FROM schedules ORDER BY 1")
+        .fetch_all(&pool)
+        .await?;
+    assert_eq!(
+        ids,
+        [
+            "cancelled",
+            "claimed",
+            "done",
+            "ended",
+            "enqueued",
+            "last",
+            "live",
+            "paused",
+            "waiting"
+        ],
+        "the one with no job is deleted"
+    );
+    for kind in others {
+        let next_id: Option<i64> =
+            sqlx::query_scalar("SELECT next_id FROM schedules WHERE schedule_id = $1")
+                .bind(kind)
+                .fetch_one(&pool)
+                .await?;
+        assert!(next_id.is_some(), "{kind}: its last run is not done");
+    }
+    type Declaration = (
+        Option<i64>,
+        Option<i64>,
+        serde_json::Value,
+        serde_json::Value,
+        Vec<u8>,
+        Option<DateTime<Utc>>,
+        Option<i32>,
+    );
+    let declaration: Declaration = sqlx::query_as(
+        "SELECT next_id, last_id, meta, headers, body, start_at, delay FROM schedules
+        WHERE schedule_id = 'live'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(declaration.0, Some(live));
+    assert_eq!(declaration.1, Some(live));
+    assert_eq!(declaration.2["timeout"], 1500);
+    assert_eq!(declaration.3["x-a"], "1");
+    assert_eq!(declaration.4, b"body");
+    assert_eq!((declaration.5, declaration.6), (None, None));
+
+    let state = |id: &'static str| {
+        sqlx::query_as::<_, (Option<i64>, Option<DateTime<Utc>>)>(
+            "SELECT next_id, next_at FROM schedules WHERE schedule_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+    };
+    let (next_id, next_at) = state("ended").await?;
+    assert_eq!(
+        (next_id, next_at),
+        (None, None),
+        "ended by until, its run is done"
+    );
+    let (next_id, next_at) = state("done").await?;
+    assert_eq!(
+        (next_id, next_at),
+        (None, None),
+        "ended by its last run, done"
+    );
+    for id in ["cancelled", "paused"] {
+        let (next_id, next_at) = state(id).await?;
+        assert!(
+            next_id.is_some() && next_at.is_some(),
+            "{id}: stopped, a resume makes its run"
+        );
+    }
+    let (next_id, next_at) = state("last").await?;
+    assert_eq!(next_id, Some(last), "its last run is still waiting");
+    assert!(next_at.is_some());
+
+    // the last run, done, closes the schedule itself
+    let app = common::state(pool.clone());
+    common::enqueue_all_scheduled(&app).await;
+    // the two scheduled runs, the enqueued one, the waiting one the claim promotes
+    assert_eq!(common::run_enqueued(&app).await, 4);
+    assert_eq!(state("last").await?, (None, None));
+    assert_ne!(
+        state("live").await?.0,
+        Some(live),
+        "a schedule with time goes on"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_schedule_row_has_its_last_run(pool: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(pool).await;
+    let run = api.declare("s", &interval("")).await;
+    let response = api.call(Method::GET, "schedules/s", "").await;
+    let body: serde_json::Value = serde_json::from_str(&common::text(response).await)?;
+    assert_eq!(body["last_id"], run.id);
+    api.complete("s").await;
+    let response = api.call(Method::GET, "schedules/s", "").await;
+    let body: serde_json::Value = serde_json::from_str(&common::text(response).await)?;
+    assert_eq!(body["last_id"], body["next_id"]);
+    assert_ne!(body["last_id"], run.id);
+    Ok(())
+}
+
+/// A schedule of `0002`: its run is the next one, `job` says where it is, `until` is SQL.
+async fn old_schedule(pool: &PgPool, id: &str, until: &str, job: &str) -> anyhow::Result<i64> {
+    let job_id: i64 = sqlx::query_scalar(
+        "INSERT INTO jobs(meta, headers, body, key) VALUES
+        ('{\"sink\": \"noop\", \"timeout\": 1500}', '{\"x-a\": \"1\"}', 'body', $1)
+        RETURNING id",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO schedules(schedule_id, rule, next_id, next_at, until)
+        VALUES ($1, '60', $2, now() + interval '1 minute', {until})"
+    )))
+    .bind(id)
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE jobs SET schedule_id = $1 WHERE id = $2")
+        .bind(id)
+        .bind(job_id)
+        .execute(pool)
+        .await?;
+    if let Some(status) = match job {
+        "processed" => Some("completed"),
+        "cancelled" => Some("cancelled"),
+        _ => None,
+    } {
+        sqlx::query(
+            "INSERT INTO processed(id, attempt, instance_id, status) VALUES ($1, 0, 'i', $2)",
+        )
+        .bind(job_id)
+        .bind(status)
+        .execute(pool)
+        .await?;
+    } else {
+        let sql = match job {
+            "enqueued" => "INSERT INTO enqueued(id) VALUES ($1)",
+            "waiting" => "INSERT INTO waiting(id, flow_key) VALUES ($1, 'q')",
+            "claimed" => {
+                "INSERT INTO claimed(id, attempt, instance_id, until)
+                VALUES ($1, 0, 'i', now() + interval '1 hour')"
+            }
+            _ => "INSERT INTO scheduled(id, at) VALUES ($1, now() + interval '1 minute')",
+        };
+        sqlx::query(sql).bind(job_id).execute(pool).await?;
+    }
+    Ok(job_id)
+}

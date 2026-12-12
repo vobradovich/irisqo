@@ -1,6 +1,9 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+use super::JobSchedule;
+use crate::models::ParamError;
+
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, utoipa::ToSchema)]
 pub struct ScheduleRow {
     pub schedule_id: String,
@@ -10,5 +13,14 @@ pub struct ScheduleRow {
     pub until: Option<DateTime<Utc>>,
     pub next_id: Option<i64>,
     pub next_at: Option<DateTime<Utc>>,
+    /// The last run created, also after its job was deleted.
+    pub last_id: Option<i64>,
     pub paused: bool,
+}
+
+impl ScheduleRow {
+    /// The rule of the schedule, parsed from its columns.
+    pub fn schedule(&self) -> Result<JobSchedule, ParamError> {
+        JobSchedule::from_row(&self.rule, &self.tz, self.until)
+    }
 }

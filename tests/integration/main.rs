@@ -16,6 +16,7 @@ mod limits;
 mod otel;
 mod reliability;
 mod roles;
+mod schedules;
 mod security;
 mod smoke;
 mod telemetry;

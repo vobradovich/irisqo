@@ -1,24 +1,18 @@
-use crate::features;
 use crate::features::callbacks::JobOutcome;
 use crate::features::results::{self, JobResult};
 use crate::models::{CLAIM_LEASE, Error, JobCreateRow, JobEntry, JobMeta, JobWithAttempt};
-use crate::models::{JobCreate, JobRow};
+use crate::models::{JobCreate, JobRow, Stored};
 use crate::otel::metrics::metrics;
 use chrono::{DateTime, Utc};
 use opentelemetry::KeyValue;
 use sqlx::{FromRow, Pool, Postgres, Row, types::Json};
 
-/// Creates a job or declares a schedule, returning the row and whether the resource is new.
+/// Creates a job, or returns the existing one with the same key.
 pub async fn create(
     pool: &Pool<Postgres>,
-    mut job: JobCreate,
+    job: JobCreate,
     instance_id: &str,
-) -> Result<(JobCreateRow, bool), Error> {
-    if job.schedule.is_some() {
-        // as `PUT /schedules/{id}`: the key is the schedule id, a new ULID when absent
-        job.key.get_or_insert_with(crate::models::new_ulid);
-        return features::schedules::db::upsert(pool, job, instance_id).await;
-    }
+) -> Result<(JobCreateRow, Stored), Error> {
     let key = job.key.clone();
     let res = if let Some(at) = job.at {
         create_at(pool, job, at, instance_id).await
@@ -31,9 +25,9 @@ pub async fn create(
         && let Some(key) = key
         && let Some(job) = get_id_by_key(pool, &key).await?
     {
-        return Ok((job, false));
+        return Ok((job, Stored::EXISTING));
     }
-    res.map(|job| (job, true))
+    res.map(|job| (job, Stored::NEW))
 }
 
 async fn create_enqueue(

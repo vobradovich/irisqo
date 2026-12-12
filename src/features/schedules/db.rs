@@ -1,10 +1,11 @@
 use crate::{
     db,
-    models::{Error, JobCreate, JobCreateRow, JobMeta, new_ulid},
+    models::{Error, JobCreateRow, JobMeta, ScheduleCreate, Stored, new_ulid},
 };
 
 use chrono::{DateTime, Utc};
-use sqlx::{Pool, Postgres, types::Json};
+use sqlx::{PgConnection, Pool, Postgres, Transaction, types::Json};
+use tracing::error;
 
 use super::{JobSchedule, ScheduleRow};
 
@@ -12,7 +13,7 @@ pub async fn get_by_id(
     pool: &Pool<Postgres>,
     schedule_id: &str,
 ) -> Result<Option<ScheduleRow>, Error> {
-    const SQL: &str = "SELECT schedule_id, rule, tz, until, next_id, next_at, paused FROM schedules WHERE schedule_id = $1";
+    const SQL: &str = "SELECT schedule_id, rule, tz, until, next_id, next_at, last_id, paused FROM schedules WHERE schedule_id = $1";
     let row = sqlx::query_as::<_, ScheduleRow>(SQL)
         .bind(schedule_id)
         .fetch_optional(pool)
@@ -25,7 +26,7 @@ pub async fn get_all(
     limit: i32,
     offset: i32,
 ) -> Result<Vec<ScheduleRow>, Error> {
-    const SQL: &str = "SELECT schedule_id, rule, tz, until, next_id, next_at, paused FROM schedules ORDER BY schedule_id LIMIT $1 OFFSET $2";
+    const SQL: &str = "SELECT schedule_id, rule, tz, until, next_id, next_at, last_id, paused FROM schedules ORDER BY schedule_id LIMIT $1 OFFSET $2";
     let res = sqlx::query_as::<_, ScheduleRow>(SQL)
         .bind(limit)
         .bind(offset)
@@ -34,142 +35,195 @@ pub async fn get_all(
     Ok(res)
 }
 
-/// Declares a schedule: `job.key` is its id, `job.schedule` its rule. A new schedule gets its
-/// first run. An existing one keeps its id and takes the new rule and job: its waiting run is
-/// cancelled, as by a pause, and replaced by a new one (a paused schedule is resumed). A run
-/// that is already running goes on, but does not continue the schedule. A job is never changed:
-/// the new run is a new job. Returns the run and whether the schedule itself is new.
+/// The state of a schedule whose declaration `upsert` stored.
+#[derive(sqlx::FromRow)]
+struct Declared {
+    next_id: Option<i64>,
+    last_id: Option<i64>,
+    paused: bool,
+}
+
+/// Declares a schedule (docs/sql.md): a new one gets its first run, an unchanged declaration
+/// changes nothing, a changed one replaces the pending run.
 pub async fn upsert(
     pool: &Pool<Postgres>,
-    job: JobCreate,
+    declaration: ScheduleCreate,
     instance_id: &str,
-) -> Result<(JobCreateRow, bool), Error> {
-    // created, or changed and locked until the commit: declarations of a schedule are serialized
-    const SQL_SCHEDULE: &str = "
-    INSERT INTO schedules(schedule_id, rule, tz, until, paused)
-    VALUES ($1, $2, $3, $4::timestamptz, false)
-    ON CONFLICT (schedule_id) DO UPDATE
-        SET rule = EXCLUDED.rule, tz = EXCLUDED.tz,
-            until = EXCLUDED.until, paused = false
-    RETURNING next_id, (xmax = 0) AS created";
-    const SQL_RUN: &str = "
-    WITH a AS (
-        INSERT INTO jobs(meta, headers, body, key, schedule_id, scheduled_at)
-        VALUES ($1, $2, $3, $4, $5, $6::timestamptz) RETURNING id
-    ), b AS (
-        UPDATE schedules SET next_id = a.id, next_at = $6::timestamptz
-        FROM a WHERE schedules.schedule_id = $5
-    ), hist AS (
-        INSERT INTO history(id, attempt, kind, instance_id) SELECT id, 0, 'scheduled', $7 FROM a
-    )
-    INSERT INTO scheduled(id, at, flow_key, priority) SELECT id, $6::timestamptz, $8, $9 FROM a RETURNING id";
+) -> Result<(JobCreateRow, Stored), Error> {
+    // the conflicting row is locked even when unchanged, and compared at its latest version:
+    // declarations and the completions of runs are serialized
+    const SQL_UPSERT: &str = "
+    INSERT INTO schedules AS s (schedule_id, rule, tz, until, start_at, delay, meta, headers, body)
+    VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz, $6, $7, $8, $9)
+    ON CONFLICT (schedule_id) DO UPDATE SET rule = EXCLUDED.rule, tz = EXCLUDED.tz,
+        until = EXCLUDED.until, start_at = EXCLUDED.start_at, delay = EXCLUDED.delay,
+        meta = EXCLUDED.meta, headers = EXCLUDED.headers, body = EXCLUDED.body
+    WHERE (s.rule, s.tz, s.until, s.start_at, s.delay, s.meta - 'traceparent' - 'tracestate',
+            s.headers, s.body)
+        IS DISTINCT FROM (EXCLUDED.rule, EXCLUDED.tz, EXCLUDED.until, EXCLUDED.start_at,
+            EXCLUDED.delay, EXCLUDED.meta - 'traceparent' - 'tracestate', EXCLUDED.headers,
+            EXCLUDED.body)
+    RETURNING next_id, last_id, paused";
+    const SQL_LAST: &str = "
+    SELECT s.last_id AS id, s.schedule_id, j.key
+    FROM schedules AS s LEFT JOIN jobs AS j ON j.id = s.last_id
+    WHERE s.schedule_id = $1";
 
-    let (Some(schedule_id), Some(schedule)) = (job.key.as_deref(), job.schedule.as_ref()) else {
-        return Err(Error::invalid("schedule", "needs an id and a rule"));
-    };
-    // a run is always in the future: a `job.at` of the past counts as now
+    // every field is named here, next to the comparison of `SQL_UPSERT`
+    let ScheduleCreate {
+        key,
+        schedule: JobSchedule { rule, tz, until },
+        start_at,
+        delay,
+        meta,
+        headers,
+        body,
+    } = &declaration;
+    let schedule_id = key.clone().unwrap_or_else(new_ulid);
     let now = Utc::now();
-    let at = schedule
-        .first_run(job.at.map_or(now, |at| at.max(now)))
-        .map_err(|parameter| Error::invalid(parameter, "the schedule has no run before it ends"))?;
-    let (schedule_id, rule, until) = (
-        schedule_id.to_owned(),
-        schedule.rule.to_string(),
-        schedule.until,
-    );
 
     let mut tx = pool.begin().await?;
-    let (next_id, created) = sqlx::query_as::<_, (Option<i64>, bool)>(SQL_SCHEDULE)
+    let declared = sqlx::query_as::<_, Declared>(SQL_UPSERT)
         .bind(&schedule_id)
-        .bind(&rule)
-        .bind(JobSchedule::zone_name(&schedule.tz))
+        .bind(rule.to_string())
+        .bind(JobSchedule::zone_name(tz))
         .bind(until)
-        .fetch_one(&mut *tx)
+        .bind(start_at)
+        .bind(delay)
+        .bind(Json(meta))
+        .bind(headers.as_ref().map(Json))
+        .bind(body.as_deref())
+        .fetch_optional(&mut *tx)
         .await?;
-    if let Some(next_id) = next_id {
+    let last_run = async |tx: &mut PgConnection| {
+        sqlx::query_as::<_, JobCreateRow>(SQL_LAST)
+            .bind(&schedule_id)
+            .fetch_one(tx)
+            .await
+    };
+    // a service declares its schedules at every start: a deploy changes nothing
+    let Some(declared) = declared else {
+        let last = last_run(&mut tx).await?;
+        tx.commit().await?;
+        return Ok((last, Stored::EXISTING));
+    };
+    // an error rolls the declaration back
+    let at = declaration
+        .schedule
+        .first_run(declaration.start_from(now))
+        .map_err(|parameter| Error::invalid(parameter, "the schedule has no run before it ends"))?;
+    if let Some(next_id) = declared.next_id {
         let message = Some("replaced: the schedule was declared again");
         // no promoter here: a promoted run taken back frees its place at the scheduler's pass
         let _ = db::jobqueue::cancel(&mut tx, next_id, instance_id, message).await?;
     }
-    let key = format!("{schedule_id}-{}", new_ulid());
-    let (flow, priority) = (
-        job.meta
-            .flow_key
-            .as_ref()
-            .map(crate::models::FlowKey::as_str),
-        job.meta.priority.unwrap_or(0),
-    );
-    let id = sqlx::query_scalar::<_, i64>(SQL_RUN)
-        .bind(Json(&job.meta))
-        .bind(Json(&job.headers))
-        .bind(job.body_bytes())
-        .bind(&key)
-        .bind(&schedule_id)
-        .bind(at)
-        .bind(instance_id)
-        .bind(flow)
-        .bind(priority)
-        .fetch_one(&mut *tx)
-        .await?;
+    let row = if declared.paused {
+        // the old run has no right to advance the schedule
+        set_next_at(&mut tx, &schedule_id, Some(at)).await?;
+        last_run(&mut tx).await?
+    } else {
+        create_run(&mut tx, &schedule_id, at, instance_id).await?
+    };
     tx.commit().await?;
-    Ok((
-        JobCreateRow {
-            id,
-            schedule_id: Some(schedule_id),
-            key: Some(key),
-        },
-        created,
-    ))
+    let stored = Stored {
+        // every schedule has a run from the transaction that inserted it
+        created: declared.last_id.is_none(),
+        queued: !declared.paused,
+    };
+    Ok((row, stored))
 }
 
-/// Clones the job as the next run of its schedule.
-/// Returns `None` when the schedule was deleted or deactivated in the meantime,
-/// or when the job is not its latest run.
-///
-/// Locks the schedule (paused or not), reads `next_id` and `paused` under the lock; key `{schedule_id}-{ulid}`.
-pub async fn clone_schedule_at<'e, E>(
-    executor: E,
+/// Leaves a locked schedule with no current run and its next time `at`; `None` finishes it.
+async fn set_next_at(
+    conn: &mut PgConnection,
     schedule_id: &str,
-    job_id: i64,
+    at: Option<DateTime<Utc>>,
+) -> Result<(), Error> {
+    const SQL: &str =
+        "UPDATE schedules SET next_id = NULL, next_at = $2::timestamptz WHERE schedule_id = $1";
+    sqlx::query(SQL)
+        .bind(schedule_id)
+        .bind(at)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Creates the next run of a locked schedule from its declaration, at `at` (docs/sql.md).
+async fn create_run(
+    conn: &mut PgConnection,
+    schedule_id: &str,
     at: DateTime<Utc>,
     instance_id: &str,
-) -> Result<Option<i64>, Error>
-where
-    E: sqlx::Executor<'e, Database = Postgres>,
-{
+) -> Result<JobCreateRow, Error> {
     const SQL: &str = "
-    WITH s AS (
-        -- locked even when paused: a resume in flight is waited for, not missed
-        SELECT schedule_id, next_id, paused FROM schedules WHERE schedule_id = $5 FOR UPDATE
-    ), a AS (
+    WITH a AS (
         INSERT INTO jobs(meta, headers, body, schedule_id, key, scheduled_at)
-        SELECT j.meta, j.headers, j.body, s.schedule_id, s.schedule_id || '-' || $4::text, $2::timestamptz
-        FROM s INNER JOIN jobs AS j ON j.id = s.next_id
-        -- only the latest run continues the schedule (a manually retried old run does not)
-        WHERE s.next_id = $1 AND NOT s.paused
-        RETURNING id, schedule_id, meta->>'flow_key' AS flow_key,
+        SELECT s.meta, s.headers, s.body, s.schedule_id, s.schedule_id || '-' || $4::text, $2::timestamptz
+        FROM schedules AS s WHERE s.schedule_id = $1
+        RETURNING id, key, meta->>'flow_key' AS flow_key,
             coalesce((meta->>'priority')::int, 0) AS priority
     ), b AS (
-        UPDATE schedules
-        SET next_id = a.id, next_at = $2::timestamptz
-        FROM a
-        WHERE schedules.schedule_id = a.schedule_id
+        UPDATE schedules SET next_id = a.id, last_id = a.id, next_at = $2::timestamptz
+        FROM a WHERE schedules.schedule_id = $1
     ), hist AS (
         INSERT INTO history(id, attempt, kind, instance_id) SELECT id, 0, 'scheduled', $3 FROM a
+    ), sc AS (
+        INSERT INTO scheduled(id, at, flow_key, priority)
+        SELECT id, $2::timestamptz, flow_key, priority FROM a
     )
-    INSERT INTO scheduled(id, at, flow_key, priority)
-    SELECT a.id, $2::timestamptz, a.flow_key, a.priority FROM a RETURNING id
-    ";
-
-    let job_id = sqlx::query_scalar::<_, i64>(SQL)
-        .bind(job_id)
+    SELECT id, $1::text AS schedule_id, key FROM a";
+    let run = sqlx::query_as::<_, JobCreateRow>(SQL)
+        .bind(schedule_id)
         .bind(at)
         .bind(instance_id)
         .bind(new_ulid())
-        .bind(schedule_id)
-        .fetch_optional(executor)
+        .fetch_one(conn)
         .await?;
-    Ok(job_id)
+    Ok(run)
+}
+
+/// Advances the schedule after its current run `job_id` is processed, in the transaction of the
+/// result (docs/sql.md). Returns the id of the next run, if one is created.
+pub async fn advance(
+    tx: &mut Transaction<'_, Postgres>,
+    schedule_id: &str,
+    job_id: i64,
+    now: DateTime<Utc>,
+    instance_id: &str,
+) -> Result<Option<i64>, Error> {
+    // locked even when paused: a resume in flight is waited for, not missed
+    const SQL: &str = "
+    SELECT schedule_id, rule, tz, until, next_id, next_at, last_id, paused FROM schedules
+    WHERE schedule_id = $1 AND next_id = $2 FOR UPDATE";
+    let Some(row) = sqlx::query_as::<_, ScheduleRow>(SQL)
+        .bind(schedule_id)
+        .bind(job_id)
+        .fetch_optional(&mut **tx)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let schedule = match row.schedule() {
+        Ok(schedule) => schedule,
+        // an error would roll back the result of the run with it; `next_at` stays
+        Err(err) => {
+            error!({ instance_id, schedule_id, job_id }, "the rule of the schedule does not parse, it stops: {err:?}");
+            set_next_at(tx, schedule_id, row.next_at).await?;
+            return Ok(None);
+        }
+    };
+    // not before the time of the run: an early run must not schedule the next at its own time
+    let from = row.next_at.map_or(now, |at| at.max(now));
+    match (schedule.next(from), row.paused) {
+        (Some(next), false) => Ok(Some(
+            create_run(tx, schedule_id, next, instance_id).await?.id,
+        )),
+        (next, _) => {
+            set_next_at(tx, schedule_id, next).await?;
+            Ok(None)
+        }
+    }
 }
 
 /// Pauses a schedule: no more runs, and its pending run (if it is not running) is
@@ -197,60 +251,55 @@ pub async fn pause(
     Ok(true)
 }
 
-/// Resumes a schedule: when it has no pending run, the next one is scheduled
-/// (unless its `until` has passed). Returns `false` when there is no such schedule.
+/// Resumes a paused or stopped schedule (docs/sql.md). Returns `false` when there is no such
+/// schedule.
 pub async fn resume(
     pool: &Pool<Postgres>,
     schedule_id: &str,
     now: DateTime<Utc>,
     instance_id: &str,
 ) -> Result<bool, Error> {
+    // its lock serializes a resume with the declarations and the completions of its runs
     const SQL: &str = "
-    UPDATE schedules SET paused = false
-    WHERE schedule_id = $1
-    RETURNING rule, tz, until, next_id, next_at";
+    UPDATE schedules SET paused = false WHERE schedule_id = $1
+    RETURNING schedule_id, rule, tz, until, next_id, next_at, last_id, paused";
     // a statement of its own: a new snapshot, after a completion that held the lock
     const SQL_PENDING: &str = "
     SELECT EXISTS (SELECT 1 FROM scheduled WHERE id = $1)
         OR EXISTS (SELECT 1 FROM enqueued WHERE id = $1)
         OR EXISTS (SELECT 1 FROM waiting WHERE id = $1)
         OR EXISTS (SELECT 1 FROM claimed WHERE id = $1)";
-    #[derive(sqlx::FromRow)]
-    struct Resumed {
-        rule: String,
-        tz: String,
-        until: Option<DateTime<Utc>>,
-        next_id: Option<i64>,
-        next_at: Option<DateTime<Utc>>,
-    }
     let mut tx = pool.begin().await?;
-    let Some(Resumed {
-        rule,
-        tz,
-        until,
-        next_id,
-        next_at,
-    }) = sqlx::query_as::<_, Resumed>(SQL)
+    let Some(row) = sqlx::query_as::<_, ScheduleRow>(SQL)
         .bind(schedule_id)
         .fetch_optional(&mut *tx)
         .await?
     else {
         return Ok(false);
     };
-    let Some(next_id) = next_id else {
-        tx.commit().await?;
-        return Ok(true);
+    // the rule is written after it parsed: one that does not now is the server's, not the request's
+    let schedule = row.schedule().map_err(|err| {
+        sqlx::Error::Decode(format!("the rule of the schedule {schedule_id}: {err:?}").into())
+    })?;
+    let pending = match row.next_id {
+        Some(next_id) => {
+            sqlx::query_scalar::<_, bool>(SQL_PENDING)
+                .bind(next_id)
+                .fetch_one(&mut *tx)
+                .await?
+        }
+        None => false,
     };
-    let pending: bool = sqlx::query_scalar(SQL_PENDING)
-        .bind(next_id)
-        .fetch_one(&mut *tx)
-        .await?;
-    if !pending
-        && let Some(at) = JobSchedule::from_row(&rule, &tz, until)
-            .map_err(|e| Error::InvalidParams(vec![e]))?
-            .next(next_at.map_or(now, |at| at.max(now)))
-    {
-        clone_schedule_at(&mut *tx, schedule_id, next_id, at, instance_id).await?;
+    if !pending {
+        let at = match row.next_at {
+            None => None,
+            Some(at) if at > now => Some(at),
+            Some(_) => schedule.next(now),
+        };
+        match at {
+            Some(at) => _ = create_run(&mut tx, schedule_id, at, instance_id).await?,
+            None => set_next_at(&mut tx, schedule_id, None).await?,
+        }
     }
     tx.commit().await?;
     Ok(true)
@@ -266,23 +315,23 @@ pub struct ScheduleView {
     pub next_id: Option<i64>,
     pub next_at: Option<DateTime<Utc>>,
     pub paused: bool,
-    #[sqlx(json(nullable))]
-    pub meta: Option<JobMeta>,
-    /// Its next run is waiting (scheduled or enqueued).
+    #[sqlx(json)]
+    pub meta: JobMeta,
+    /// Its next run is waiting or running.
     pub pending: bool,
-    pub last_id: Option<i64>,
-    pub last_status: Option<String>,
-    pub last_run_at: Option<DateTime<Utc>>,
+    /// The last run that is processed.
+    pub run_id: Option<i64>,
+    pub run_status: Option<String>,
+    pub run_at: Option<DateTime<Utc>>,
 }
 
 pub async fn list_view(pool: &Pool<Postgres>, limit: i32) -> Result<Vec<ScheduleView>, Error> {
     const SQL: &str = "
     SELECT s.schedule_id, s.rule, s.tz, s.until, s.next_id,
-        s.next_at, s.paused, j.meta,
+        s.next_at, s.paused, s.meta,
         (sc.id IS NOT NULL OR e.id IS NOT NULL OR wt.id IS NOT NULL OR c.id IS NOT NULL) AS pending,
-        lp.id AS last_id, lp.status AS last_status, lp.at AS last_run_at
+        lp.id AS run_id, lp.status AS run_status, lp.at AS run_at
     FROM schedules AS s
-    LEFT JOIN jobs AS j ON j.id = s.next_id
     LEFT JOIN scheduled AS sc ON sc.id = s.next_id
     LEFT JOIN enqueued AS e ON e.id = s.next_id
     LEFT JOIN waiting AS wt ON wt.id = s.next_id

@@ -4,8 +4,16 @@
 
     {% if let Some(created) = form.created %}
     <div class="alert success" role="status">
+      {%- if created.queued %}
       Job <a href="/ui/jobs/{{ created.id }}" class="mono">{{ created.id }}</a> queued
       {%- if let Some(schedule_id) = created.schedule_id %}, schedule <span class="mono">{{ schedule_id }}</span>{% endif %}.
+      {%- else if let Some(schedule_id) = created.schedule_id %}
+      Schedule <span class="mono">{{ schedule_id }}</span> declared, no job queued; its last run is
+      {%- if created.exists %} <a href="/ui/jobs/{{ created.id }}" class="mono">{{ created.id }}</a>
+      {%- else %} <span class="mono">{{ created.id }}</span> (deleted){% endif %}.
+      {%- else %}
+      Job <a href="/ui/jobs/{{ created.id }}" class="mono">{{ created.id }}</a> already exists with this key, no job queued.
+      {%- endif %}
     </div>
     {% endif %}
     {% if !form.errors.is_empty() %}

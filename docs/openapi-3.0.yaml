@@ -231,10 +231,8 @@ paths:
       - jobs
       summary: |-
         Creates a job from JSON, or declares a schedule with `cron` or `interval`.
-        A new job or schedule returns `201`. A repeated job `key` returns the existing job with
-        `200`. A repeated schedule `key` updates the schedule and returns its new next run with
-        `200`; even with the same body, the waiting run is cancelled and replaced by a new job with a
-        new id. Job identifiers are returned in the body and in the headers.
+        A repeated job `key` returns the existing job; a schedule `key` works as
+        `PUT /api/v1/schedules/{id}`. Job identifiers are in the body and in the headers.
       operationId: create_job
       requestBody:
         content:
@@ -244,7 +242,7 @@ paths:
         required: true
       responses:
         '200':
-          description: The existing job or the next run of an updated schedule
+          description: The existing job, or the run of a schedule declared again
           content:
             application/json:
               schema:
@@ -525,11 +523,8 @@ paths:
       tags:
       - schedules
       summary: |-
-        Declares a schedule: created with its first run, or changed (it keeps its id, the waiting run
-        is cancelled and replaced by one with the new job and rule; a paused schedule is resumed).
-        Returns `201` for a new schedule or `200` for an update, with the next run's identifiers
-        in the body and headers.
-        The same as `POST /api/v1/jobs` with the id as `key` and `cron` or `interval`.
+        Creates or updates a schedule: an unchanged declaration changes nothing, a changed one keeps
+        the pause. The same as `POST /api/v1/jobs` with the id as `key` (docs/json-v1.md).
       operationId: put_schedule
       parameters:
       - name: id
@@ -546,7 +541,7 @@ paths:
         required: true
       responses:
         '200':
-          description: The next run of an updated schedule
+          description: The new run, or the last one when none was created
           content:
             application/json:
               schema:
@@ -584,7 +579,7 @@ paths:
     post:
       tags:
       - schedules
-      summary: Pauses the schedule and cancels its pending run.
+      summary: Pauses the schedule and cancels its pending run; a running job finishes.
       operationId: pause_schedule
       parameters:
       - name: id
@@ -602,7 +597,7 @@ paths:
     post:
       tags:
       - schedules
-      summary: 'Resumes the schedule: its next run is scheduled when none is pending.'
+      summary: Resumes a paused or stopped schedule; a finished one stays finished.
       operationId: resume_schedule
       parameters:
       - name: id
@@ -947,7 +942,7 @@ components:
           type: string
           description: |-
             A repeated key returns the existing job. With `cron` or `interval` it is the id of the
-            schedule (a new one when absent), and a repeated key changes the schedule.
+            schedule (a new one when absent), and a repeated key declares it again.
           nullable: true
         method:
           type: string
@@ -1252,6 +1247,11 @@ components:
       - tz
       - paused
       properties:
+        last_id:
+          type: integer
+          format: int64
+          description: The last run created, also after its job was deleted.
+          nullable: true
         next_at:
           type: string
           format: date-time

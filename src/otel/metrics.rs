@@ -32,7 +32,7 @@ pub struct Metrics {
     /// `http.client.request.duration` {http.request.method, server.address, server.port,
     /// http.response.status_code | error.type}
     pub http_client_duration: Histogram<f64>,
-    /// `irisqo.jobs.created` {job.type: immediate | delayed | scheduled}
+    /// `irisqo.jobs.created` {job.type: immediate | delayed | scheduled}: a job a request made
     pub jobs_created: Counter<u64>,
     /// `irisqo.job.attempt.duration` {job.outcome: completed | failed | retry}
     pub job_attempt_duration: Histogram<f64>,

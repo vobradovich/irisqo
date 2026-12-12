@@ -19,7 +19,7 @@ use crate::{
     features::schedules::JobSchedule,
     handlers::{http::prepare_job, job_request::JobRequest},
     models::{
-        JobCreate, ParamError, TargetPolicy, WorkerOptions,
+        NewJob, ParamError, TargetPolicy, WorkerOptions,
         headers::{is_reserved_header, shown_value},
     },
 };
@@ -56,11 +56,15 @@ pub struct HeaderRow {
     pub value: String,
 }
 
-/// A job just created from the form.
+/// A job just created from the form, the existing job of its key, or the last run of a schedule
+/// declared with no new one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Created {
     pub id: i64,
     pub schedule_id: Option<String>,
+    pub queued: bool,
+    /// The job is still there: retention may have deleted the last run of a schedule.
+    pub exists: bool,
 }
 
 /// The form as submitted: raw strings, so a rejected value is shown back as typed.
@@ -299,7 +303,7 @@ impl JobForm {
         options: &WorkerOptions,
         targets: &TargetPolicy,
         now: DateTime<Utc>,
-    ) -> Result<JobCreate, BTreeMap<&'static str, String>> {
+    ) -> Result<NewJob, BTreeMap<&'static str, String>> {
         let (params, mut errors) = self.job_params();
         let (headers, header_error) = self.target_headers();
         if let Some(message) = header_error {
@@ -470,8 +474,10 @@ mod tests {
                 &TargetPolicy::allow_all(),
                 DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
             )
-            .expect("valid");
-        assert_eq!(job.at, DateTime::from_timestamp(1_893_553_440, 0));
+            .expect("valid")
+            .into_schedule()
+            .expect("a schedule");
+        assert_eq!(job.start_at, DateTime::from_timestamp(1_893_553_440, 0));
         assert_eq!(job.meta.timeout, Some(2000));
         assert_eq!(job.key.as_deref(), Some("order-1"));
         let headers = job.headers.expect("headers");
@@ -501,8 +507,9 @@ mod tests {
                 &TargetPolicy::allow_all(),
                 DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
             )
-            .expect("valid");
-        let crate::models::JobSink::Http(http) = &job.meta.sink else {
+            .expect("valid")
+            .into_meta();
+        let crate::models::JobSink::Http(http) = &job.sink else {
             panic!("an http job");
         };
         assert_eq!(
@@ -521,11 +528,9 @@ mod tests {
         let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let job = form("&flow_key=order-42")
             .prepare(&options(), &TargetPolicy::allow_all(), now)
-            .expect("valid");
-        assert_eq!(
-            job.meta.flow_key.as_ref().map(FlowKey::as_str),
-            Some("order-42")
-        );
+            .expect("valid")
+            .into_meta();
+        assert_eq!(job.flow_key.as_ref().map(FlowKey::as_str), Some("order-42"));
         assert!(
             form("&flow_key=order-42")
                 .preview()
@@ -533,8 +538,9 @@ mod tests {
         );
         let job = form("&priority=7")
             .prepare(&options(), &TargetPolicy::allow_all(), now)
-            .expect("valid");
-        assert_eq!(job.meta.priority, Some(7));
+            .expect("valid")
+            .into_meta();
+        assert_eq!(job.priority, Some(7));
         let errors = form("&flow_key=A&priority=x")
             .prepare(&options(), &TargetPolicy::allow_all(), now)
             .expect_err("invalid");
