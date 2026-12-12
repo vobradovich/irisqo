@@ -1342,20 +1342,22 @@ async fn migrating_a_schema_a_newer_version_migrated_does_not_fail(
 /// The script of `irisqo migrations sql` builds the schema on its own, like `irisqo migrate`.
 #[sqlx::test(migrations = false)]
 async fn the_printed_migrations_build_the_schema(pool: PgPool) -> anyhow::Result<()> {
+    // the script sets search_path on its connection: the queries below need that one
+    let mut conn = pool.acquire().await?;
     let script = irisqo::db::setup::migrations_sql("printed", true);
     sqlx::raw_sql(sqlx::AssertSqlSafe(script))
-        .execute(&pool)
+        .execute(&mut *conn)
         .await?;
 
     let tables: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'printed'",
     )
-    .fetch_one(&pool)
+    .fetch_one(&mut *conn)
     .await?;
     assert!(tables >= 9, "the tables are in the schema: {tables}");
     // the functions find the tables of their schema
     let id: i64 = sqlx::query_scalar("SELECT enqueue_v1('{\"url\": \"http://localhost/x\"}')")
-        .fetch_one(&pool)
+        .fetch_one(&mut *conn)
         .await?;
     assert!(id > 0);
     Ok(())
