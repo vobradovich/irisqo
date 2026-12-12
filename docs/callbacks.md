@@ -425,9 +425,9 @@ def from_irisqo(headers, body: bytes, key: str) -> bool:
 Other cases:
 
 - A repeated `key` returns the existing job and makes no callback.
-- Every run of a schedule carries the callback of the schedule's job.
-- A run that its schedule takes back (the schedule is declared again, or paused) makes no
-  callback; the history of the run says why. Only a user's cancel makes a `cancelled` callback.
+- Every run of a schedule carries the callback of its declaration.
+- A pending run cancelled by its schedule (a pause, or a changed declaration) makes no callback; the history of the
+  run says why. Only a user's cancel makes a `cancelled` callback.
 - A manual retry of a finished job (cancelled ones included) runs a new attempt, and its
   outcome makes a new callback; `data.job.attempt` tells them apart.
 - A callback job can be cancelled or retried by hand like any job.

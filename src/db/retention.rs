@@ -31,17 +31,13 @@ pub async fn purge_processed(
     Ok(res.rows_affected())
 }
 
-/// Deletes schedules with no jobs left: finished (or stopped) ones whose runs were purged.
-/// An active schedule always has its pending next run.
-/// A schedule whose `next_id` a concurrent `upsert` changed (`s` fresh vs `c` snapshot) is kept.
+/// Deletes the schedules that have ended, are not paused and have no jobs left (docs/sql.md).
+/// The conditions are on the deleted row: a concurrent `upsert` or `resume` is seen.
 pub async fn purge_schedules(pool: &Pool<Postgres>) -> Result<u64, Error> {
     const SQL: &str = "
     DELETE FROM schedules AS s
-    USING (
-        SELECT o.schedule_id, o.next_id FROM schedules AS o
-        WHERE NOT EXISTS (SELECT 1 FROM jobs AS j WHERE j.schedule_id = o.schedule_id)
-    ) AS c
-    WHERE s.schedule_id = c.schedule_id AND s.next_id IS NOT DISTINCT FROM c.next_id";
+    WHERE NOT s.paused AND s.next_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM jobs AS j WHERE j.schedule_id = s.schedule_id)";
     let res = sqlx::query(SQL).execute(pool).await?;
     Ok(res.rows_affected())
 }

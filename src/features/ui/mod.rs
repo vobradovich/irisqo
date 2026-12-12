@@ -15,7 +15,7 @@ pub mod views;
 
 use crate::{
     handlers::http::create_job,
-    models::{AppState, Error},
+    models::{AppState, Error, NewJob},
 };
 use askama::Template;
 use askama_web::WebTemplate;
@@ -251,27 +251,39 @@ async fn create_job_from_form(
     let form = JobForm::from_pairs(&body).with_limits(&state.options.worker);
     let outcome = match form.prepare(&state.options.worker, &state.targets, Utc::now()) {
         Err(errors) => Err(errors),
-        Ok(job) => create_job(&state, job).await.map_err(|err| match err {
-            // what only the store can check: a schedule with no run before its `until`
-            Error::InvalidParams(param_errors) => {
-                let mut errors = BTreeMap::new();
-                form::add_field_errors(&mut errors, param_errors);
-                errors
-            }
-            err => {
-                error!("ui create_job error {:?}", err);
-                BTreeMap::from([("form", "it could not be stored, try again.".to_owned())])
-            }
-        }),
+        Ok(job) => {
+            let declared = matches!(job, NewJob::Schedule(_));
+            let created = create_job(&state, job).await;
+            created
+                .map(|(row, stored)| (row, stored, declared))
+                .map_err(|err| match err {
+                    // what only the store can check: a schedule with no run by its `until`
+                    Error::InvalidParams(param_errors) => {
+                        let mut errors = BTreeMap::new();
+                        form::add_field_errors(&mut errors, param_errors);
+                        errors
+                    }
+                    err => {
+                        error!("ui create_job error {:?}", err);
+                        BTreeMap::from([("form", "it could not be stored, try again.".to_owned())])
+                    }
+                })
+        }
     };
     let (status, form, trigger) = match outcome {
-        Ok((row, _)) => {
+        Ok((row, stored, declared)) => {
             let mut fresh = JobForm::default().with_limits(&state.options.worker);
             fresh.created = Some(Created {
                 id: row.id,
-                schedule_id: row.schedule_id,
+                // the key of a run is absent only when its job is gone
+                exists: stored.queued || row.key.is_some(),
+                // a job sent with the key of a run is not a declaration of its schedule
+                schedule_id: row.schedule_id.filter(|_| declared),
+                queued: stored.queued,
             });
-            (StatusCode::OK, fresh, Some([("hx-trigger", "job-created")]))
+            // the jobs list has nothing new to show when no job was made
+            let trigger = stored.queued.then_some([("hx-trigger", "job-created")]);
+            (StatusCode::OK, fresh, trigger)
         }
         Err(errors) => (
             StatusCode::UNPROCESSABLE_ENTITY,

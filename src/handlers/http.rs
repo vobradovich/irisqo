@@ -1,9 +1,9 @@
 use crate::models::Problem;
 use crate::{
-    db,
+    db, features,
     handlers::job_request::JobRequest,
     models::{
-        AppState, Error, JobCallback, JobCreate, JobCreateRow, ParamError, TargetPolicy,
+        AppState, Error, JobCallback, JobCreateRow, NewJob, ParamError, Stored, TargetPolicy,
         WorkerOptions,
         headers::{callback_headers, forwarded_headers},
     },
@@ -13,7 +13,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, OriginalUri, Path, RawQuery, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue},
     response::IntoResponse,
     routing::get,
 };
@@ -62,8 +62,8 @@ async fn job_create(
         Utc::now(),
     )
     .map_err(Error::InvalidParams)?;
-    let (job, status) = create_job(&state, job).await?;
-    Ok((status, job_headers(&job)))
+    let (job, stored) = create_job(&state, job).await?;
+    Ok((stored.status(), job_headers(&job)))
 }
 
 /// `true` when `s` starts with a scheme and its `:` (`https:`), as RFC 3986 writes one.
@@ -109,7 +109,7 @@ pub fn prepare_job<'a>(
     params: impl IntoIterator<Item = (Cow<'a, str>, Cow<'a, str>)>,
     callback_headers: HashMap<String, String>,
     now: DateTime<Utc>,
-) -> Result<JobCreate, Vec<ParamError>> {
+) -> Result<NewJob, Vec<ParamError>> {
     let mut url = Url::parse(target).ok();
     let (mut job, mut callback) = (HashMap::new(), HashMap::new());
     for (name, value) in params {
@@ -156,44 +156,43 @@ pub fn prepare_job<'a>(
     job.filter(|_| errors.is_empty()).ok_or(errors)
 }
 
-/// Stores a prepared job (or returns the existing one with the same key): `201` for a new job or
-/// schedule, `200` for the existing job or an updated schedule.
-pub async fn create_job(
-    state: &AppState,
-    job: JobCreate,
-) -> Result<(JobCreateRow, StatusCode), Error> {
-    debug!(sink = ?job.meta.sink, "create job");
-    let job_type = if job.schedule.is_some() {
-        "scheduled"
-    } else if job.at.is_some() {
-        "delayed"
-    } else {
-        "immediate"
-    };
-    let flow_key = job.meta.flow_key.clone();
-    db::jobqueue::create(&state.pool, job, &state.instance_id)
-        .await
-        .inspect(|&(_, created)| {
-            metrics()
-                .jobs_created
-                .add(1, &[KeyValue::new("job.type", job_type)]);
-            // a delayed job or a schedule goes to the queue by the scheduler
-            if created && job_type == "immediate" {
-                // a job of a flow waits for a place: the promoter gives it one and wakes the workers
-                match &flow_key {
-                    Some(key) => state.wake_promoter([key.as_str()]),
-                    None => state.wake_workers(),
-                }
-            }
-        })
-        .map(|(row, created)| {
-            let status = if created {
-                StatusCode::CREATED
+/// Stores a prepared job (or returns the existing one with the same key), or declares a schedule.
+pub async fn create_job(state: &AppState, job: NewJob) -> Result<(JobCreateRow, Stored), Error> {
+    let (pool, instance_id) = (&state.pool, state.instance_id.as_str());
+    let (job_type, flow_key, res) = match job {
+        NewJob::Schedule(schedule) => {
+            debug!(sink = ?schedule.meta.sink, "declare schedule");
+            let res = features::schedules::db::upsert(pool, schedule, instance_id).await;
+            ("scheduled", None, res)
+        }
+        NewJob::Job(job) => {
+            debug!(sink = ?job.meta.sink, "create job");
+            let job_type = if job.at.is_some() {
+                "delayed"
             } else {
-                StatusCode::OK
+                "immediate"
             };
-            (row, status)
-        })
+            let flow_key = job.meta.flow_key.clone();
+            let res = db::jobqueue::create(pool, job, instance_id).await;
+            (job_type, flow_key, res)
+        }
+    };
+    res.inspect(|&(_, stored)| {
+        if !stored.queued {
+            return;
+        }
+        metrics()
+            .jobs_created
+            .add(1, &[KeyValue::new("job.type", job_type)]);
+        // a delayed job or a schedule goes to the queue by the scheduler
+        if job_type == "immediate" {
+            // a job of a flow waits for a place: the promoter gives it one and wakes the workers
+            match &flow_key {
+                Some(key) => state.wake_promoter([key.as_str()]),
+                None => state.wake_workers(),
+            }
+        }
+    })
 }
 
 /// What is wrong with a time that [`JobSchedule::parse_time`] refuses.
@@ -226,7 +225,7 @@ mod tests {
     use crate::models::{CallbackType, FlowKey, JobRetry};
 
     /// A `GET` of `target` with the `query`, as `/to/` prepares it.
-    fn prepare(target: &str, query: &str) -> Result<JobCreate, Vec<ParamError>> {
+    fn prepare(target: &str, query: &str) -> Result<NewJob, Vec<ParamError>> {
         prepare_job(
             &WorkerOptions::for_tests(),
             &TargetPolicy::allow_all(),
@@ -238,7 +237,7 @@ mod tests {
         )
     }
 
-    fn prepare_query(query: &str) -> Result<JobCreate, Vec<ParamError>> {
+    fn prepare_query(query: &str) -> Result<NewJob, Vec<ParamError>> {
         prepare("https://example.com", query)
     }
 
@@ -248,7 +247,11 @@ mod tests {
         for query in ["_interval=60", "_cron=0+9+*+*+*"] {
             let job =
                 prepare_query(&format!("{query}&_until=2100-01-01T00:00:00Z")).expect("valid");
-            assert_eq!(job.schedule.and_then(|s| s.until), until, "{query}");
+            assert_eq!(
+                job.into_schedule().and_then(|s| s.schedule.until),
+                until,
+                "{query}"
+            );
         }
         // an end without a schedule is not a job that ends
         let errors = prepare_query("_until=2100-01-01T00:00:00Z").expect_err("no schedule");
@@ -258,7 +261,7 @@ mod tests {
 
     #[test]
     fn flow_and_priority_are_the_jobs() {
-        let meta = |query| prepare_query(query).expect("valid").meta;
+        let meta = |query| prepare_query(query).expect("valid").into_meta();
         let m = meta("_flow_key=order-42");
         assert_eq!(
             (m.flow_key.as_ref().map(FlowKey::as_str), m.priority),
@@ -283,7 +286,7 @@ mod tests {
             "_callback_url=https%3A%2F%2Fme.example%2Fcb&_callback_method=put&_callback_retry=none&_callback_priority=3&_callback_types=irisqo.job.failed&_callback_timeout=500",
         )
         .expect("valid")
-        .meta
+        .into_meta()
         .callback
         .expect("callback");
         assert_eq!(callback.url.to_string(), "https://me.example/cb");
@@ -294,8 +297,8 @@ mod tests {
         assert_eq!(callback.timeout.map(std::num::NonZeroU32::get), Some(500));
         // none of them: no callback, and the callback parameters are not the target's
         for query in ["", "_callback_url="] {
-            let job = prepare_query(query).expect("valid");
-            assert!(job.meta.callback.is_none(), "{query}");
+            let meta = prepare_query(query).expect("valid").into_meta();
+            assert!(meta.callback.is_none(), "{query}");
         }
         // the headers go to the callback, and need its url
         let prepare = |query: &str| {
@@ -311,9 +314,11 @@ mod tests {
                 Utc::now(),
             )
         };
-        let job = prepare("_callback_url=https%3A%2F%2Fme.example").expect("valid");
+        let meta = prepare("_callback_url=https%3A%2F%2Fme.example")
+            .expect("valid")
+            .into_meta();
         assert_eq!(
-            job.meta.callback.and_then(|c| c.headers).map(|h| h.len()),
+            meta.callback.and_then(|c| c.headers).map(|h| h.len()),
             Some(1)
         );
         assert_eq!(
@@ -366,8 +371,8 @@ mod tests {
 
     #[test]
     fn noop_is_a_target_scheme() {
-        let job = prepare("noop://bench", "").expect("valid");
-        assert_eq!(job.meta.sink, crate::models::JobSink::Noop);
+        let job = prepare("noop://bench", "").expect("valid").into_meta();
+        assert_eq!(job.sink, crate::models::JobSink::Noop);
         assert!(prepare("none://bench", "").is_err(), "an unknown scheme");
     }
 
@@ -389,8 +394,8 @@ mod tests {
     #[test]
     fn a_target_is_encoded_as_a_browser_does() {
         let url = |target: &str| {
-            let job = prepare(target, "").expect(target);
-            let crate::models::JobSink::Http(http) = job.meta.sink else {
+            let job = prepare(target, "").expect(target).into_meta();
+            let crate::models::JobSink::Http(http) = job.sink else {
                 panic!("an http job");
             };
             http.url.to_string()
@@ -425,7 +430,12 @@ mod tests {
 
     #[test]
     fn tz_is_the_zone_of_cron() {
-        let zone = |query| prepare_query(query).expect("valid").schedule.map(|s| s.tz);
+        let zone = |query| {
+            prepare_query(query)
+                .expect("valid")
+                .into_schedule()
+                .map(|s| s.schedule.tz)
+        };
         assert_eq!(
             zone("_cron=0+9+*+*+*&_tz=Europe/Berlin"),
             Some(jiff::tz::TimeZone::get("Europe/Berlin").unwrap())

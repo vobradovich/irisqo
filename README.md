@@ -234,15 +234,15 @@ GET    {{host}}/api/v1/jobs/{id}/history          its history
 POST   {{host}}/api/v1/jobs/{id}/cancel           a pending job ends as cancelled (409 when running or done)
 POST   {{host}}/api/v1/jobs/{id}/retry            a processed job runs once more (409 when pending or running)
 DELETE {{host}}/api/v1/jobs/{id}
-POST   {{host}}/api/v1/schedules/{id}/pause       no more runs, the pending one is cancelled (kept for --retention)
-POST   {{host}}/api/v1/schedules/{id}/resume      the next run is scheduled
-PUT    {{host}}/api/v1/schedules/{id}             declare a schedule (a new one, or replace its rule and job): the fields of a job and cron | interval, tz, until
+POST   {{host}}/api/v1/schedules/{id}/pause       pause, and cancel the pending run
+POST   {{host}}/api/v1/schedules/{id}/resume      resume a paused or stopped schedule
+PUT    {{host}}/api/v1/schedules/{id}             create or update a schedule: the fields of a job and cron | interval, tz, until
 DELETE {{host}}/api/v1/schedules/{id}
 ```
-Creating a job or schedule returns `201 Created`. Repeating a job key returns the existing job
-with `200 OK`. Declaring an existing schedule through either endpoint updates it and returns its
-new next run with `200 OK`. That is not a no-op even with the same body: the waiting run is
-cancelled and replaced by a new job with a new id.
+A new job or schedule returns `201 Created`, an existing one `200 OK`: a repeated job key returns that job. An
+unchanged schedule declaration changes nothing, so a service can declare its schedules at every start without
+replacing a pending run or lifting a pause. A changed one replaces the pending run, unless the schedule is paused; a
+running job finishes with its own request. See [JSON v1](docs/json-v1.md#schedules).
 
 `cron` has 5 fields (`minute hour day month weekday`) or 6 with seconds first; weekdays are
 `0`–`7` from Sunday (`0` and `7`) or names (`MON`). It runs by the clock of `tz` (an IANA name,
@@ -339,7 +339,7 @@ behind a proxy). A page of another site cannot make a user's browser post to it 
   flow, trace and bodies. With `--trace-url` (e.g. `http://localhost:5080/web/traces?trace_id={trace_id}`)
   the trace links to it.
 - **New job**: the form; its preview is the same request with the API.
-- **Schedules**: rule, next and last run; pause, resume, delete.
+- **Schedules**: rule, state, next and last run; pause, resume, delete.
 - **Flows**: declared flows with their limits, waiting and running jobs; create, edit, pause, delete.
 - **Instances**: the irisqo processes on this queue: roles, state, last heartbeat, start, the jobs
   each holds and its results of the last 24 hours.
@@ -363,7 +363,7 @@ IRISQO_DB_URL=postgres://user:pass@localhost/irisqo cargo run --release -- --hel
 | `--no-wake` | — | a job queued by the API, the UI or the scheduler of this process does not wake its worker: it waits for the next poll (fewer, larger claims, a delay up to `--max-interval`) |
 | `--prefetch` | 4 | jobs a worker holds and runs at once; in flight in all: `workers x prefetch` (64 by default), one fetch takes that many |
 | `--timeout` / `--max-timeout` | 3000 / 300000 | default and max request timeout, ms; `--max-timeout` at most 999999999 (the longest `timeout` of `enqueue_v1`) |
-| `--retention` | 7d | how long a completed or cancelled job is kept (and a stopped instance listed): `7d`, `2d10h`, `12h`; `0` keeps them; a schedule paused for longer goes with its cancelled run and cannot be resumed |
+| `--retention` | 7d | how long a completed or cancelled job is kept (and a stopped instance listed): `7d`, `2d10h`, `12h`; `0` keeps them; a schedule goes only when it is finished, not paused and has no jobs left |
 | `--retention-failed` | 30d | how long a failed job (a dead letter) is kept, `0` keeps them |
 | `--trace-url` | — | UI link to a trace, `{trace_id}` is replaced |
 | `--public-url` | — | the address the receivers of the callbacks reach irisqo at: a webhook links the result of its job with it (`data.result.url`), else with the path, see [Callbacks](docs/callbacks.md) |
@@ -461,7 +461,7 @@ Jobs continue the trace of the request that created them (W3C `traceparent`/`tra
 | `http.client.request.duration` | histogram, s | `http.request.method`, `server.address`, `server.port`, `http.response.status_code`, `error.type` |
 | `db.client.connection.count` | gauge | `db.client.connection.pool.name` (`http`, `services`), `db.client.connection.state` (`idle`, `used`) |
 | `db.client.connection.max` | gauge | `db.client.connection.pool.name` |
-| `irisqo.jobs.created` | counter | `job.type` (`immediate`, `delayed`, `scheduled`) |
+| `irisqo.jobs.created` | counter | `job.type` (`immediate`, `delayed`, `scheduled`): jobs created by requests, not the ones that create none |
 | `irisqo.job.attempt.duration` | histogram, s | `job.outcome` (`completed`, `failed`, `retry`) |
 | `irisqo.job.queue.duration` | histogram, s | `job.flow` (`none`, `declared`, `undeclared`): from due (a job of a flow: promoted) to claimed |
 | `irisqo.jobs.in_flight` | up-down counter | attempts running on the instance |

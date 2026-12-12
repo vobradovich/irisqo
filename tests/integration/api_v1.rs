@@ -100,8 +100,10 @@ async fn flow_and_priority_reach_the_tables(pool: PgPool) -> anyhow::Result<()> 
     let (id,): (i64,) = sqlx::query_as("SELECT next_id FROM schedules")
         .fetch_one(&pool)
         .await?;
-    let at = chrono::Utc::now() + chrono::Duration::hours(2);
-    let next = irisqo::features::schedules::db::clone_schedule_at(&pool, "s", id, at, "t").await?;
+    let mut tx = pool.begin().await?;
+    let next =
+        irisqo::features::schedules::advance(&mut tx, "s", id, chrono::Utc::now(), "t").await?;
+    tx.commit().await?;
     assert!(next.is_some());
     assert_eq!(stored().await?, [(None, 3), (None, 3)]);
     Ok(())
@@ -243,21 +245,26 @@ async fn a_schedule_is_declared_with_put(pool: PgPool) -> anyhow::Result<()> {
     assert_eq!(rule, "7200");
     assert!(url.ends_with("/error"), "{url}");
 
-    // the same declaration again, in the same slot: the key of the run does not clash
+    // the same declaration again changes nothing: the run is the one it was
     let again = put_schedule(&state, addr, "nightly", &job(7200, "error")).await;
     assert_eq!(again.status(), StatusCode::OK);
+    assert_eq!(
+        common::header(&again, "irisqo-job-id").as_deref(),
+        Some(second.as_str())
+    );
     assert_eq!(
         common::count(&pool, "SELECT count(*) FROM scheduled").await,
         1
     );
 
-    // a paused schedule is resumed by its declaration
+    // the pause stays under a declaration, the same or changed
     sqlx::query("UPDATE schedules SET paused = true")
         .execute(&pool)
         .await?;
     put_schedule(&state, addr, "nightly", &job(7200, "error")).await;
+    put_schedule(&state, addr, "nightly", &job(3600, "error")).await;
     assert_eq!(
-        common::count(&pool, "SELECT count(*) FROM schedules WHERE NOT paused").await,
+        common::count(&pool, "SELECT count(*) FROM schedules WHERE paused").await,
         1
     );
 
@@ -278,17 +285,31 @@ async fn a_schedule_is_declared_with_put(pool: PgPool) -> anyhow::Result<()> {
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
-async fn concurrent_post_declarations_create_one_schedule(pool: PgPool) -> anyhow::Result<()> {
+async fn concurrent_post_declarations_create_one_schedule_and_one_run(
+    pool: PgPool,
+) -> anyhow::Result<()> {
     let state = common::state(pool.clone());
     let addr = common::spawn_app(&state).await;
-    let json = r#"{"url":"noop://x","interval":3600,"key":"nightly"}"#;
-    let (first, second) = tokio::join!(post_job(&state, addr, json), post_job(&state, addr, json));
-    let mut statuses = [first.status().as_u16(), second.status().as_u16()];
-    statuses.sort_unstable();
-    assert_eq!(statuses, [200, 201]);
+    for i in 0..20 {
+        let json = format!(r#"{{"url":"noop://x","interval":3600,"key":"nightly-{i}"}}"#);
+        let (first, second) =
+            tokio::join!(post_job(&state, addr, &json), post_job(&state, addr, &json));
+        let mut statuses = [first.status().as_u16(), second.status().as_u16()];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [200, 201]);
+        assert_eq!(
+            common::header(&first, "irisqo-job-id"),
+            common::header(&second, "irisqo-job-id")
+        );
+    }
     assert_eq!(
         common::count(&pool, "SELECT count(*) FROM schedules").await,
-        1
+        20
+    );
+    assert_eq!(
+        common::count(&pool, "SELECT count(*) FROM processed").await,
+        0,
+        "no run is replaced"
     );
     Ok(())
 }
@@ -402,9 +423,10 @@ async fn a_run_after_a_cancelled_one_has_its_own_key(pool: PgPool) -> anyhow::Re
         .await?;
     assert!(old.starts_with("nightly-"));
 
-    // the run that continues the schedule is at the time of the cancelled one
-    let next =
-        irisqo::features::schedules::clone_schedule_at(&pool, "nightly", run, at, "test").await?;
+    // the run that continues the schedule comes after the time of the cancelled one
+    let mut tx = pool.begin().await?;
+    let next = irisqo::features::schedules::advance(&mut tx, "nightly", run, at, "test").await?;
+    tx.commit().await?;
     assert!(next.is_some());
     let key: String = sqlx::query_scalar("SELECT key FROM jobs WHERE id = $1")
         .bind(next)
@@ -444,14 +466,17 @@ async fn a_run_that_finishes_during_a_declaration_does_not_continue_the_old_sche
     let worker = tokio::spawn({
         let pool = pool.clone();
         async move {
-            irisqo::features::schedules::clone_schedule_at(
-                &pool,
+            let mut tx = pool.begin().await?;
+            let next = irisqo::features::schedules::advance(
+                &mut tx,
                 "nightly",
                 old_run,
                 chrono::Utc::now(),
                 "test",
             )
-            .await
+            .await?;
+            tx.commit().await?;
+            Ok::<_, irisqo::models::Error>(next)
         }
     });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;

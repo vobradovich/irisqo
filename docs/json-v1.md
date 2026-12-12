@@ -117,9 +117,9 @@ A request that irisqo makes when the job reaches its outcome. See [callbacks.md]
 | `interval` | Seconds between runs, at least 1. |
 | `tz` | IANA zone of `cron` (`Europe/Berlin`), default UTC. Only with `cron` or `interval`. |
 | `until` | As `at`: no run after it. Only with `cron` or `interval`. |
-| `key` | The schedule id; a new ULID when absent. A repeated key changes the schedule. |
+| `key` | The schedule id; a new ULID when absent. A repeated key declares the schedule again. |
 
-A schedule that would never run is refused.
+A schedule with no run by its `until` is refused with `400` (`until`, or `interval` / `cron`).
 
 Every run is a new job with the key `{id}-{ULID}`: the schedule id and a new lowercase ULID, up
 to 282 characters (the limit of 1 to 255 is for a key the client sets).
@@ -130,16 +130,39 @@ next one is the first time of the rule after it.
 `PUT /api/v1/schedules/{id}` takes the same body: the path `id` is the `key`, and `cron` or
 `interval` is required. An invalid id is the error of `id`.
 
-Declaring an existing schedule replaces its rule and job: the waiting run is cancelled and
-replaced by a new job with a new id, even when the body is the same. A paused schedule is
-resumed.
+### Declaring a schedule again
+
+A service declares its schedules at every start, so an unchanged declaration changes nothing. A declaration is
+`cron` or `interval`, `tz`, `until`, `at`, `delay` and the job (`url`, `method`, `retry`, `timeout`, `flow_key`,
+`priority`, `headers`, `body`, `callback`); the trace context is not part of it. `at` is compared as written, also
+after it has passed, `delay` as the number of seconds; leaving out one that was set is a change.
+
+| Schedule | Declaration | Result | Answer |
+|---|---|---|---|
+| new | any | the first run at `next(max(at, now))` or `next(now + delay)` | `201`, the first run |
+| any | unchanged | nothing: the run, its time and the pause stay | `200`, the last run |
+| not paused | changed | the pending run is replaced | `200`, the new run |
+| paused | changed | the pending run is cancelled; it stays paused and runs at the new time after a `resume` | `200`, the last run |
+| new, or changed | no run by `until` | nothing | `400` |
+
+The last run keeps its `id` after retention deleted its job; its `key` is then omitted.
+
+**Runs.** Each run is a new job; a running job, and a retry of it, keep their own request. Only the current run
+advances the schedule, once, to the next time of the rule after `max(its time, now)`. The schedule is finished when no
+time is left by `until`.
+
+**Pause and resume.** A pause cancels the pending run; retried by hand, that run still takes its slot. A `resume`
+makes the next run when none is pending or running, also after the current run was cancelled or deleted (an unchanged
+declaration does not); a finished schedule stays finished.
+
+**Retention** deletes a schedule only when it is finished, not paused and has no jobs left.
 
 ## Response
 
 | Status | When |
 |--------|------|
 | `201 Created` | A new job, or the first run of a new schedule. |
-| `200 OK` | The existing job of a repeated `key`, or the next run of an updated schedule. |
+| `200 OK` | The existing job of a repeated `key`, or the run of a schedule declared again (see above). |
 | `400 Bad Request` | Invalid fields: an RFC 9457 problem with `errors`, see [problems.md](problems.md). |
 
 The body is the job (`id`, `key`, `schedule_id`); the same is in the `Location` and `Irisqo-*`

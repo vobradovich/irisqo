@@ -15,14 +15,14 @@
         <td><span class="mono">{{ r.rule }}</span><br><small class="muted">{{ r.rule_hint }}</small></td>
         <td title="{{ r.next_title }}">{{ r.next }}</td>
         <td>
-          <span class="status {{ r.last_status }}"><span>{{ r.last_label }}</span></span>
-          {% if let Some(id) = r.last_id %}<a href="/ui/jobs/{{ id }}"><small>{{ r.last_run_at }}</small></a>{% endif %}
+          <span class="status {{ r.run_status }}"><span>{{ r.run_label }}</span></span>
+          {% if let Some(id) = r.run_id %}<a href="/ui/jobs/{{ id }}"><small>{{ r.run_at }}</small></a>{% endif %}
         </td>
-        <td>{% if r.active %}<span class="state-active">Active</span>{% else %}<span class="muted">Paused</span>{% endif %}</td>
+        <td><span class="{{ r.state.class() }}">{{ r.state.label() }}</span></td>
         <td><div class="actions">
-          {% if r.active %}
+          {% if r.state.can_pause() %}
           <form method="post" action="/ui/schedules/{{ r.id }}/pause" hx-post="/ui/schedules/{{ r.id }}/pause"><button type="submit" class="secondary">Pause</button></form>
-          {% else %}
+          {% else if r.state.can_resume() %}
           <form method="post" action="/ui/schedules/{{ r.id }}/resume" hx-post="/ui/schedules/{{ r.id }}/resume"><button type="submit" class="secondary">Resume</button></form>
           {% endif %}
           <form method="post" action="/ui/schedules/{{ r.id }}/delete" hx-post="/ui/schedules/{{ r.id }}/delete" hx-confirm="Delete schedule {{ r.id|short_id }} and its pending run?">

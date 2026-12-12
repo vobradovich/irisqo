@@ -170,7 +170,6 @@ impl JobOutcome<'_> {
             key: Some(format!("cb_{}", new_ulid())),
             // a callback runs as soon as it is made, and is not a schedule
             at: None,
-            schedule: None,
         })
     }
 

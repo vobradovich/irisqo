@@ -5,7 +5,6 @@ use crate::{
         self,
         callbacks::JobOutcome,
         results::{self, JobResult, is_retryable_status},
-        schedules::JobSchedule,
     },
     models::{
         AppState, Error, JobCreate, JobEntry, JobMeta, JobRetry, JobRow, JobSink, JobWithAttempt,
@@ -591,7 +590,6 @@ async fn processed_scheduled(app_state: &AppState, completion: &Completion) -> R
         ..
     } = completion;
     let job_id = *job_id;
-    let next_at = schedule_next_at(app_state, schedule_id.as_deref()).await?;
     // Result and next schedule run are written atomically
     let mut tx = app_state.service_pool.begin().await?;
     let affected =
@@ -601,44 +599,15 @@ async fn processed_scheduled(app_state: &AppState, completion: &Completion) -> R
         warn!({ instance_id, job_id }, "job is not locked by this attempt, skip");
         return Ok(());
     }
-    if let (Some(schedule_id), Some(next_at)) = (schedule_id.as_deref(), next_at) {
-        // `None`: the schedule was deleted or deactivated meanwhile
-        if let Some(next_id) = features::schedules::clone_schedule_at(
-            &mut *tx,
-            schedule_id,
-            job_id,
-            next_at,
-            instance_id,
-        )
-        .await?
-        {
-            debug!({ instance_id, job_id, next_id, next_at = %next_at }, "==> clone and schedule");
-        }
+    if let Some(schedule_id) = schedule_id.as_deref()
+        && let Some(next_id) =
+            features::schedules::advance(&mut tx, schedule_id, job_id, Utc::now(), instance_id)
+                .await?
+    {
+        debug!({ instance_id, job_id, next_id }, "==> next run of the schedule");
     }
     tx.commit().await?;
     Ok(())
-}
-
-/// When the schedule runs next. A database error is returned: the write is repeated.
-async fn schedule_next_at(
-    app_state: &AppState,
-    schedule_id: Option<&str>,
-) -> Result<Option<DateTime<Utc>>, Error> {
-    let Some(schedule_id) = schedule_id else {
-        return Ok(None);
-    };
-    let Some(row) = features::schedules::get_by_id(&app_state.service_pool, schedule_id).await?
-    else {
-        return Ok(None);
-    };
-    let Ok(schedule) = JobSchedule::from_row(&row.rule, &row.tz, row.until).inspect_err(|err| {
-        error!({ instance_id = app_state.instance_id, schedule_id }, "JobSchedule::parse error {:?}", err);
-    }) else {
-        return Ok(None);
-    };
-    // not before the current run's time: an early run must not schedule the next at its own time
-    let after = row.next_at.map_or_else(Utc::now, |at| at.max(Utc::now()));
-    Ok(schedule.next(after))
 }
 
 /// Another attempt when the error is worth one and the policy of `meta` allows it;

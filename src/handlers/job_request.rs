@@ -3,8 +3,8 @@ use crate::features::schedules::{JobSchedule, ScheduleRule};
 use crate::models::headers::{is_reserved_callback_header, is_reserved_header};
 use crate::models::{
     FlowKey, HttpMeta, JobCallback, JobCreate, JobMeta, JobRetry, JobSink, MILLISECONDS_RULE,
-    PRIORITY_RULE, ParamError, Params, TargetPolicy, WorkerOptions, deserialize_method_of,
-    deserialize_uri_of,
+    NewJob, PRIORITY_RULE, ParamError, Params, ScheduleCreate, TargetPolicy, WorkerOptions,
+    deserialize_method_of, deserialize_uri_of,
 };
 use axum::body::Bytes;
 use base64::Engine as _;
@@ -21,6 +21,9 @@ use utoipa::{
     ToSchema,
     openapi::schema::{KnownFormat, ObjectBuilder, OneOfBuilder, SchemaFormat, Type},
 };
+
+/// The most seconds of `delay`: what `schedules.delay` (an `int`) and `enqueue_v1` take.
+const MAX_DELAY: i32 = 999_999_999;
 
 /// A job, JSON format v1 (docs/json-v1.md): a request to `url`, repeated with `cron` or
 /// `interval`. No retries without `retry`; fields that are not known are ignored.
@@ -67,7 +70,7 @@ pub struct JobRequest {
     #[schema(maximum = 999_999_999)]
     pub(crate) delay: Option<u32>,
     /// A repeated key returns the existing job. With `cron` or `interval` it is the id of the
-    /// schedule (a new one when absent), and a repeated key changes the schedule.
+    /// schedule (a new one when absent), and a repeated key declares it again.
     pub(crate) key: Option<String>,
     /// Repeats the job: a cron expression of 5 fields (or 6 with seconds first), or `interval`,
     /// not both.
@@ -210,7 +213,7 @@ impl JobRequest {
         options: &WorkerOptions,
         targets: &TargetPolicy,
         now: DateTime<Utc>,
-    ) -> Result<JobCreate, Vec<ParamError>> {
+    ) -> Result<NewJob, Vec<ParamError>> {
         let mut errors = Errors::default();
 
         // `noop://…` is the `noop` sink, any other URL an `http` one
@@ -272,11 +275,14 @@ impl JobRequest {
         if self.at.is_some() && self.delay.is_some() {
             errors.add("delay", "cannot be set together with at");
         }
-        let at = self.at.or_else(|| {
-            self.delay
-                .map(|secs| now + chrono::Duration::seconds(i64::from(secs)))
-        });
-        // a schedule with no run is refused by its upsert: declared again as it is, it is not
+        let delay = self
+            .delay
+            .map(|secs| i32::try_from(secs).ok().filter(|&secs| secs <= MAX_DELAY));
+        if delay == Some(None) {
+            errors.add("delay", format!("must be at most {MAX_DELAY}"));
+        }
+        let delay = delay.flatten();
+        // a schedule with no run is refused by its upsert: an unchanged declaration is not
         let schedule = self.schedule(&mut errors);
         if self.key.as_deref().is_some_and(|key| !is_key(key)) {
             errors.add("key", KEY_RULE);
@@ -296,15 +302,31 @@ impl JobRequest {
             callback,
             callback_as: None,
         };
-        Ok(JobCreate {
-            meta,
-            headers: Some(headers),
-            body,
-            at,
-            schedule,
-            key: self.key,
+        // a schedule keeps `at` and `delay` as they came: it is compared with them
+        if let Some(schedule) = schedule {
+            return Ok(NewJob::Schedule(ScheduleCreate {
+                key: self.key,
+                schedule,
+                start_at: self.at,
+                delay,
+                meta: meta.normalized(options),
+                headers: Some(headers),
+                body: (!body.is_empty()).then_some(body),
+            }));
         }
-        .normalized(options, now))
+        let at = self
+            .at
+            .or_else(|| delay.map(|secs| now + chrono::Duration::seconds(i64::from(secs))));
+        Ok(NewJob::Job(
+            JobCreate {
+                meta,
+                headers: Some(headers),
+                body,
+                at,
+                key: self.key,
+            }
+            .normalized(options, now),
+        ))
     }
 
     /// The schedule of `cron` or `interval`, `tz` and `until`; `None` when the job does not
@@ -433,7 +455,7 @@ mod tests {
             r#"{"method":"POST","url":"https://example.com","delay":2,
                 "headers":{"X-Test":"hello"},"body":{"n":18446744073709551617}}"#,
         )?;
-        let job = prepare(spec).expect("valid job");
+        let job = prepare(spec).expect("valid job").into_job().expect("a job");
         assert!(
             matches!(&job.meta.sink, JobSink::Http(http) if http.method == hyper::Method::POST)
         );
@@ -500,7 +522,7 @@ mod tests {
         )?;
         let callback = prepare(spec)
             .expect("callback")
-            .meta
+            .into_meta()
             .callback
             .expect("callback");
         assert_eq!(callback.method, Some(Method::PUT));
@@ -519,7 +541,7 @@ mod tests {
         )?;
         let callback = prepare(spec)
             .expect("callback")
-            .meta
+            .into_meta()
             .callback
             .expect("callback");
         assert_eq!(callback.mode, CallbackMode::Webhook);
@@ -547,13 +569,24 @@ mod tests {
             r#"{"url":"noop://x","retry":null}"#,
         ] {
             let spec = serde_json::from_str(meta)?;
-            assert_eq!(prepare(spec).expect(meta).meta.retry, None, "{meta}");
+            assert_eq!(
+                prepare(spec)
+                    .expect(meta)
+                    .into_job()
+                    .expect("a job")
+                    .meta
+                    .retry,
+                None,
+                "{meta}"
+            );
         }
         let job = prepare(serde_json::from_str(
             r#"{"url":"noop://x","retry":"5|exponential|2",
                 "callback":{"url":"https://example.com/cb","retry":"none"}}"#,
         )?)
-        .expect("valid job");
+        .expect("valid job")
+        .into_job()
+        .expect("a job");
         assert_eq!(
             job.meta.retry,
             Some(JobRetry::Exponential {
@@ -572,7 +605,9 @@ mod tests {
             r#"{"method":"post","url":"https://example.com","at":0,
                 "callback":{"url":"https://example.com/cb","flow_key":""}}"#,
         )?)
-        .expect("valid job");
+        .expect("valid job")
+        .into_job()
+        .expect("a job");
         assert!(matches!(&job.meta.sink, JobSink::Http(http) if http.method == Method::POST));
         assert_eq!(job.meta.callback.expect("callback").flow_key, None);
         assert_eq!(job.at, None, "a time of the past is now");
@@ -581,10 +616,12 @@ mod tests {
         let job = prepare(serde_json::from_str(
             r#"{"url":"noop://x","key":"nightly","cron":"0 9 * * *","tz":"Europe/Berlin"}"#,
         )?)
+        .expect("a schedule")
+        .into_schedule()
         .expect("a schedule");
         assert_eq!(job.key.as_deref(), Some("nightly"));
         assert_eq!(
-            job.schedule.map(|s| s.tz),
+            Some(job.schedule.tz),
             Some(TimeZone::get("Europe/Berlin").unwrap())
         );
         for (meta, parameter) in [
@@ -606,7 +643,10 @@ mod tests {
 
         // the sink comes from the url, the method is POST
         let sink = |meta: &str| -> anyhow::Result<JobSink> {
-            Ok(prepare(serde_json::from_str(meta)?).expect(meta).meta.sink)
+            Ok(prepare(serde_json::from_str(meta)?)
+                .expect(meta)
+                .into_meta()
+                .sink)
         };
         assert!(matches!(
             sink(r#"{"url":"https://example.com"}"#)?,
@@ -675,7 +715,7 @@ mod tests {
     }
 
     /// A schedule as `PUT /api/v1/schedules/nightly` declares it: the id is the key.
-    fn declare(json: &str) -> Result<JobCreate, Vec<ParamError>> {
+    fn declare(json: &str) -> Result<NewJob, Vec<ParamError>> {
         let mut request = serde_json::from_str::<JobRequest>(json).expect("job");
         request.key = Some("nightly".to_owned());
         request.validate(
@@ -699,16 +739,18 @@ mod tests {
         let job = declare(&format!(
             r#"{{{META},"cron":"*/5 * * * *","until":"2100-01-01T00:00:00Z"}}"#
         ))
-        .expect("valid schedule");
+        .expect("valid schedule")
+        .into_schedule()
+        .expect("a schedule");
         assert!(matches!(
             job.schedule,
-            Some(JobSchedule {
+            JobSchedule {
                 rule: ScheduleRule::Cron(_),
                 ..
-            })
+            }
         ));
         assert_eq!(
-            job.schedule.as_ref().and_then(|s| s.until),
+            job.schedule.until,
             JobSchedule::from_unix_secs(4_102_444_800)
         );
         assert_eq!(
@@ -718,14 +760,17 @@ mod tests {
         );
         assert_eq!(job.key.as_deref(), Some("nightly"));
 
-        let job = declare(&format!(r#"{{{META},"interval":300}}"#)).expect("valid schedule");
+        let job = declare(&format!(r#"{{{META},"interval":300}}"#))
+            .expect("valid schedule")
+            .into_schedule()
+            .expect("a schedule");
         assert_eq!(
             job.schedule,
-            Some(JobSchedule {
+            JobSchedule {
                 rule: ScheduleRule::Interval(300),
                 tz: TimeZone::UTC,
                 until: None
-            })
+            }
         );
         assert_eq!(
             job.key.as_deref(),
@@ -769,13 +814,15 @@ mod tests {
         let job = declare(&format!(
             r#"{{{META},"cron":"0 9 * * *","tz":"Europe/Berlin"}}"#
         ))
-        .expect("valid schedule");
-        assert_eq!(
-            job.schedule.map(|s| s.tz),
-            Some(TimeZone::get("Europe/Berlin").unwrap())
-        );
-        let job = declare(&format!(r#"{{{META},"cron":"0 9 * * *"}}"#)).expect("valid schedule");
-        assert_eq!(job.schedule.map(|s| s.tz), Some(TimeZone::UTC));
+        .expect("valid schedule")
+        .into_schedule()
+        .expect("a schedule");
+        assert_eq!(job.schedule.tz, TimeZone::get("Europe/Berlin").unwrap());
+        let job = declare(&format!(r#"{{{META},"cron":"0 9 * * *"}}"#))
+            .expect("valid schedule")
+            .into_schedule()
+            .expect("a schedule");
+        assert_eq!(job.schedule.tz, TimeZone::UTC);
     }
 
     #[test]
@@ -783,7 +830,9 @@ mod tests {
         let job = declare(&format!(
             r#"{{{META},"interval":3600,"until":"1970-01-01T00:00:01Z"}}"#
         ))
-        .expect("valid: the declaration is as it is declared again");
-        assert!(job.schedule.is_some());
+        .expect("valid: the declaration is as it is declared again")
+        .into_schedule()
+        .expect("a schedule");
+        assert_eq!(job.schedule.until, JobSchedule::from_unix_secs(1));
     }
 }

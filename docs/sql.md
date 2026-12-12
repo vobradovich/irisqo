@@ -59,23 +59,78 @@ CREATE TABLE flows (
 
 ### Schedules
 
-`next_id` is the waiting job, which is the template of the next run. `rule`: digits only is an interval in seconds, otherwise cron. The runs missed in downtime are one late run (see [Schedules](json-v1.md#schedules)).
-
-A removal deletes the waiting run from `scheduled` first and the job only by what that `DELETE` returned: it waits for
-a promotion in flight, and a run already moved to `enqueued` stays (a `DELETE FROM jobs` by a subquery would see the
-old snapshot and cascade over the promoted job).
+A schedule stores its declaration and its state. Every run is made from the declaration (`meta`, `headers`, `body`),
+never from a job, so a schedule outlives its jobs: a long pause or retention breaks nothing. `rule`: digits only is
+an interval in seconds, otherwise cron. The behavior of the API is in [Schedules](json-v1.md#schedules).
 
 ```sql
 CREATE TABLE schedules (
     schedule_id text PRIMARY KEY,
+    -- the declaration: when
     rule        text NOT NULL,                -- '300' or '0 9 * * 1-5'
     tz          text NOT NULL DEFAULT 'UTC',  -- of a cron schedule
-    next_id     bigint NULL,                  -- the waiting run
-    next_at     timestamptz NULL,             -- the time of the next run
     until       timestamptz NULL,
-    paused      boolean NOT NULL DEFAULT false
+    start_at    timestamptz NULL,             -- `at` as declared, a time that has passed stays
+    delay       int NULL,                     -- `delay` as declared, seconds; then start_at is NULL
+    -- the declaration: what, the template of a run
+    meta        jsonb NOT NULL,               -- with the trace context of the declaration
+    headers     jsonb NULL,
+    body        bytea NULL,
+    -- the state
+    paused      boolean NOT NULL DEFAULT false,
+    next_id     bigint NULL,
+    next_at     timestamptz NULL,
+    last_id     bigint NULL
 );
 ```
+
+| Column | Role |
+|---|---|
+| `next_id` | The current run: the only job that advances the schedule, once. `NULL` when there is none. |
+| `next_at` | The time of the next run. `NULL`: the schedule is finished. It moves on also on a pause, so a slot is counted once. |
+| `last_id` | The last run created, the answer of a declaration. Not a foreign key: the job may be deleted. |
+| `paused` | No run is created until a resume. |
+
+Every transition locks the row (`FOR UPDATE`, an `UPDATE`, or the conflict of the upsert) and decides by its latest
+version, in statements after the lock, which see a new snapshot: a completion that held the lock is seen.
+
+| Operation | Effect |
+|---|---|
+| `upsert` | One `INSERT … ON CONFLICT DO UPDATE … WHERE` the stored `rule`, `tz`, `until`, `start_at`, `delay`, `meta` without the trace context, `headers` and `body` are distinct: it locks the row also when they are not, and returns nothing then (unchanged: nothing more). New (`last_id IS NULL`) or changed: cancels the pending run and creates the next one, unless paused (`next_id = NULL`, `next_at` is the time it runs at after a resume). No run by `until`: `400`, the declaration rolled back. |
+| `create_run` | The one way to create a run: the job from the declaration, key `{schedule_id}-{ulid}`, `scheduled_at = next_at`, its `scheduled` and `history` rows; `next_id = last_id = id`. |
+| `advance` | Only when `next_id = job_id`: the time is `next(max(next_at, now))`. Creates the run; on a pause only `next_id = NULL` and `next_at`; no time left: both `NULL`. |
+| `pause` | `paused = true`, cancels the pending run. `next_id` stays: a manual retry of that run takes its slot. |
+| `resume` | `paused = false`. Nothing more while `next_id` is pending or running (any queue table). Else a run at `next_at` if it is ahead, at `next(now)` if it has passed; with `next_at` `NULL` it stays finished. |
+| `delete` | Deletes the schedule and its run still in `scheduled`. |
+
+Why:
+
+- The comparison covers only the columns of the declaration, no clock, queue or history: the same request is the same
+  whatever the schedule is doing. `upsert` takes `ScheduleCreate` apart field by field, so a new field must be named
+  there, next to the comparison; the compiler does not check that the comparison has it.
+- A running job of a replaced run goes on and advances nothing: its id is not `next_id` any more.
+- `advance` runs in the transaction of the result, so the result and the next run are one transition. A rule that no
+  longer parses (a cron library that changed) is logged and stops the schedule (`next_id = NULL`): an error would roll
+  the result back and the job would be delivered again after its lease, for ever. A resume of it is a server error.
+- A delete removes the run from `scheduled` first and the job only by what that `DELETE` returned: it waits for a
+  promotion in flight, and a run already in `enqueued` stays (a `DELETE FROM jobs` by a subquery would see the old
+  snapshot and cascade over the promoted job).
+- Retention (`purge_schedules`) deletes a schedule with `NOT paused AND next_at IS NULL AND NOT EXISTS (jobs)` on the
+  deleted row: a concurrent declaration or resume that gives it a time is seen by the re-check of the delete.
+
+#### Migration 0003
+
+Adds the declaration columns and `last_id`, and fills them from the `next_id` job (`meta`, `headers`, `body`;
+`last_id = next_id`); `start_at` and `delay` cannot be recovered and stay `NULL`. Then:
+
+- A schedule whose `next_id` job is gone (retention took it) is deleted: the next declaration creates it again.
+- A schedule whose `next_id` run is not pending or running is finished (`next_id = next_at = NULL`) when its `until`
+  has passed, or when it is not paused and that run is `completed` or `failed`: the old code created the next run in
+  the transaction of the result, so such a run was the last one. A `cancelled` run or a pause leaves it stopped, and a
+  resume goes on. A last run still pending keeps `next_id` and finishes the schedule when it is processed.
+
+Then `meta` is `NOT NULL`; `require_schema` checks `schedules.meta`. The upgrade is in
+[migrations.md](migrations.md#upgrading-to-the-schedule-declaration).
 
 ### Jobs: what to run (immutable)
 
@@ -98,7 +153,7 @@ CREATE INDEX ix_jobs_schedule_id ON jobs (schedule_id) WHERE schedule_id IS NOT 
 CREATE INDEX ix_jobs_parent_id   ON jobs (parent_id, id) WHERE parent_id IS NOT NULL;
 ```
 
-`scheduled_at` (`Irisqo-Scheduled-At`) is written with the run, the same value as `schedules.next_at`, and never
+`scheduled_at` (`Irisqo-Scheduled-At`) is written with the run, the same value as `schedules.next_at` then, and never
 updated: `next_at` moves on to the next run, so a retry, even from the dead letters, still tells which run it is.
 
 ## States
