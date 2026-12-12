@@ -169,6 +169,31 @@ async fn form_creates_the_job(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The store checks that a schedule has a run before its `until`; the form shows it by field.
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_schedule_form_with_no_run_left_shows_the_error_of_until(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let body = "method=POST&url=https%3A%2F%2Fexample.com&repeat=interval&interval=60&until=2000-01-01T00%3A00&when=now&retry=none";
+    let (status, _, html) = send(
+        &state,
+        Method::POST,
+        &format!("http://{addr}/ui/jobs"),
+        true,
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        html.contains("the schedule has no run before it ends"),
+        "{html}"
+    );
+    assert!(html.contains("aria-describedby=\"until-error\""), "{html}");
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn form_errors_are_shown_by_field(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state(pool.clone());

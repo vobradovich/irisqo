@@ -69,12 +69,9 @@ pub async fn upsert(
     };
     // a run is always in the future: a `job.at` of the past counts as now
     let now = Utc::now();
-    let Some(at) = schedule.next(job.at.map_or(now, |at| at.max(now))) else {
-        return Err(Error::invalid(
-            "until",
-            "the schedule has no run before it ends",
-        ));
-    };
+    let at = schedule
+        .first_run(job.at.map_or(now, |at| at.max(now)))
+        .map_err(|parameter| Error::invalid(parameter, "the schedule has no run before it ends"))?;
     let (schedule_id, rule, until) = (
         schedule_id.to_owned(),
         schedule.rule.to_string(),

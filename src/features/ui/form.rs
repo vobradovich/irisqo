@@ -325,9 +325,7 @@ impl JobForm {
             Ok(job) if errors.is_empty() => Ok(job),
             Ok(_) => Err(errors),
             Err(param_errors) => {
-                for ParamError { parameter, detail } in param_errors {
-                    errors.entry(field_of(&parameter)).or_insert(detail);
-                }
+                add_field_errors(&mut errors, param_errors);
                 Err(errors)
             }
         }
@@ -382,6 +380,16 @@ const FIELDS: [&str; 11] = [
     "url", "headers", "key", "delay", "at", "interval", "cron", "until", "timeout", "flow_key",
     "priority",
 ];
+
+/// The errors of job fields by form field, the first one of each.
+pub fn add_field_errors(
+    errors: &mut BTreeMap<&'static str, String>,
+    param_errors: Vec<ParamError>,
+) {
+    for ParamError { parameter, detail } in param_errors {
+        errors.entry(field_of(&parameter)).or_insert(detail);
+    }
+}
 
 /// The form field of a job field: the field itself, but for the ones that the form splits or
 /// moves; `url` for one that the form has no place for (`method`, `body`).
