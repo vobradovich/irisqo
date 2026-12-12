@@ -143,17 +143,20 @@ after it has passed, `delay` as the number of seconds; leaving out one that was 
 | any | unchanged | nothing: the run, its time and the pause stay | `200`, the last run |
 | not paused | changed | the pending run is replaced | `200`, the new run |
 | paused | changed | the pending run is cancelled; it stays paused and runs at the new time after a `resume` | `200`, the last run |
+| any | changed, the current run running or waiting for a retry | the run goes on; the next run is the first of the new declaration, made when the run ends (the next time of its rule, if that time has passed) | `200`, the last run |
 | new, or changed | no run by `until` | nothing | `400` |
 
 The last run keeps its `id` after retention deleted its job; its `key` is then omitted.
 
 **Runs.** Each run is a new job; a running job, and a retry of it, keep their own request. Only the current run
-advances the schedule, once, to the next time of the rule after `max(its time, now)`. The schedule is finished when no
-time is left by `until`.
+advances the schedule, once, to the next time of the rule after `max(its time, now)`: the runs a schedule makes never
+overlap (a run retried by hand runs on its own), and the times of the rule passed during a long run (and its retries)
+are dropped. The schedule is finished when no time is left by `until`.
 
-**Pause and resume.** A pause cancels the pending run; retried by hand, that run still takes its slot. A `resume`
-makes the next run when none is pending or running, also after the current run was cancelled or deleted (an unchanged
-declaration does not); a finished schedule stays finished.
+**Pause and resume.** A pause cancels the pending run if it has not started (a running run and its retries go on);
+retried by hand, that run still takes its slot. A `resume` makes the next run when none is pending or running, also
+after the current run was cancelled or deleted (an unchanged declaration does not); a finished schedule stays
+finished.
 
 **Retention** deletes a schedule only when it is finished, not paused and has no jobs left.
 

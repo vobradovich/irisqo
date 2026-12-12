@@ -243,7 +243,7 @@ DELETE {{host}}/api/v1/schedules/{id}
 A new job or schedule returns `201 Created`, an existing one `200 OK`: a repeated job key returns that job. An
 unchanged schedule declaration changes nothing, so a service can declare its schedules at every start without
 replacing a pending run or lifting a pause. A changed one replaces the pending run, unless the schedule is paused; a
-running job finishes with its own request. See [JSON v1](docs/json-v1.md#schedules).
+run that has started (running, or waiting for a retry) finishes with its own request, and the next run is the new one. See [JSON v1](docs/json-v1.md#schedules).
 
 `cron` has 5 fields (`minute hour day month weekday`) or 6 with seconds first; weekdays are
 `0`–`7` from Sunday (`0` and `7`) or names (`MON`). It runs by the clock of `tz` (an IANA name,

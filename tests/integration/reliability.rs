@@ -2143,6 +2143,7 @@ async fn complete_in_flow(
     let completion = Completion {
         job_id: job.job.id,
         schedule_id: None,
+        scheduled_at: None,
         result: irisqo::features::results::JobResult::none(job.attempt),
         callback: None,
         flow_key: Some(flow.to_owned()),
@@ -2277,6 +2278,7 @@ async fn a_callback_of_a_flow_is_handed_to_the_promoter(pool: PgPool) -> anyhow:
     let completion = Completion {
         job_id: id,
         schedule_id: None,
+        scheduled_at: None,
         result: irisqo::features::results::JobResult::none(job.attempt),
         callback: Some(Box::new(callback)),
         flow_key: None,

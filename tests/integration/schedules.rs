@@ -88,6 +88,23 @@ impl Api {
             .expect("count")
     }
 
+    /// The attempt of a run waiting in `scheduled`: above 0, a retry.
+    async fn attempt(&self, job_id: i64) -> i32 {
+        sqlx::query_scalar("SELECT attempt FROM scheduled WHERE id = $1")
+            .bind(job_id)
+            .fetch_one(&self.pool)
+            .await
+            .expect("a scheduled run")
+    }
+
+    async fn timeout(&self, job_id: i64) -> i64 {
+        sqlx::query_scalar("SELECT (meta->>'timeout')::bigint FROM jobs WHERE id = $1")
+            .bind(job_id)
+            .fetch_one(&self.pool)
+            .await
+            .expect("the timeout")
+    }
+
     /// Takes the run `next_id` of the schedule to the workers, as the scheduler does when its time
     /// comes, and claims it: it is running.
     async fn start(&self, schedule_id: &str) -> Vec<JobWithAttempt> {
@@ -132,6 +149,14 @@ impl Api {
 
 fn interval(extra: &str) -> String {
     format!(r#"{{"url":"noop://x","interval":3600{extra}}}"#)
+}
+
+/// An [`interval`] whose run fails and is retried once, an hour later.
+fn retried(addr: SocketAddr, extra: &str) -> String {
+    format!(
+        r#"{{"url":"http://{addr}/echo?status=503","interval":3600{extra},
+        "retry":{{"policy":"fixed","count":1,"delay":3600}}}}"#
+    )
 }
 
 /// The next full hour: the time of the first run of an interval of an hour.
@@ -343,6 +368,251 @@ async fn a_declaration_with_no_run_before_until_is_refused_and_changes_nothing(
     )
     .await;
     assert_eq!(created, 0, "the schedule that was refused is not there");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_changed_declaration_during_a_run_or_its_retry_applies_from_the_next_run(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let declaration = |timeout: i64| retried(api.addr, &format!(r#","timeout":{timeout}"#));
+    let old = api.declare("s", &declaration(1000)).await;
+
+    // running: the run goes on and stays the current one, no second run
+    let running = api.start("s").await;
+    let before = api.row("s").await;
+    let declared = api.declare("s", &declaration(2000)).await;
+    assert_eq!((declared.status, declared.id), (StatusCode::OK, old.id));
+    assert_eq!(
+        api.row("s").await,
+        Row {
+            next_id: Some(old.id),
+            last_id: Some(old.id),
+            ..before
+        }
+    );
+    assert_eq!(api.runs("s").await, 1);
+
+    // its retry is waiting: the same
+    api.finish(running).await;
+    assert_eq!(api.attempt(old.id).await, 1);
+    let declared = api.declare("s", &declaration(3000)).await;
+    assert_eq!((declared.status, declared.id), (StatusCode::OK, old.id));
+    assert_eq!(api.runs("s").await, 1);
+
+    // its result makes the next run from the last declaration
+    api.complete("s").await;
+    let row = api.row("s").await;
+    assert_ne!(row.next_id, Some(old.id));
+    assert_eq!(api.runs("s").await, 2);
+    assert_eq!(api.timeout(row.next_id.expect("the next run")).await, 3000);
+    assert_eq!(
+        common::count(
+            &pool,
+            "SELECT count(*) FROM history WHERE kind = 'cancelled'"
+        )
+        .await,
+        0
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_changed_declaration_after_the_current_run_was_cancelled_makes_a_new_run(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool).await;
+    let old = api.declare("s", &interval("")).await;
+    assert_eq!(
+        api.post(&format!("jobs/{}/cancel", old.id)).await,
+        StatusCode::NO_CONTENT
+    );
+
+    // the run is processed, not in a queue: nothing goes on, the declaration makes a run
+    let declared = api.declare("s", &interval(r#","timeout":4321"#)).await;
+    assert_eq!(declared.status, StatusCode::OK);
+    assert_ne!(declared.id, old.id);
+    assert_eq!(api.row("s").await.next_id, Some(declared.id));
+    assert_eq!(api.timeout(declared.id).await, 4321);
+    assert_eq!(api.runs("s").await, 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_changed_declaration_during_a_claim_in_flight_leaves_the_claimed_run_alone(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let old = api.declare("s", &interval("")).await;
+    common::enqueue_all_scheduled(&api.state).await;
+
+    // a worker claims the run and has not committed: the cancel waits for it
+    let mut claim = pool.begin().await?;
+    sqlx::query(
+        "WITH e AS (DELETE FROM enqueued WHERE id = $1 RETURNING id, attempt)
+        INSERT INTO claimed(id, attempt, instance_id, until)
+        SELECT id, attempt, 'worker', now() + interval '1 hour' FROM e",
+    )
+    .bind(old.id)
+    .execute(&mut *claim)
+    .await?;
+    let changed = interval(r#","timeout":4321"#);
+    let (declared, committed) = tokio::join!(api.declare("s", &changed), async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        claim.commit().await
+    });
+    committed?;
+
+    assert_eq!((declared.status, declared.id), (StatusCode::OK, old.id));
+    assert_eq!(api.row("s").await.next_id, Some(old.id));
+    assert_eq!(api.runs("s").await, 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_pause_keeps_the_retry_of_a_run_that_has_started(pool: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let run = api.declare("s", &retried(api.addr, "")).await;
+    let running = api.start("s").await;
+    api.finish(running).await;
+
+    assert_eq!(api.post("schedules/s/pause").await, StatusCode::NO_CONTENT);
+    assert_eq!(api.attempt(run.id).await, 1);
+    assert_eq!(api.row("s").await.next_id, Some(run.id));
+
+    // its last attempt fails: paused, the schedule keeps only its next time
+    api.complete("s").await;
+    let row = api.row("s").await;
+    assert_eq!((row.next_id, row.paused), (None, true));
+    assert_eq!(api.runs("s").await, 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_changed_declaration_during_a_run_gives_the_next_run_its_first_time(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool).await;
+    const YEAR_2099: i64 = YEAR_2100 - 365 * 86_400;
+    let at = |secs: i64| format!(r#","at":{secs}"#);
+
+    api.declare("at", &interval("")).await;
+    let running = api.start("at").await;
+    api.declare("at", &interval(&at(YEAR_2100))).await;
+    assert_eq!(api.row("at").await.next_at, Some(time(YEAR_2100 + 3600)));
+    api.finish(running).await;
+    assert_eq!(api.row("at").await.next_at, Some(time(YEAR_2100 + 3600)));
+
+    // the last declaration wins: an earlier `at`, or none
+    // `Some`: the time of the next run, `None`: one before 2099
+    for (id, last, next) in [
+        ("earlier", at(YEAR_2099), Some(YEAR_2099 + 3600)),
+        ("none", String::new(), None),
+    ] {
+        api.declare(id, &interval("")).await;
+        let running = api.start(id).await;
+        api.declare(id, &interval(&at(YEAR_2100))).await;
+        api.declare(id, &interval(&format!(r#"{last},"timeout":4321"#)))
+            .await;
+        api.finish(running).await;
+        let next_at = api.row(id).await.next_at.expect("a next run");
+        match next {
+            Some(next) => assert_eq!(next_at, time(next), "{id}"),
+            None => assert!(next_at < time(YEAR_2099), "{id}: {next_at}"),
+        }
+    }
+
+    api.declare("delay", &interval("")).await;
+    let running = api.start("delay").await;
+    let start = Utc::now() + Duration::seconds(86_400);
+    api.declare("delay", &interval(r#","delay":86400"#)).await;
+    api.finish(running).await;
+    let next_at = api.row("delay").await.next_at.expect("a next run");
+    assert!(
+        next_at > start && next_at <= start + Duration::seconds(3601),
+        "{next_at}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_resume_after_a_changed_declaration_runs_on_the_grid_of_its_rule(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool).await;
+    // the retry of the run waits; a start off the grid, then the retry cancelled by hand
+    let run = api.declare("grid", &retried(api.addr, "")).await;
+    let running = api.start("grid").await;
+    api.finish(running).await;
+    assert_eq!(api.attempt(run.id).await, 1);
+    let off_grid = format!(r#","at":{}"#, YEAR_2100 + 137);
+    api.declare("grid", &retried(api.addr, &off_grid)).await;
+    assert_eq!(
+        api.post(&format!("jobs/{}/cancel", run.id)).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        api.post("schedules/grid/resume").await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(api.row("grid").await.next_at, Some(time(YEAR_2100 + 3600)));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_resume_after_a_changed_declaration_runs_within_its_until(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool).await;
+    // a run of 2100 retried by hand on a pause, then an `until` before it
+    let run = api
+        .declare("until", &interval(&format!(r#","at":{YEAR_2100}"#)))
+        .await;
+    api.post("schedules/until/pause").await;
+    assert_eq!(
+        api.post(&format!("jobs/{}/retry", run.id)).await,
+        StatusCode::NO_CONTENT
+    );
+    let until = Utc::now() + Duration::days(2);
+    api.declare(
+        "until",
+        &interval(&format!(r#","until":{}"#, until.timestamp())),
+    )
+    .await;
+    assert_eq!(
+        api.post(&format!("jobs/{}/cancel", run.id)).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        api.post("schedules/until/resume").await,
+        StatusCode::NO_CONTENT
+    );
+    let next_at = api.row("until").await.next_at.expect("a next run");
+    assert!(next_at <= until, "{next_at}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_changed_declaration_of_a_paused_schedule_during_its_run_leaves_the_run_current(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let old = api.declare("s", &interval("")).await;
+    let running = api.start("s").await;
+    api.post("schedules/s/pause").await;
+
+    let declared = api.declare("s", &interval(r#","timeout":4321"#)).await;
+    assert_eq!((declared.status, declared.id), (StatusCode::OK, old.id));
+    assert_eq!(api.row("s").await.next_id, Some(old.id));
+
+    // a resume while it runs makes no second run
+    assert_eq!(api.post("schedules/s/resume").await, StatusCode::NO_CONTENT);
+    assert_eq!(api.runs("s").await, 1);
+    api.finish(running).await;
+    let row = api.row("s").await;
+    assert_ne!(row.next_id, Some(old.id));
+    assert_eq!(api.runs("s").await, 2);
     Ok(())
 }
 
@@ -767,34 +1037,29 @@ async fn the_run_after_a_changed_declaration_has_its_request_and_a_retried_run_i
     pool: PgPool,
 ) -> anyhow::Result<()> {
     let api = Api::new(pool.clone()).await;
-    let timeout = |id: i64| {
-        sqlx::query_scalar::<_, i64>("SELECT (meta->>'timeout')::bigint FROM jobs WHERE id = $1")
-            .bind(id)
-            .fetch_one(&pool)
-    };
     let old = interval(r#","timeout":111"#);
     let new = interval(r#","timeout":222"#);
     api.declare("s", &old).await;
     api.complete("s").await;
     let second = api.row("s").await.next_id.expect("the second run");
-    assert_eq!(timeout(second).await?, 111);
+    assert_eq!(api.timeout(second).await, 111);
 
     // the second run is taken back by the new declaration, and retried by hand
     let third = api.declare("s", &new).await;
-    assert_eq!(timeout(third.id).await?, 222);
+    assert_eq!(api.timeout(third.id).await, 222);
     assert_eq!(
         api.post(&format!("jobs/{second}/retry")).await,
         StatusCode::NO_CONTENT
     );
     assert_eq!(common::run_enqueued(&api.state).await, 1);
-    assert_eq!(timeout(second).await?, 111, "a job is not changed");
+    assert_eq!(api.timeout(second).await, 111, "a job is not changed");
     assert_eq!(api.row("s").await.next_id, Some(third.id));
 
     // the third run goes on with the new request
     api.complete("s").await;
     let fourth = api.row("s").await.next_id.expect("the fourth run");
     assert_ne!(fourth, third.id);
-    assert_eq!(timeout(fourth).await?, 222);
+    assert_eq!(api.timeout(fourth).await, 222);
     Ok(())
 }
 
