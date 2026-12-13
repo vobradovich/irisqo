@@ -1708,13 +1708,16 @@ async fn the_scheduler_goes_on_past_a_pass_over_mostly_busy_flows(
     Ok(())
 }
 
-/// Mean milliseconds of `n` claims of 64 that try the undeclared flows first.
-async fn mean_claim_ms(state: &irisqo::AppState, n: u32) -> f64 {
-    let start = std::time::Instant::now();
+/// Milliseconds of the fastest of `n` claims of 64 that try the undeclared flows first: the
+/// tests running alongside only add to a time, and a pass over every name is in each claim.
+async fn fastest_claim_ms(state: &irisqo::AppState, n: u32) -> f64 {
+    let mut fastest = f64::INFINITY;
     for _ in 0..n {
+        let start = std::time::Instant::now();
         common::fetch_n(state, 64).await;
+        fastest = fastest.min(start.elapsed().as_secs_f64() * 1000.0);
     }
-    start.elapsed().as_secs_f64() * 1000.0 / f64::from(n)
+    fastest
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
@@ -1734,8 +1737,8 @@ async fn a_claim_does_not_slow_down_with_thousands_of_busy_undeclared_flows(
     hold_one_job_per_flow(&pool).await;
     sqlx::query("ANALYZE").execute(&pool).await?;
 
-    mean_claim_ms(&state, 3).await;
-    let busy = mean_claim_ms(&state, 20).await;
+    fastest_claim_ms(&state, 3).await;
+    let busy = fastest_claim_ms(&state, 20).await;
     assert_eq!(
         common::count(
             &pool,
@@ -1747,7 +1750,7 @@ async fn a_claim_does_not_slow_down_with_thousands_of_busy_undeclared_flows(
     sqlx::raw_sql("DELETE FROM waiting; DELETE FROM claimed WHERE instance_id = 'x'")
         .execute(&pool)
         .await?;
-    let idle = mean_claim_ms(&state, 20).await;
+    let idle = fastest_claim_ms(&state, 20).await;
     // `busy` pays for a pass over 256 names; one over all 10 000 takes 40 ms and more
     assert!(
         busy < idle * 2.0 + 15.0,
