@@ -61,17 +61,17 @@ pub struct JobRequest {
     pub(crate) body: Option<Box<RawValue>>,
     /// Base64 of a binary body, not together with `body`.
     pub(crate) body_base64: Option<String>,
-    /// When the job runs: an RFC 3339 time (a string) or unix seconds (a number); not together
-    /// with `delay`.
+    /// When the job runs: an RFC 3339 time (a string) or unix seconds (a number), to the second;
+    /// not together with `delay`.
     #[serde(default, deserialize_with = "at")]
     #[schema(schema_with = at_schema)]
     pub(crate) at: Option<DateTime<Utc>>,
     /// Seconds from now; not together with `at`.
     #[schema(maximum = 999_999_999)]
     pub(crate) delay: Option<u32>,
-    /// A repeated key returns the existing job while it is kept (`--retention`, `--retention-failed`
-    /// for a failed one). With `cron` or `interval` it is the id of the schedule (a new one when
-    /// absent), and a repeated key declares it again.
+    /// 1 to 255 visible ASCII characters, no space. A repeated key returns the
+    /// existing job while it is kept (`--retention`, `--retention-failed` for a failed one). With
+    /// `cron` or `interval` it is the id of the schedule, and a repeated key declares it again.
     pub(crate) key: Option<String>,
     /// Repeats the job: a cron expression of 5 fields (or 6 with seconds first), or `interval`,
     /// not both.
@@ -114,7 +114,15 @@ fn at_schema() -> utoipa::openapi::Schema {
         .schema_type(Type::Integer)
         .format(Some(SchemaFormat::KnownFormat(KnownFormat::Int64)))
         .examples([1_893_456_000]);
-    utoipa::openapi::Schema::OneOf(OneOfBuilder::new().item(time).item(seconds).build())
+    utoipa::openapi::Schema::OneOf(
+        OneOfBuilder::new()
+            .description(Some(
+                "An RFC 3339 time or unix seconds; a fraction of a second is dropped.",
+            ))
+            .item(time)
+            .item(seconds)
+            .build(),
+    )
 }
 
 /// `tz`: an IANA zone name (`Europe/Berlin`). A fixed offset is not one: it does not follow
@@ -313,6 +321,7 @@ impl JobRequest {
                 meta: meta.normalized(options),
                 headers: Some(headers),
                 body: (!body.is_empty()).then_some(body),
+                expected_version: None,
             }));
         }
         let at = self
@@ -444,6 +453,33 @@ fn normalize_headers(
 mod tests {
     use super::*;
     use crate::models::{CallbackMode, CallbackType};
+
+    #[test]
+    fn a_key_is_visible_ascii_without_a_space() {
+        let options = WorkerOptions::for_tests();
+        let targets = TargetPolicy::allow_all();
+        let prepare = |key: &str| {
+            let spec = serde_json::from_value(serde_json::json!({
+                "url": "https://example.com",
+                "key": key,
+            }))
+            .expect("a request");
+            JobRequest::validate(spec, &options, &targets, Utc::now())
+        };
+        assert!(prepare("order-42").is_ok());
+        for key in [
+            " order-42",
+            "order-42\t",
+            "order 42",
+            "order\u{a0}42",
+            "order\u{7}42",
+            "заказ-42",
+            "order-42é",
+        ] {
+            let errors = prepare(key).expect_err(key);
+            assert_eq!(errors[0].parameter, "key", "{key:?}");
+        }
+    }
 
     #[test]
     fn json_job_preparation() -> anyhow::Result<()> {
@@ -734,6 +770,14 @@ mod tests {
     }
 
     const META: &str = r#""method":"POST","url":"https://example.com""#;
+
+    #[test]
+    fn a_time_drops_its_fraction_of_a_second() {
+        assert_eq!(
+            JobSchedule::parse_time("2100-01-01T00:00:00.999Z"),
+            JobSchedule::parse_time("4102444800")
+        );
+    }
 
     #[test]
     fn a_schedule_comes_with_the_job_of_its_runs() {

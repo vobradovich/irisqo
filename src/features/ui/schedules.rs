@@ -14,7 +14,10 @@ use url::form_urlencoded;
 
 use super::{
     Live, Nav, back, is_htmx, not_found, redirect, server_error,
-    views::{BODY_MAX, JobRowView, RequestView, filters, method_url, relative, schedule_path, utc},
+    views::{
+        BODY_MAX, JobRowView, RequestView, filters, method_url, relative, rule_time, schedule_path,
+        utc,
+    },
 };
 use crate::{
     db::{self, jobview::JobStatus},
@@ -295,10 +298,7 @@ impl ScheduleDetailView {
             .iter()
             .take(page)
             .map(|job| {
-                let (rule_at, rule_title) = match job.rule_at {
-                    Some(at) => (relative((at - now).num_seconds()), utc(at)),
-                    None => ("run now".into(), "started by hand, not by the rule".into()),
-                };
+                let (rule_at, rule_title) = rule_time(job.rule_at, now);
                 RunView {
                     row: JobRowView::new(job, now),
                     rule_at,

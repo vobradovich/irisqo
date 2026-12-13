@@ -44,6 +44,11 @@ struct Declared {
     paused: bool,
 }
 
+/// The version of a declaration (`s`): a hash of what `upsert` compares. jsonb as text has its
+/// keys sorted, and the body is hashed on its own, not written out as hex.
+const VERSION: &str = "md5(row(s.rule, s.tz, s.until, s.start_at, s.delay,
+    s.meta - 'traceparent' - 'tracestate', s.headers, md5(s.body))::text)";
+
 /// Declares a schedule (docs/sql.md): a new one gets its first run, an unchanged declaration
 /// changes nothing, a changed one replaces the pending run or follows the running one.
 pub async fn upsert(
@@ -79,11 +84,31 @@ pub async fn upsert(
         meta,
         headers,
         body,
+        expected_version,
     } = &declaration;
     let schedule_id = key.clone().unwrap_or_else(new_ulid);
     let now = Utc::now();
 
     let mut tx = pool.begin().await?;
+    if let Some(expected) = expected_version {
+        // the lock the upsert takes, taken first: nothing changes the version checked until the
+        // commit; NO KEY, so the runs inserted meanwhile (their foreign key) do not wait
+        let sql = format!(
+            "SELECT {VERSION} FROM schedules AS s WHERE s.schedule_id = $1 FOR NO KEY UPDATE"
+        );
+        let stored: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(&schedule_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        match stored {
+            None => Err(Error::invalid("version", "the schedule is gone."))?,
+            Some(stored) if stored != *expected => Err(Error::invalid(
+                "version",
+                "the schedule changed since the form was opened: open it again.",
+            ))?,
+            Some(_) => {}
+        }
+    }
     let declared = sqlx::query_as::<_, Declared>(SQL_UPSERT)
         .bind(&schedule_id)
         .bind(rule.to_string())
@@ -489,4 +514,64 @@ pub async fn delete(pool: &Pool<Postgres>, schedule_id: &str) -> Result<u64, Err
     let res = sqlx::query(SQL).bind(schedule_id).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(res.rows_affected())
+}
+
+/// A stored declaration with its version.
+#[derive(sqlx::FromRow)]
+struct DeclarationRow {
+    rule: String,
+    tz: String,
+    until: Option<DateTime<Utc>>,
+    start_at: Option<DateTime<Utc>>,
+    delay: Option<i32>,
+    #[sqlx(json)]
+    meta: JobMeta,
+    #[sqlx(json(nullable))]
+    headers: Option<HashMap<String, String>>,
+    body: Option<Vec<u8>>,
+    version: String,
+}
+
+/// The declaration of a schedule as stored, at its version ([`VERSION`]): what declares it again
+/// unchanged.
+pub async fn get_declaration(
+    pool: &Pool<Postgres>,
+    schedule_id: &str,
+) -> Result<Option<ScheduleCreate>, Error> {
+    let sql = format!(
+        "SELECT s.rule, s.tz, s.until, s.start_at, s.delay, s.meta, s.headers, s.body,
+            {VERSION} AS version
+        FROM schedules AS s WHERE s.schedule_id = $1"
+    );
+    let row = sqlx::query_as::<_, DeclarationRow>(sqlx::AssertSqlSafe(sql))
+        .bind(schedule_id)
+        .fetch_optional(pool)
+        .await?;
+    let Some(DeclarationRow {
+        rule,
+        tz,
+        until,
+        start_at,
+        delay,
+        meta,
+        headers,
+        body,
+        version,
+    }) = row
+    else {
+        return Ok(None);
+    };
+    let schedule = JobSchedule::from_row(&rule, &tz, until)
+        .map_err(|e| Error::invalid(e.parameter, e.detail))?;
+    let declaration = ScheduleCreate {
+        key: Some(schedule_id.to_owned()),
+        schedule,
+        start_at,
+        delay,
+        meta,
+        headers,
+        body: body.map(Into::into),
+        expected_version: Some(version),
+    };
+    Ok(Some(declaration))
 }

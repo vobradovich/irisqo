@@ -926,6 +926,7 @@ components:
       - url
       properties:
         at:
+          description: An RFC 3339 time or unix seconds; a fraction of a second is dropped.
           type: string
           format: date-time
           example: 2030-01-01T00:00:00Z
@@ -967,9 +968,9 @@ components:
         key:
           type: string
           description: |-
-            A repeated key returns the existing job while it is kept (`--retention`, `--retention-failed`
-            for a failed one). With `cron` or `interval` it is the id of the schedule (a new one when
-            absent), and a repeated key declares it again.
+            1 to 255 visible ASCII characters, no space. A repeated key returns the
+            existing job while it is kept (`--retention`, `--retention-failed` for a failed one). With
+            `cron` or `interval` it is the id of the schedule, and a repeated key declares it again.
           nullable: true
         method:
           type: string
@@ -996,6 +997,7 @@ components:
           description: The IANA zone of `cron` (`Europe/Berlin`), default UTC; only with `cron` or `interval`.
           nullable: true
         until:
+          description: An RFC 3339 time or unix seconds; a fraction of a second is dropped.
           type: string
           format: date-time
           example: 2030-01-01T00:00:00Z

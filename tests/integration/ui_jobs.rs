@@ -652,3 +652,86 @@ async fn row_actions_go_back_to_the_page_as_it_was(pool: PgPool) -> anyhow::Resu
     assert_eq!(back, "/ui/flows?show=paused&live=0");
     Ok(())
 }
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn the_ui_clones_a_job_with_its_callback_and_its_hidden_values_only_for_their_origin_never_showing_them(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let ui = |path: &str| format!("http://{addr}{path}");
+    let get = async |path: &str| {
+        let response = common::request(&state, Method::GET, &ui(path)).await;
+        (response.status(), common::text(response).await)
+    };
+    let post = async |form: String| {
+        let response = common::send(&state, Method::POST, &ui("/ui/jobs"), &[], &form).await;
+        (response.status(), common::text(response).await)
+    };
+    let json = format!(
+        r#"{{"method":"PUT","url":"http://{addr}/echo","headers":{{"authorization":"Bearer s"}},
+            "body":"hello","callback":{{"url":"http://{addr}/echo"}},"delay":3600}}"#
+    );
+    let response = common::send(
+        &state,
+        Method::POST,
+        &ui("/api/v1/jobs"),
+        &[("content-type", "application/json")],
+        &json,
+    )
+    .await;
+    let source: i64 = common::header(&response, "irisqo-job-id")
+        .and_then(|v| v.parse().ok())
+        .expect("job id");
+
+    let (status, page) = get(&format!("/ui/jobs/{source}/clone")).await;
+    assert_eq!(status, StatusCode::OK);
+    for text in [
+        format!("Clone job {source}"),
+        format!(r#"name="clone_of" value="{source}""#),
+        "••••".to_owned(),
+        "\nhello</textarea>".to_owned(),
+    ] {
+        assert!(page.contains(&text), "{text}: {page}");
+    }
+    assert!(!page.contains("Bearer s"), "{page}");
+    let (_, page) = get(&format!("/ui/jobs/{source}")).await;
+    assert!(
+        page.contains(&format!("href=\"/ui/jobs/{source}/clone\"")),
+        "{page}"
+    );
+
+    let form = |url: &str, when: &str| {
+        format!(
+            "method=PUT&url={url}&content_type=&body=hello&{when}&repeat=once&retry=none&clone_of={source}&header_name=authorization&header_value=%E2%80%A2%E2%80%A2%E2%80%A2%E2%80%A2"
+        )
+    };
+    let here = format!("http%3A%2F%2F{addr}%2Fecho");
+    let (status, html) = post(form(&here, "when=delay&delay=x")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        html.contains("••••") && !html.contains("Bearer s"),
+        "a rejected form shows the value hidden: {html}"
+    );
+    let (status, html) = post(form("http%3A%2F%2Fexample.com%2Fecho", "when=now")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(html.contains("enter them again"), "{html}");
+
+    let (_, html) = post(form(&here, "when=now")).await;
+    assert!(html.contains("queued"), "{html}");
+    let (clone, parent, same): (i64, Option<i64>, bool) = sqlx::query_as(
+        "SELECT c.id, c.parent_id, c.headers = s.headers AND c.meta->'callback' = s.meta->'callback'
+        FROM jobs c, jobs s WHERE s.id = $1 AND c.id <> s.id",
+    )
+    .bind(source)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(parent, None, "a clone is a new job, not a child");
+    assert!(same, "the hidden value and the callback are kept");
+    let (_, page) = get(&format!("/ui/jobs/{clone}")).await;
+    assert!(!page.contains("<dt>Callback of</dt>"), "{page}");
+
+    let (status, _) = get("/ui/jobs/999999/clone").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}

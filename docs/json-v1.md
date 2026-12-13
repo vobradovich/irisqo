@@ -40,8 +40,8 @@ An optional field set to `null` is the same as one left out, in `retry` and `cal
 | `headers` | object of strings | — | Headers for the target. Names that differ only by case are refused. |
 | `body` | any JSON | — | A string is sent as it is, any other value as JSON text (`content-type` defaults to JSON). |
 | `body_base64` | string | — | Base64 of a binary body. Not together with `body`. |
-| `key` | string | — | A repeated key returns the existing job while it is kept (`--retention`, `--retention-failed` for a failed one). Sent to the target as `Irisqo-Job-Key` when it is ASCII. With `cron` or `interval`, the schedule id. |
-| `at` | string or number | now | RFC 3339 time or unix seconds. Not together with `delay`. A time in the past runs now. |
+| `key` | string | — | 1 to 255 visible ASCII characters, no space. A repeated key returns the existing job while it is kept (`--retention`, `--retention-failed` for a failed one). Sent to the target as `Irisqo-Job-Key` (a key queued with `enqueue_v1` only when it is ASCII). With `cron` or `interval`, the schedule id. |
+| `at` | string or number | now | RFC 3339 time or unix seconds, to the second: a fraction is dropped. Not together with `delay`. A time in the past runs now. |
 | `delay` | number | — | Seconds from now, up to 999999999. Not together with `at`. |
 | `retry` | object or string | no retries | See [Retry](#retry). |
 | `timeout` | number | `--timeout` (3000) | Milliseconds, 1 to 999999999; capped by `--max-timeout`. |

@@ -18,6 +18,7 @@
       <form method="post" action="{{ href }}/run" hx-post="{{ href }}/run" hx-confirm="Run schedule {{ s.row.id|short_id }} now? Its next run keeps its time.">
         <button type="submit">Run now</button>
       </form>
+      <a href="{{ href }}/edit" role="button" class="secondary">Edit</a>
       <form method="post" action="{{ href }}/delete" hx-post="{{ href }}/delete" hx-confirm="Delete schedule {{ s.row.id|short_id }} and its pending run?">
         <button type="submit" class="secondary danger">Delete</button>
       </form>

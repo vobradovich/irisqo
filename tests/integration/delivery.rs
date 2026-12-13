@@ -74,27 +74,29 @@ async fn only_allowed_headers_are_forwarded(pool: PgPool) -> anyhow::Result<()> 
 async fn delivery_carries_an_ascii_job_key(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state(pool.clone());
     let addr = common::spawn_app(&state).await;
-    // "order-42" and "заказ-42", the second is not a header value
-    let mut ids = Vec::new();
-    for key in ["order-42", "%D0%B7%D0%B0%D0%BA%D0%B0%D0%B7-42"] {
-        let target = format!("http://{addr}/echo?headers=1&_key={key}");
-        let response = common::create(&state, addr, &target).await;
-        assert_eq!(response.status(), StatusCode::CREATED);
-        ids.push(
-            common::header(&response, "irisqo-job-id")
-                .and_then(|v| v.parse::<i64>().ok())
-                .expect("irisqo-job-id"),
-        );
-    }
+    let target = format!("http://{addr}/echo?headers=1&_key=order-42");
+    let response = common::create(&state, addr, &target).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let ascii_id: i64 = common::header(&response, "irisqo-job-id")
+        .and_then(|v| v.parse().ok())
+        .expect("irisqo-job-id");
+    // the API takes only ASCII keys, `enqueue_v1` any: this one is not a header value
+    let other_id: i64 = sqlx::query_scalar("SELECT enqueue_v1($1::jsonb)")
+        .bind(serde_json::json!({
+            "url": format!("http://{addr}/echo?headers=1"),
+            "key": "заказ-42",
+        }))
+        .fetch_one(&pool)
+        .await?;
 
     common::run_enqueued(&state).await;
 
-    let ascii = received_headers(&pool, ids[0]).await;
+    let ascii = received_headers(&pool, ascii_id).await;
     assert_eq!(
         ascii.get("irisqo-job-key").map(String::as_str),
         Some("order-42")
     );
-    let other = received_headers(&pool, ids[1]).await;
+    let other = received_headers(&pool, other_id).await;
     assert!(!other.contains_key("irisqo-job-key"));
     assert!(other.contains_key("irisqo-job-id"));
     Ok(())

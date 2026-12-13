@@ -1,9 +1,14 @@
 {% extends "ui/layout.html" %}
-{% block title %}New job{% endblock %}
+{% block title %}{{ form.title() }}{% endblock %}
 {% block content %}
 <div class="page-head">
-  <h1>New job</h1>
+  <h1>{{ form.title() }}</h1>
 </div>
-<p class="muted">Queue an HTTP request: now, later or on a schedule.</p>
+<p class="muted">
+  {%- if let FormSource::Clone(id) = form.source %}The request of job <a href="/ui/jobs/{{ id }}" class="mono">{{ id }}</a>, with its callback; the new job is its clone.
+  {%- else if let FormSource::Edit { id, zone, .. } = form.source %}The declaration of schedule <a href="{{ id|schedule_href }}" class="mono">{{ id }}</a>, with its callback, in its zone <span class="mono">{{ zone }}</span>: the same values change nothing.
+  {%- else %}Queue an HTTP request: now, later or on a schedule.{% endif -%}
+  {%- if form.source != FormSource::New %} <span class="mono">••••</span> keeps a hidden value.{% endif -%}
+</p>
 {% include "ui/partials/job_form.html" %}
 {% endblock %}

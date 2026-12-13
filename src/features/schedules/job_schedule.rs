@@ -1,7 +1,7 @@
 use std::{fmt::Display, str::FromStr};
 
 use crate::models::ParamError;
-use chrono::{DateTime, Datelike, DurationRound, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, DurationRound, SubsecRound, TimeDelta, Utc};
 use croner::Cron;
 use jiff::{Timestamp, tz::TimeZone};
 
@@ -65,14 +65,14 @@ impl JobSchedule {
         at.timestamp() >= 0 && at.year() <= 9999
     }
 
-    /// A time as written in a request: RFC 3339 (`2026-12-31T23:59:59Z`) or unix seconds.
-    /// `None` when it is neither, or not a usable time.
+    /// A time of a request, RFC 3339 (`2026-12-31T23:59:59Z`) or unix seconds, to the second (as a
+    /// form shows it); `None` when it is neither, or not a usable time.
     pub fn parse_time(s: &str) -> Option<DateTime<Utc>> {
         match s.parse::<i64>() {
             Ok(secs) => Self::from_unix_secs(secs),
             Err(_) => DateTime::parse_from_rfc3339(s)
                 .ok()
-                .map(|at| at.with_timezone(&Utc))
+                .map(|at| at.with_timezone(&Utc).trunc_subsecs(0))
                 .filter(|at| Self::in_range(*at)),
         }
     }

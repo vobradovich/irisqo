@@ -317,6 +317,8 @@ pub struct JobDetailView {
     /// The link to the trace of the last attempt, when `--trace-url` is set.
     pub trace_href: Option<String>,
     pub history: Vec<JobHistoryRow>,
+    /// For a run of a schedule: the time of its rule and its full form ([`rule_time`]).
+    pub rule_at: Option<(String, String)>,
     /// `(kind, text)`: `success` or `error`, after an action.
     pub notice: Option<(&'static str, String)>,
 }
@@ -376,8 +378,20 @@ impl JobDetailView {
             result,
             trace_href,
             history,
+            // the time of the rule outlives its schedule; "run now" needs the schedule to tell
+            rule_at: (view.rule_at.is_some() || view.schedule_id.is_some())
+                .then(|| rule_time(view.rule_at, now)),
             notice: None,
         }
+    }
+}
+
+/// The time of the rule a schedule run is for, and its full form; "run now" for a run started
+/// by hand.
+pub fn rule_time(at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> (String, String) {
+    match at {
+        Some(at) => (relative((at - now).num_seconds()), utc(at)),
+        None => ("run now".into(), "started by hand, not by the rule".into()),
     }
 }
 

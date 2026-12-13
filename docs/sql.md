@@ -14,7 +14,7 @@ scheduled -> waiting -> enqueued -> claimed -> processed    (only a job of a flo
 
 `at` is the time the row entered its state.
 
-Queue, schedule and instance ids are names like `order-42` (`^[a-z0-9][a-z0-9._:-]{0,127}$`), a key is 1-255 characters without control characters. They are checked where they come in (API, `enqueue_v1`), not by a regex CHECK on every write (about 12 us each).
+A flow key is a name like `order-42` (`^[a-z0-9][a-z0-9._:-]{0,127}$`); a key, and so the id of a schedule, is 1-255 visible ASCII characters without a space: always a header value. They are checked where they come in (API, `enqueue_v1`), not by a regex CHECK on every write (about 12 us each). `enqueue_v1` still takes any key of 1-255 characters without control characters; a later version takes the rule of the API.
 
 ## Entities
 
@@ -96,7 +96,7 @@ version, in statements after the lock, which see a new snapshot: a completion th
 
 | Operation | Effect |
 |---|---|
-| `upsert` | One `INSERT … ON CONFLICT DO UPDATE … WHERE` the stored `rule`, `tz`, `until`, `start_at`, `delay`, `meta` without the trace context, `headers` and `body` are distinct: it locks the row also when they are not, and returns nothing then (unchanged: nothing more). New (`last_id IS NULL`) or changed: cancels the pending run and creates the next one, unless paused (`next_id = NULL`, `next_at` is the time it runs at after a resume). Changed while `next_id` has started (in `claimed`, or a retry with `attempt > 0`): only `next_at` = the first time of the new declaration; the result of the run creates the next run at it. No run by `until`: `400`, the declaration rolled back. |
+| `upsert` | One `INSERT … ON CONFLICT DO UPDATE … WHERE` the stored `rule`, `tz`, `until`, `start_at`, `delay`, `meta` without the trace context, `headers` and `body` are distinct: it locks the row also when they are not, and returns nothing then (unchanged: nothing more). New (`last_id IS NULL`) or changed: cancels the pending run and creates the next one, unless paused (`next_id = NULL`, `next_at` is the time it runs at after a resume). Changed while `next_id` has started (in `claimed`, or a retry with `attempt > 0`): only `next_at` = the first time of the new declaration; the result of the run creates the next run at it. No run by `until`: `400`, the declaration rolled back. An Edit in the UI gives the version it changes (`md5` of the same fields, as the form read it): the upsert first locks the row `FOR NO KEY UPDATE` (the lock of its conflict, which the foreign key of a new run does not wait for) and refuses a schedule gone or of another version. |
 | `create_run` | The one way to create a run of the rule: the job from the declaration, key `{schedule_id}-{ulid}`, `scheduled_at = next_at`, its `scheduled` and `history` rows; `next_id = last_id = id`. |
 | `advance` | Only when `next_id = job_id`. The time is `next(max(next_at, now))` when `next_at` is the run's own `scheduled_at` (or that is `NULL`, a run from before `0002`); else `next_at` moved by a declaration: `next_at` if it is ahead, `next(now)` if it has passed. Creates the run; on a pause only `next_id = NULL` and `next_at`; no time left: both `NULL`. |
 | `pause` | `paused = true`, cancels the pending run if it has not started (`attempt = 0`); a running one and its retries go on. `next_id` stays: a manual retry of that run takes its slot. |

@@ -1291,9 +1291,11 @@ async fn a_run_now_of_a_flow_waits_for_its_place_without_a_time_of_the_rule(
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
-async fn the_ui_runs_a_schedule_now_and_opens_its_run(pool: PgPool) -> anyhow::Result<()> {
+async fn the_ui_runs_a_schedule_now_and_its_page_tells_it_from_a_run_of_the_rule(
+    pool: PgPool,
+) -> anyhow::Result<()> {
     let api = Api::new(pool.clone()).await;
-    api.declare("s", &interval("")).await;
+    let first = api.declare("s", &interval("")).await.id;
     let uri = |path: &str| format!("http://{}/ui/schedules{path}", api.addr);
     let (_, _, html) = crate::ui::send(&api.state, Method::GET, &uri(""), false, "").await;
     assert!(html.contains("action=\"/ui/schedules/s/run\""), "{html}");
@@ -1307,6 +1309,20 @@ async fn the_ui_runs_a_schedule_now_and_opens_its_run(pool: PgPool) -> anyhow::R
     assert_eq!(
         headers.get("hx-redirect").and_then(|v| v.to_str().ok()),
         Some(format!("/ui/jobs/{run}").as_str())
+    );
+    let job = |id: i64| format!("http://{}/ui/jobs/{id}", api.addr);
+    let job_page = async |id: i64| {
+        common::text(common::request(&api.state, Method::GET, &job(id)).await).await
+    };
+    let page = job_page(run).await;
+    assert!(
+        page.contains("<dt>Rule time</dt>") && page.contains(">run now<"),
+        "{page}"
+    );
+    let page = job_page(first).await;
+    assert!(
+        page.contains("<dt>Rule time</dt>") && !page.contains(">run now<"),
+        "{page}"
     );
     let (status, headers, _) =
         crate::ui::send(&api.state, Method::POST, &uri("/none/run"), false, "").await;
@@ -1323,22 +1339,22 @@ async fn the_schedule_page_shows_its_declaration_and_its_runs_newest_first(
     pool: PgPool,
 ) -> anyhow::Result<()> {
     let api = Api::new(pool.clone()).await;
-    // the id `nightly/a b`, encoded
-    let path = "/ui/schedules/nightly%2Fa%20b";
+    // the id `nightly/a?b`, encoded
+    let path = "/ui/schedules/nightly%2Fa%3Fb";
     let json = r#"{"url":"noop://x","interval":3600,"flow_key":"f","priority":3,
         "headers":{"x-tenant":"t1"},"body":"hello"}"#;
     let response = api
-        .call(Method::PUT, "schedules/nightly%2Fa%20b", json)
+        .call(Method::PUT, "schedules/nightly%2Fa%3Fb", json)
         .await;
     assert_eq!(response.status(), StatusCode::CREATED);
     assert_eq!(
         common::header(&response, "location").as_deref(),
-        Some("/api/v1/schedules/nightly%2Fa%20b")
+        Some("/api/v1/schedules/nightly%2Fa%3Fb")
     );
     let first_id: i64 = common::header(&response, "irisqo-job-id")
         .expect("an id")
         .parse()?;
-    let manual = api.run_now("nightly%2Fa%20b").await;
+    let manual = api.run_now("nightly%2Fa%3Fb").await;
 
     let state = &api.state;
     let get =
@@ -1545,4 +1561,93 @@ async fn old_schedule(pool: &PgPool, id: &str, until: &str, job: &str) -> anyhow
         sqlx::query(sql).bind(job_id).execute(pool).await?;
     }
     Ok(job_id)
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn the_ui_changes_a_schedule_in_its_form_by_its_id_its_values_change_nothing_and_an_old_form_is_refused(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let json = format!(
+        r#"{{"url":"http://{}/echo","cron":"0 9 * * *","tz":"Europe/Berlin",
+            "headers":{{"authorization":"Bearer s"}},"callback":{{"url":"http://{}/echo"}}}}"#,
+        api.addr, api.addr
+    );
+    assert_eq!(
+        api.declare("daily", &json).await.status,
+        StatusCode::CREATED
+    );
+    let ui = |path: &str| format!("http://{}{path}", api.addr);
+    let page = common::text(
+        common::request(&api.state, Method::GET, &ui("/ui/schedules/daily/edit")).await,
+    )
+    .await;
+    for text in [
+        "Change schedule daily",
+        r#"name="schedule_of" value="daily""#,
+        r#"name="zone" value="Europe/Berlin""#,
+        r#"value="0 9 * * *""#,
+        "••••",
+        r#"value="daily" readonly"#,
+    ] {
+        assert!(page.contains(text), "{text}: {page}");
+    }
+    assert!(!page.contains("Bearer s"), "{page}");
+    let version = page
+        .split(r#"name="version" value=""#)
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("a version")
+        .to_owned();
+    let declared = || async {
+        sqlx::query_as::<_, (String, serde_json::Value, serde_json::Value)>(
+            "SELECT rule, headers, meta - 'traceparent' - 'tracestate' FROM schedules WHERE schedule_id = 'daily'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("the schedule")
+    };
+    let before = declared().await;
+    let send_as = |key: &str, cron: &str| {
+        let form = format!(
+            "method=POST&url=http%3A%2F%2F{}%2Fecho&content_type=&body=&when=now&repeat=cron&cron={cron}&tz=Asia%2FTokyo&retry=none&key={key}&schedule_of=daily&zone=Europe%2FBerlin&version={version}&header_name=authorization&header_value=%E2%80%A2%E2%80%A2%E2%80%A2%E2%80%A2",
+            api.addr
+        );
+        let state = Arc::clone(&api.state);
+        let uri = ui("/ui/jobs");
+        async move { common::text(common::send(&state, Method::POST, &uri, &[], &form).await).await }
+    };
+    let send = |cron: &str| send_as("daily", cron);
+    // the key is the id of the schedule changed: another key changes this one, not another
+    let html = send_as("weekly", "0+9+*+*+*").await;
+    assert!(
+        html.contains("declared, no job queued"),
+        "unchanged: {html}"
+    );
+    assert_eq!(
+        common::count(&pool, "SELECT count(*) FROM schedules").await,
+        1
+    );
+    let html = send("0+9+*+*+*").await;
+    assert!(
+        html.contains("declared, no job queued"),
+        "unchanged: {html}"
+    );
+    assert_eq!(declared().await, before);
+
+    let html = send("0+10+*+*+*").await;
+    assert!(html.contains("queued"), "{html}");
+    let (rule, headers, meta) = declared().await;
+    assert_eq!(rule, "0 10 * * *");
+    assert_eq!(
+        (headers, meta),
+        (before.1, before.2),
+        "the hidden value and the callback stay"
+    );
+
+    // the form opened before the change
+    let html = send("0+11+*+*+*").await;
+    assert!(html.contains("the schedule changed since"), "{html}");
+    assert_eq!(declared().await.0, "0 10 * * *");
+    Ok(())
 }
