@@ -8,7 +8,7 @@ use crate::{
     },
     models::{
         AppState, Error, JobCreate, JobEntry, JobMeta, JobRetry, JobRow, JobSink, JobWithAttempt,
-        targets,
+        LARGE_RESPONSE, targets,
     },
     otel::{self, HeaderInjector, metrics::metrics},
 };
@@ -79,6 +79,15 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// The bytes of the response body it carries.
+    #[must_use]
+    pub fn body_len(&self) -> usize {
+        match self {
+            Self::Done(completion) => completion.result.body.len(),
+            Self::Retry(_) => 0,
+        }
+    }
+
     /// Writing it enqueues a callback. A freed flow place wakes the loader from the promoter.
     #[must_use]
     pub fn wakes(&self) -> bool {
@@ -96,7 +105,7 @@ pub async fn job_run(app_state: &AppState, job_with_attempt: JobWithAttempt) {
 }
 
 /// Runs a job attempt and returns its outcome, a final result or a retry, for [`complete`]
-/// (so that the outcomes are written in batches, by one writer).
+/// (so that the outcomes are written in batches; one above [`LARGE_RESPONSE`] its worker writes).
 ///
 /// The attempt is a `job.run` span, a child of the request that created the job
 /// (`meta.traceparent`), so retries are siblings. A schedule run instead starts its
@@ -199,6 +208,9 @@ async fn job_attempt(app_state: &AppState, job_with_attempt: JobWithAttempt) -> 
     })
 }
 
+/// Max response bytes one statement writes: sqlx holds two more copies of them meanwhile.
+const STATEMENT_BYTES: usize = 16 * 1024 * 1024;
+
 /// Pauses between repeats of a failed write: 250 ms doubling, 30 s in all besides the attempts,
 /// each within `DB_DEADLINE` (the lease is renewed meanwhile).
 fn write_pauses() -> impl Iterator<Item = Duration> {
@@ -226,10 +238,11 @@ where
     write().await
 }
 
-/// Writes the outcomes: one statement for all retries, one for the final results of all plain
-/// jobs, a transaction per scheduled job (its result and the next run are written atomically).
+/// Writes the outcomes: one statement for all retries, one for the final results of plain jobs per
+/// [`STATEMENT_BYTES`] of bodies, a transaction per scheduled job (its result and next run atomically).
 pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
     let instance_id = &app_state.instance_id;
+    let wakes = outcomes.iter().any(Outcome::wakes);
     let pool = &app_state.service_pool;
     let (mut plain, mut scheduled) = (Vec::with_capacity(outcomes.len()), Vec::new());
     let mut retries = db::jobqueue::Retries::default();
@@ -276,29 +289,19 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
         // given up or not, each group frees its jobs now: a hung write renews no other lease
         app_state.held.remove(retries.entries());
     }
-    if !plain.is_empty() {
-        let total = plain.len() as u64;
-        _ = write_with_retry(write_pauses(), || {
-            pool.run(async |conn| {
-                results::processed_many(conn, plain.iter().map(Completion::row), instance_id).await
-            })
-        })
-        .await
-            .inspect(|&affected| {
-                if affected < total {
-                    // The lock was lost (lock expired, instance expired, job deleted)
-                    warn!({ instance_id, total, affected }, "some jobs are not locked by this attempt, skip");
-                }
-            })
-            .inspect_err(|err| {
-                error!({ instance_id, total }, "results::processed_many error {:?}", err);
-            });
-        app_state.held.remove(plain.iter().map(Completion::entry));
+    while !plain.is_empty() {
+        // freed once written, not with the last statement
+        let statement: Vec<_> = plain.drain(..statement_len(&plain)).collect();
+        write_results(app_state, &statement).await;
     }
     for completion in &scheduled {
         let job_id = completion.job_id;
         _ = write_with_retry(write_pauses(), || {
-            pool.run(async |conn| processed_scheduled(conn, instance_id, completion).await)
+            pool.run(async |conn| {
+                let written = processed_scheduled(&mut *conn, instance_id, completion).await;
+                shrink_after(conn, completion.result.body.len());
+                written
+            })
         })
         .await
         .inspect_err(|err| error!({ instance_id, job_id }, "processed error {:?}", err));
@@ -307,6 +310,57 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
     // off the path of the next results
     if !freed.is_empty() {
         app_state.wake_promoter(freed);
+    }
+    if wakes {
+        app_state.wake.notify_one();
+    }
+}
+
+/// The leading results that one statement writes: up to [`STATEMENT_BYTES`] of bodies, the first
+/// even above it.
+fn statement_len(plain: &[Completion]) -> usize {
+    let mut bytes = 0;
+    plain
+        .iter()
+        .position(|c| {
+            bytes += c.result.body.len();
+            bytes > STATEMENT_BYTES
+        })
+        .map_or(plain.len(), |len| len.max(1))
+}
+
+/// Writes the final results of plain jobs in one statement.
+async fn write_results(app_state: &AppState, plain: &[Completion]) {
+    let instance_id = &app_state.instance_id;
+    let total = plain.len() as u64;
+    let body_bytes = plain.iter().map(|c| c.result.body.len()).sum();
+    _ = write_with_retry(write_pauses(), || {
+        app_state.service_pool.run(async |conn| {
+            let written =
+                results::processed_many(&mut *conn, plain.iter().map(Completion::row), instance_id)
+                    .await;
+            shrink_after(conn, body_bytes);
+            written
+        })
+    })
+    .await
+    .inspect(|&affected| {
+        if affected < total {
+            // The lock was lost (lock expired, instance expired, job deleted)
+            warn!({ instance_id, total, affected }, "some jobs are not locked by this attempt, skip");
+        }
+    })
+    .inspect_err(|err| {
+        error!({ instance_id, total }, "results::processed_many error {:?}", err);
+    });
+    app_state.held.remove(plain.iter().map(Completion::entry));
+}
+
+/// sqlx keeps the buffers of a connection as large as its largest message, for the life of the
+/// connection: after a write of more than [`LARGE_RESPONSE`] of bodies they go back to their usual size.
+fn shrink_after(conn: &mut PgConnection, body_bytes: usize) {
+    if body_bytes > LARGE_RESPONSE {
+        conn.shrink_buffers();
     }
 }
 
@@ -476,7 +530,9 @@ async fn read_limited(
     if declared.is_some_and(|size| size > limit) {
         return Ok(ResponseBody::TooLarge { size: declared });
     }
-    let mut chunks: Vec<Bytes> = Vec::new();
+    // a lone piece is kept as it came; the pieces and their copy are never held all at once
+    let mut first: Option<Bytes> = None;
+    let mut joined = Vec::new();
     let mut size = 0;
     while let Some(frame) = body.frame().await {
         let Ok(data) = frame.map_err(Error::HyperError)?.into_data() else {
@@ -486,15 +542,24 @@ async fn read_limited(
         if size > limit {
             return Ok(ResponseBody::TooLarge { size: declared });
         }
-        if !data.is_empty() {
-            chunks.push(data);
+        if data.is_empty() {
+            continue;
         }
+        if first.is_none() && joined.is_empty() {
+            first = Some(data);
+            continue;
+        }
+        if let Some(first) = first.take() {
+            // a declared length past memory only loses the preallocation
+            _ = joined.try_reserve(declared.unwrap_or(size).max(size));
+            joined.extend_from_slice(&first);
+        }
+        joined.extend_from_slice(&data);
     }
-    Ok(ResponseBody::Whole(match chunks.as_mut_slice() {
-        [] => Bytes::new(),
-        [whole] => std::mem::take(whole),
-        many => many.concat().into(),
-    }))
+    Ok(ResponseBody::Whole(first.unwrap_or_else(|| {
+        joined.shrink_to_fit();
+        Bytes::from(joined)
+    })))
 }
 
 /// The `Irisqo-*` headers of a delivery. They let the target recognize a redelivery (delivery
@@ -740,6 +805,32 @@ mod tests {
         .await;
         assert!(res.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn completion(body: usize) -> Completion {
+        let mut result = JobResult::none(1);
+        result.body = Bytes::from(vec![0; body]);
+        Completion {
+            job_id: 1,
+            schedule_id: None,
+            scheduled_at: None,
+            result,
+            callback: None,
+            flow_key: None,
+        }
+    }
+
+    #[test]
+    fn a_statement_takes_results_up_to_its_bytes_and_the_first_above_them() {
+        const MIB: usize = 1024 * 1024;
+        let len = |sizes: &[usize]| {
+            statement_len(&sizes.iter().map(|&s| completion(s)).collect::<Vec<_>>())
+        };
+        assert_eq!(len(&[1, 2, 3]), 3);
+        assert_eq!(len(&[8 * MIB, 8 * MIB, 1]), 2);
+        assert_eq!(len(&[8 * MIB, 8 * MIB + 1]), 1);
+        assert_eq!(len(&[20 * MIB, 1]), 1);
+        assert_eq!(len(&[]), 0);
     }
 
     #[tokio::test]

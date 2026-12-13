@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper::StatusCode;
+use hyper::{Method, StatusCode};
 use irisqo::{db, models::SigningKeys, services::workerservice::WorkerService};
 use sqlx::PgPool;
 
@@ -303,6 +303,63 @@ async fn schedule_run_declared_again_while_running_keeps_its_time(
     let got = received_headers(&pool, job_id).await;
     assert_eq!(got.get("irisqo-attempt").map(String::as_str), Some("1"));
     assert_eq!(got.get("irisqo-scheduled-at"), Some(&at));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_response_above_a_mebibyte_is_written_whole_by_its_worker(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let limit = "4194304";
+    let state = common::state_with(
+        pool.clone(),
+        &["--max-response-size", limit, "--max-body-size", limit],
+    );
+    let addr = common::spawn_app(&state).await;
+    // `/echo` answers with the body of the delivery: 2 MiB, in many pieces
+    let body: String = (0..2 * 1024 * 1024)
+        .map(|i| char::from(b'a' + u8::try_from(i % 26).expect("a letter")))
+        .collect();
+    let response = common::send(
+        &state,
+        Method::POST,
+        &format!("http://{addr}/to/http://{addr}/echo"),
+        &[("content-type", "text/plain")],
+        &body,
+    )
+    .await;
+    let job_id: i64 = common::header(&response, "irisqo-job-id")
+        .and_then(|v| v.parse().ok())
+        .expect("irisqo-job-id");
+
+    let worker = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move { WorkerService::new(state).run().await }
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while common::processed_status(&pool, job_id).await.is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "result not written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    state.shutdown_token.cancel();
+    tokio::time::timeout(Duration::from_secs(5), worker).await??;
+
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT body FROM processed WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        common::processed_status(&pool, job_id).await.as_deref(),
+        Some("completed")
+    );
+    assert!(
+        stored == body.as_bytes(),
+        "the body is stored as the target sent it"
+    );
+    assert!(
+        state.held.columns().0.is_empty(),
+        "the job is no longer held"
+    );
     Ok(())
 }
 

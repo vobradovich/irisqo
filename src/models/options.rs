@@ -31,6 +31,8 @@ pub const DEFAULT_SCHEMA: &str = "irisqo";
 const DEFAULT_PORT: u16 = 8102;
 const DEFAULT_MAX_BODY_SIZE: usize = 64 * 1024;
 const DEFAULT_MAX_RESPONSE_SIZE: usize = 64 * 1024;
+/// A response body above this is written by its worker on its own, not in a batch of the completer.
+pub const LARGE_RESPONSE: usize = 1024 * 1024;
 
 /// A setting that cannot work; the message names it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -119,7 +121,8 @@ impl Options {
         let services: u32 = roles
             .iter()
             .map(|role| match role {
-                Role::Worker => 2,    // claim, completer
+                // claim, completer, and a large result written on its own
+                Role::Worker => 2 + u32::from(self.worker.max_response_size > LARGE_RESPONSE),
                 Role::Scheduler => 2, // scheduler, queuestats
                 Role::Retention => 1,
                 Role::Api | Role::Ui => 0,
@@ -651,6 +654,13 @@ fn the_service_pool_is_sized_by_the_roles() {
     assert_eq!(services("scheduler"), 4);
     assert_eq!(services("retention"), 3);
     assert_eq!(services("api,ui,worker,scheduler,retention"), 8);
+    // a worker that may get a body above 1 MiB writes it on its own connection
+    let mut options = Options::new("postgres://localhost/irisqo");
+    options.roles = "worker".parse().expect("roles");
+    options.worker.max_response_size = LARGE_RESPONSE;
+    assert_eq!(options.service_connections(), 5);
+    options.worker.max_response_size = LARGE_RESPONSE + 1;
+    assert_eq!(options.service_connections(), 6);
     let mut options = Options::new("postgres://localhost/irisqo");
     options.db.connections = 32;
     assert_eq!(options.http_connections(), 24);
