@@ -69,8 +69,9 @@ pub struct JobRequest {
     /// Seconds from now; not together with `at`.
     #[schema(maximum = 999_999_999)]
     pub(crate) delay: Option<u32>,
-    /// A repeated key returns the existing job. With `cron` or `interval` it is the id of the
-    /// schedule (a new one when absent), and a repeated key declares it again.
+    /// A repeated key returns the existing job while it is kept (`--retention`, `--retention-failed`
+    /// for a failed one). With `cron` or `interval` it is the id of the schedule (a new one when
+    /// absent), and a repeated key declares it again.
     pub(crate) key: Option<String>,
     /// Repeats the job: a cron expression of 5 fields (or 6 with seconds first), or `interval`,
     /// not both.

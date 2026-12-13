@@ -232,8 +232,8 @@ paths:
       - jobs
       summary: |-
         Creates a job from JSON, or declares a schedule with `cron` or `interval`.
-        A repeated job `key` returns the existing job; a schedule `key` works as
-        `PUT /api/v1/schedules/{id}`. Job identifiers are in the body and in the headers.
+        A repeated job `key` returns the existing job while it is kept (`--retention`,
+        `--retention-failed` for a failed one); a schedule `key` works as `PUT /api/v1/schedules/{id}`. Job identifiers are in the body and in the headers.
       operationId: create_job
       requestBody:
         content:
@@ -1031,8 +1031,9 @@ components:
           - string
           - 'null'
           description: |-
-            A repeated key returns the existing job. With `cron` or `interval` it is the id of the
-            schedule (a new one when absent), and a repeated key declares it again.
+            A repeated key returns the existing job while it is kept (`--retention`, `--retention-failed`
+            for a failed one). With `cron` or `interval` it is the id of the schedule (a new one when
+            absent), and a repeated key declares it again.
         method:
           type:
           - string

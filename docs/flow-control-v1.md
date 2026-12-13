@@ -135,6 +135,11 @@ Each of them frees the place of the job's flow.
   another promotion holds the flow). A job written by SQL, a run a schedule takes back and a place freed while the
   process stops wait for the scheduler's pass (1 s by default).
 - A job holds its place from its promotion, also in `enqueued` and in the instance's channel.
+- The limits count the deliveries irisqo waits for, not the work at the target. A timeout frees the place; a target
+  that goes on after the connection is closed (an overloaded listener or a proxy that already took the request, a
+  handler that does not stop on a disconnect) may then run one more job of the flow for each timeout. A lease that
+  ended frees the place too (the database or the instance out of reach for 30 s): the delivery of the instance that
+  lost it may still run while the next job of the flow starts.
 
 ## Observability
 

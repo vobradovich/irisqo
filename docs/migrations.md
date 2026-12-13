@@ -146,7 +146,7 @@ locally with Postgres 16 and 18, running the migrations and the jobs:
 
 | Pooler | `session` | `transaction` |
 |---|---|---|
-| PgBouncer 1.26.1 and later | works | works with `max_prepared_statements` above 0 (200 by default since 1.24) |
+| PgBouncer 1.26.1 and later | works | works with `max_prepared_statements` above 0 (200 by default since 1.24); with Postgres 17 and older only with the schema on the role, see below |
 | PgBouncer 1.20–1.26.0 | works | update: CVE-2026-107349 (an endless loop on parsing `options`), see below |
 | PgBouncer 1.19 and older | works | the connection is refused (`unsupported startup parameter`) |
 | PgDog | works | works |
@@ -154,8 +154,17 @@ locally with Postgres 16 and 18, running the migrations and the jobs:
 | Supavisor 2.10.2 | works | works with the tenant flag `named_prepared_statements` (`NAMED_PREPARED_STATEMENTS_ENABLED=true`) |
 | pgcat 1.2.0 | works with `ALTER ROLE` below | works with `ALTER ROLE` below and `prepared_statements_cache_size` above 0 |
 
+In `transaction` mode PgBouncer keeps on a server connection only the parameters the server reports, and
+Postgres reports `search_path` only since 18. With Postgres 17 and older a statement runs with the schema of
+the client that opened the server connection: checked with 1.26.1 and Postgres 17, of 300 jobs created through
+one installation 297 went into the tables of another installation behind the same pool. With one
+installation alone it works by chance, until another client of the same database and role (a second
+installation, `psql`) opens a connection with another `search_path`. So with Postgres 17 and older set the
+schema on the role, as for pgcat below, and give each installation its own role: PgBouncer pools by
+database and role.
+
 Older PgBouncer in `transaction` mode, until it is updated:
-- 1.26.0 keeps the schema with any Postgres.
+- 1.26.0 keeps the schema as 1.26.1 does, with the same limit on Postgres 17 and older (not checked again).
 - 1.20–1.25 keep it only with Postgres 18 and `track_extra_parameters = search_path`. Without the setting
   they refuse the connection; with it on an older Postgres they lose the schema silently.
 - Do not use `ignore_startup_parameters = options` as a workaround: it drops the schema.
@@ -172,7 +181,20 @@ the lock on the job, until it notices the client is gone (its TCP keepalive, abo
 `idle_in_transaction_session_timeout` on the server or the role (`ALTER ROLE … SET
 idle_in_transaction_session_timeout = '30s'`); as a startup parameter PgBouncer refuses it too.
 
-pgcat drops the startup parameters, so set the schema on the role:
+Two more server settings for a network that drops connections silently, on the server or the role as well:
+
+- `client_connection_check_interval = '1s'` (Postgres 14 and later, Linux). A call of the services past its
+  deadline (10 s) closes its connection, but a statement waiting on a lock goes on on the server, and the pool
+  opens another connection. During a long lock (an `ALTER TABLE`, a forgotten transaction) such backends pile
+  up until `max_connections` runs out for everyone: 246 after four minutes on a test stand of three instances.
+  With the setting the server notices the client is gone while it waits: 12 backends. `--db-statement-timeout`
+  ends them too, but not through PgBouncer.
+- `tcp_keepalives_idle = 60`: the session of a client that vanished keeps its slot until the server's TCP
+  keepalive notices, about two hours by default; with 60 and the Linux defaults of the other two keepalive
+  settings, about 12 minutes.
+
+pgcat drops the startup parameters, so set the schema on the role (the same for PgBouncer with Postgres 17
+and older, a role per installation):
 
 ```sql
 ALTER ROLE irisqo SET search_path = irisqo;
@@ -189,7 +211,10 @@ connections:
 - PgBouncer, PgDog and Supavisor may send the release to another connection (`you don't own a lock`).
   The lock stays on a pooled connection, and every later run waits, a direct one too, and so does every
   instance started without `--no-migrate`, until the pooler closes that connection (`server_idle_timeout`,
-  `server_lifetime`).
+  `server_lifetime`). Or the lock does not keep the runs apart: three instances started together through
+  PgBouncer 1.26.1 and Postgres 17, two failed with `duplicate key value violates unique constraint
+  "pg_namespace_nspname_index"` (both created the schema) and `no schema has been selected to create in` (the
+  schema lost, above).
 - Odyssey releases advisory locks after each transaction: nothing waits, but runs are no longer kept
   apart, and instances that start together fail with `duplicate key value violates unique constraint`.
   Supavisor did that too.
