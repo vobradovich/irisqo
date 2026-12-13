@@ -6,7 +6,7 @@
 </div>
 <p class="muted">The limits apply to the jobs that name this flow. A change takes effect at once; the jobs running now finish.</p>
 {% if let Some(editing) = form.editing %}
-<form method="post" action="/ui/flows/{{ editing|urlencode }}" novalidate>
+<form method="post" action="/ui/flows/{{ editing|urlencode }}/edit" novalidate>
 {% else %}
 <form method="post" action="/ui/flows" novalidate>
 {% endif %}

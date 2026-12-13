@@ -73,7 +73,7 @@ repeated.
 |---|---|---|---|
 | `0001_init` | 0.4.0 | the schema: the state tables, `jobs`, `history`, `schedules`, `flows`, `instances`, the functions | — |
 | `0002_jobs_scheduled_at` | next | adds `jobs.scheduled_at` (`Irisqo-Scheduled-At`); metadata only. The run each schedule has waiting is delivered without the header, the runs after it with | works; its schedule runs are delivered without the header |
-| `0003_schedule_declaration` | next | adds the declaration to `schedules` (`start_at`, `delay`, `meta`, `headers`, `body`) and `last_id`; fills them from the `next_id` job, deletes the schedules whose job is gone, finishes the ones whose `until` has passed or whose last run is done; see [Upgrading to the schedule declaration](#upgrading-to-the-schedule-declaration) | not compatible: see below |
+| `0003_schedule_declaration` | next | adds the declaration to `schedules` (`start_at`, `delay`, `meta`, `headers`, `body`) and `last_id`; fills them from the `next_id` job, deletes the schedules whose job is gone, finishes the ones whose `until` has passed or whose last run is done; builds `ix_jobs_schedule_runs` on `jobs` in place of `ix_jobs_schedule_id`; see [Upgrading to the schedule declaration](#upgrading-to-the-schedule-declaration) | not compatible: see below |
 
 ## Upgrading to the schedule declaration
 
@@ -82,7 +82,9 @@ changes keeps the old request in it), so old and new instances cannot run togeth
 
 1. Stop every instance of the old version.
 2. Back up the database.
-3. Run the migrations (`irisqo migrations run`, or the first new instance).
+3. Run the migrations (`irisqo migrations run`, or the first new instance). The index `ix_jobs_schedule_runs` reads all
+   of `jobs` and holds its inserts meanwhile: in embedded mode, the transactions of the service that call
+   `enqueue_v1` wait for it.
 4. Start the new version.
 
 **Roll back** only by restoring the backup: on the new schema the old version cannot insert a schedule (`meta` is

@@ -162,7 +162,7 @@ async fn the_ui_manages_flows(pool: PgPool) -> anyhow::Result<()> {
     let (status, _, _) = send(
         &state,
         Method::POST,
-        &format!("{base}/reports"),
+        &format!("{base}/reports/edit"),
         false,
         "concurrency=2",
     )
@@ -174,33 +174,54 @@ async fn the_ui_manages_flows(pool: PgPool) -> anyhow::Result<()> {
             .await?;
     assert_eq!(concurrency, 2);
 
-    let (_, _, html) = send(
-        &state,
-        Method::POST,
-        &format!("{base}/reports/pause"),
-        true,
-        "",
-    )
-    .await;
-    assert!(html.contains("Paused") && html.contains("Resume"));
-    let (_, _, html) = send(
-        &state,
-        Method::POST,
-        &format!("{base}/reports/resume"),
-        true,
-        "",
-    )
-    .await;
-    assert!(html.contains("Active") && html.contains("Pause"));
-    let (_, _, html) = send(
-        &state,
-        Method::POST,
-        &format!("{base}/reports/delete"),
-        true,
-        "",
-    )
-    .await;
-    assert!(html.contains("No declared flows"));
+    for (action, shows) in [
+        ("pause", ["Paused", "Resume"]),
+        ("resume", ["Active", "Pause"]),
+        ("delete", ["No declared flows", "No declared flows"]),
+    ] {
+        let uri = format!("{base}/reports/{action}");
+        let (status, headers, _) = send(&state, Method::POST, &uri, true, "").await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{action}");
+        assert_eq!(
+            headers.get("location").and_then(|v| v.to_str().ok()),
+            Some("/ui/flows")
+        );
+        let (_, _, html) = send(&state, Method::GET, &base, false, "").await;
+        assert!(
+            shows.iter().all(|text| html.contains(text)),
+            "{action}: {html}"
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_flow_named_new_or_table_is_edited_from_the_ui(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let base = format!("http://{addr}/ui/flows");
+    for (key, form) in [
+        ("new", "flow_key=new&concurrency=4"),
+        ("table", "flow_key=table&concurrency=4"),
+    ] {
+        let (status, _, _) = send(&state, Method::POST, &base, false, form).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{key}");
+        let edit = format!("{base}/{key}/edit");
+        let (status, _, html) = send(&state, Method::GET, &edit, false, "").await;
+        assert_eq!(status, StatusCode::OK, "{key}");
+        assert!(
+            html.contains(&format!(r#"action="/ui/flows/{key}/edit""#)),
+            "{html}"
+        );
+        let (status, _, _) = send(&state, Method::POST, &edit, false, "concurrency=2").await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{key}");
+        let concurrency: i32 =
+            sqlx::query_scalar("SELECT concurrency FROM flows WHERE flow_id = $1")
+                .bind(key)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(concurrency, 2, "{key}");
+    }
     Ok(())
 }
 

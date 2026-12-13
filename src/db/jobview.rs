@@ -213,6 +213,8 @@ pub struct JobView {
     pub claimed_at: Option<DateTime<Utc>>,
     pub instance_id: Option<String>,
     pub processed_at: Option<DateTime<Utc>>,
+    /// The time of the rule this schedule run is for; `None` for a run now.
+    pub rule_at: Option<DateTime<Utc>>,
 }
 
 const VIEW: &str = "
@@ -227,7 +229,7 @@ const VIEW: &str = "
         END AS status,
         coalesce(s.attempt, e.attempt, w.attempt, c.attempt, p.attempt, 0) AS attempt,
         s.at AS scheduled_at, coalesce(e.at, w.at) AS enqueued_at, c.at AS claimed_at,
-        c.instance_id::text AS instance_id, p.at AS processed_at
+        c.instance_id::text AS instance_id, p.at AS processed_at, j.scheduled_at AS rule_at
     FROM jobs AS j
     LEFT JOIN scheduled AS s ON s.id = j.id
     LEFT JOIN enqueued AS e ON e.id = j.id
@@ -317,6 +319,23 @@ pub async fn list(pool: &Pool<Postgres>, query: &JobQuery) -> Result<Vec<JobView
         .bind(query.source.as_str())
         .bind(query.status.as_str())
         .bind(query.limit)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
+}
+
+/// The runs of a schedule older than the job `before`, newest first.
+pub async fn schedule_runs(
+    pool: &Pool<Postgres>,
+    schedule_id: &str,
+    before: Option<i64>,
+    limit: i32,
+) -> Result<Vec<JobView>, Error> {
+    let sql = format!("{VIEW} WHERE j.schedule_id = $1 AND j.id < $2 ORDER BY j.id DESC LIMIT $3");
+    let rows = sqlx::query_as::<_, JobView>(sqlx::AssertSqlSafe(sql))
+        .bind(schedule_id)
+        .bind(before.unwrap_or(i64::MAX))
+        .bind(limit)
         .fetch_all(pool)
         .await?;
     Ok(rows)

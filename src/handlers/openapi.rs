@@ -30,6 +30,7 @@ mod compat;
         schedules::http::get_by_id,
         schedules::http::pause,
         schedules::http::resume,
+        schedules::http::run,
         schedules::http::delete,
         flows::http::get_all,
         flows::http::get_undeclared,
@@ -215,7 +216,7 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), operations, "{ids:?}");
-        assert_eq!(operations, 23);
+        assert_eq!(operations, 24);
         let schemas = &doc["components"]["schemas"];
         let job = schemas["JobRequest"]["properties"]
             .as_object()

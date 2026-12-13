@@ -1,6 +1,6 @@
 use super::ScheduleRow;
 use crate::handlers::{
-    http::{create_job, job_headers, parse_body},
+    http::{Created, create_job, job_headers, parse_body},
     job_request::JobRequest,
 };
 use crate::models::{Error, JobCreateRow, Problem};
@@ -30,6 +30,7 @@ pub fn routes(state: Arc<AppState>) -> Router {
         )
         .route("/schedules/{id}/pause", post(pause))
         .route("/schedules/{id}/resume", post(resume))
+        .route("/schedules/{id}/run", post(run))
         .route("/schedules", get(get_all))
         .with_state(state)
 }
@@ -71,7 +72,10 @@ pub(crate) async fn upsert(
     let (run, stored) = create_job(&state, job).await?;
     let mut headers = job_headers(&run);
     // the schedule is what was declared
-    if let Ok(location) = HeaderValue::from_str(&format!("/api/v1/schedules/{schedule_id}")) {
+    if let Ok(location) = HeaderValue::from_str(&format!(
+        "/api/v1/schedules/{}",
+        super::path_segment(&schedule_id)
+    )) {
         headers.insert("location", location);
     }
     Ok((stored.status(), headers, Json(run)))
@@ -177,6 +181,42 @@ pub(crate) async fn resume(
     )
     .await?;
     Ok(found_status(found).into_response())
+}
+
+/// Runs the schedule now as a new job, also when paused or finished. The next run keeps its time.
+#[utoipa::path(
+    post,
+    path = "/api/v1/schedules/{id}/run",
+    operation_id = "run_schedule",
+    tag = "schedules",
+    params(("id" = String, Path, description = "The id of the schedule")),
+    responses(
+        (status = 201, description = "The run, queued", body = JobCreateRow),
+        (status = 404, description = "No such schedule", body = Problem, content_type = "application/problem+json"),
+    )
+)]
+pub(crate) async fn run(
+    State(state): State<Arc<AppState>>,
+    Path(schedule_id): Path<String>,
+) -> Result<impl IntoResponse, Problem> {
+    let run = run_now(&state, &schedule_id)
+        .await?
+        .ok_or(Error::ScheduleNotFound(schedule_id))?;
+    Ok((StatusCode::CREATED, job_headers(&run), Json(run)))
+}
+
+/// Runs the schedule now, counted and woken as a new job.
+pub(crate) async fn run_now(
+    state: &AppState,
+    schedule_id: &str,
+) -> Result<Option<JobCreateRow>, Error> {
+    let Some(super::db::RunNow { run, flow_key }) =
+        super::db::run_now(&state.pool, schedule_id, &state.instance_id).await?
+    else {
+        return Ok(None);
+    };
+    Created::Immediate { flow_key }.notify(state);
+    Ok(Some(run))
 }
 
 /// Deletes the schedule with its pending run (the runs that are done stay).

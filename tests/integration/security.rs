@@ -333,7 +333,7 @@ async fn ui_asks_for_the_token(pool: PgPool) -> anyhow::Result<()> {
     let response = common::request_with(
         &state,
         Method::GET,
-        &url("/ui/instances/table"),
+        &url("/ui/instances"),
         &[("hx-request", "true"), ("hx-current-url", current.as_str())],
     )
     .await;

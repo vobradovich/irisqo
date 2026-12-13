@@ -13,7 +13,7 @@ pub struct ScheduleRow {
     pub until: Option<DateTime<Utc>>,
     pub next_id: Option<i64>,
     pub next_at: Option<DateTime<Utc>>,
-    /// The last run created, also after its job was deleted.
+    /// The last run created, excluding a run now; kept after its job is deleted.
     pub last_id: Option<i64>,
     pub paused: bool,
 }

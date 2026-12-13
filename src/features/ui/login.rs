@@ -23,7 +23,7 @@ use serde::Deserialize;
 use sha2::Sha256;
 use url::form_urlencoded;
 
-use super::{Nav, is_htmx};
+use super::{Nav, current_page, is_htmx};
 use crate::models::{ApiTokens, AppState};
 
 const COOKIE: &str = "irisqo_ui";
@@ -138,12 +138,7 @@ pub async fn require_login(
     }
     if is_htmx(request.headers()) {
         // a refresh or an action after the pass expired: htmx goes to the login page
-        let back = request
-            .headers()
-            .get("hx-current-url")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|url| url::Url::parse(url).ok())
-            .map(|url| url[url::Position::BeforePath..url::Position::AfterQuery].to_owned());
+        let back = current_page(request.headers());
         let location = login_location(back.as_deref());
         return (StatusCode::UNAUTHORIZED, [("hx-redirect", location)]).into_response();
     }

@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use crate::models::{CallbackType, Error};
-use sqlx::PgExecutor;
+use sqlx::{Connection, PgConnection, PgExecutor};
 
 /// Deletes up to `limit` jobs that ended as `end` more than `older_than` ago;
 /// their `processed` and `history` rows go with them (ON DELETE CASCADE).
@@ -32,13 +32,27 @@ pub async fn purge_processed(
 }
 
 /// Deletes the schedules that have ended, are not paused and have no jobs left (docs/sql.md).
-/// The conditions are on the deleted row: a concurrent `upsert` or `resume` is seen.
-pub async fn purge_schedules(db: impl PgExecutor<'_>) -> Result<u64, Error> {
+/// A schedule locked by another writer is skipped, not waited for.
+pub async fn purge_schedules(conn: &mut PgConnection) -> Result<u64, Error> {
+    // a run now does not change the row, so one DELETE would miss its job (docs/sql.md)
+    const SQL_LOCK: &str = "
+    SELECT s.schedule_id FROM schedules AS s
+    WHERE NOT s.paused AND s.next_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM jobs AS j WHERE j.schedule_id = s.schedule_id)
+    FOR UPDATE SKIP LOCKED";
     const SQL: &str = "
     DELETE FROM schedules AS s
-    WHERE NOT s.paused AND s.next_at IS NULL
+    WHERE s.schedule_id = ANY($1)
         AND NOT EXISTS (SELECT 1 FROM jobs AS j WHERE j.schedule_id = s.schedule_id)";
-    let res = sqlx::query(SQL).execute(db).await?;
+    let mut tx = conn.begin().await?;
+    let ids = sqlx::query_scalar::<_, String>(SQL_LOCK)
+        .fetch_all(&mut *tx)
+        .await?;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let res = sqlx::query(SQL).bind(&ids).execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(res.rows_affected())
 }
 

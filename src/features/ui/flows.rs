@@ -14,7 +14,7 @@ use axum::{
 use chrono::Duration;
 use url::form_urlencoded;
 
-use super::{Live, Nav, current_query, is_htmx, jobs::FilterLink, server_error};
+use super::{Live, Nav, back, jobs::FilterLink, server_error};
 use crate::{
     features::flows::{self, FlowCreate, FlowListRow, FlowRequest, FlowRow, UndeclaredFlowRow},
     models::{AppState, Error, ParamError},
@@ -337,8 +337,6 @@ pub struct FlowsList {
     pause_href: String,
     resume_href: String,
     filters: Vec<FilterLink>,
-    /// Refreshes this page of the list (the same filter and cursor).
-    table_href: String,
     empty: &'static str,
     first_href: Option<String>,
     next_href: Option<String>,
@@ -412,7 +410,6 @@ async fn load(state: &AppState, params: &ListParams) -> Result<FlowsList, Error>
                 current: show == params.show,
             })
             .collect(),
-        table_href: href("/ui/flows/table", params.show, true, cursor),
         empty: match params.show {
             Show::Declared => "No declared flows. Declare one with New flow.",
             Show::Undeclared => "No jobs wait in an undeclared flow.",
@@ -441,12 +438,6 @@ pub struct FlowsPage {
 }
 
 #[derive(Template, WebTemplate)]
-#[template(path = "ui/partials/flows_table.html")]
-pub struct FlowsPartial {
-    list: FlowsList,
-}
-
-#[derive(Template, WebTemplate)]
 #[template(path = "ui/flow_form.html")]
 pub struct FlowFormPage {
     nav: Nav,
@@ -466,18 +457,6 @@ pub async fn flows_page(State(state): State<Arc<AppState>>, RawQuery(query): Raw
             list,
         }
         .into_response(),
-        Err(err) => server_error(&err),
-    }
-}
-
-/// The table alone, refreshed every 2 s by the page.
-pub async fn flows_table(
-    State(state): State<Arc<AppState>>,
-    RawQuery(query): RawQuery,
-) -> Response {
-    let params = ListParams::parse(query.as_deref());
-    match load(&state, &params).await {
-        Ok(list) => FlowsPartial { list }.into_response(),
         Err(err) => server_error(&err),
     }
 }
@@ -570,14 +549,7 @@ async fn act(state: &AppState, id: &str, headers: &HeaderMap, action: Action) ->
     if let Err(err) = done {
         return server_error(&err);
     }
-    if !is_htmx(headers) {
-        return Redirect::to("/ui/flows").into_response();
-    }
-    let params = ListParams::parse(current_query(headers).as_deref());
-    match load(state, &params).await {
-        Ok(list) => FlowsPartial { list }.into_response(),
-        Err(err) => server_error(&err),
-    }
+    back(headers, "/ui/flows")
 }
 
 pub async fn flow_pause(
