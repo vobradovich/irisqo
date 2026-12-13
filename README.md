@@ -184,7 +184,7 @@ Every delivery also carries:
 - `Irisqo-Job-Key` - the `key` of the job, when it has one in ASCII (a schedule run: `{schedule}-{ULID}`): the service's own, use it to drop repeats of the work (the same work queued again); not signed;
 - `Irisqo-Schedule-Id` - the schedule of a schedule run (every run is a new job);
 - `Irisqo-Scheduled-At` - unix seconds, the time of a schedule run by its rule, the same on every attempt (a run late
-  after downtime has the time of the rule, not of its start); not signed;
+  after downtime has the time of the rule, not of its start); a run started by hand (`…/run`) has none; not signed;
 - `Irisqo-Timestamp` - unix seconds, taken on every attempt: two attempts in one second can have the same time and signature, so drop repeats by `Irisqo-Job-Id`;
 - `Irisqo-Signature` - with `--signing-key`, `v1,<base64>`: HMAC-SHA256 of `{Irisqo-Job-Id}.{Irisqo-Timestamp}.{body}`, so the target checks that irisqo sent it ([Signature](docs/callbacks.md#signature));
 - `traceparent`/`tracestate` - the trace context (see Telemetry).
@@ -237,6 +237,7 @@ POST   {{host}}/api/v1/jobs/{id}/retry            a processed job runs once more
 DELETE {{host}}/api/v1/jobs/{id}
 POST   {{host}}/api/v1/schedules/{id}/pause       pause, and cancel the pending run
 POST   {{host}}/api/v1/schedules/{id}/resume      resume a paused or stopped schedule
+POST   {{host}}/api/v1/schedules/{id}/run         run now: a new job of the declaration; the next run keeps its time
 PUT    {{host}}/api/v1/schedules/{id}             create or update a schedule: the fields of a job and cron | interval, tz, until
 DELETE {{host}}/api/v1/schedules/{id}
 ```
@@ -341,7 +342,7 @@ behind a proxy). A page of another site cannot make a user's browser post to it 
   flow, trace and bodies. With `--trace-url` (e.g. `http://localhost:5080/web/traces?trace_id={trace_id}`)
   the trace links to it.
 - **New job**: the form; its preview is the same request with the API.
-- **Schedules**: rule, state, next and last run; pause, resume, delete.
+- **Schedules**: rule, state, next and last run; pause, resume, run now, delete. The page of a schedule: its declaration (request, headers, body, retry, flow) and its runs, newest first, each with the time of its rule or "run now".
 - **Flows**: declared flows with their limits, waiting and running jobs; create, edit, pause, delete.
 - **Instances**: the irisqo processes on this queue: roles, state, last heartbeat, start, the jobs
   each holds and its results of the last 24 hours.

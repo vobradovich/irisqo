@@ -6,14 +6,14 @@ use askama::Template;
 use askama_web::WebTemplate;
 use axum::{
     extract::{Path, RawQuery, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
 };
 use chrono::Utc;
 use url::form_urlencoded;
 
 use super::{
-    Live, Nav, is_htmx, server_error,
+    Live, Nav, is_htmx, not_found, redirect, server_error,
     views::{JobDetailView, JobRowView, filters, relative},
 };
 use crate::{
@@ -46,7 +46,6 @@ pub struct JobsList {
     pub source: &'static str,
     pub q: String,
     pub live: bool,
-    pub live_href: String,
     pub pause_href: String,
     pub resume_href: String,
     pub newest_href: Option<String>,
@@ -123,12 +122,6 @@ pub struct JobsPage {
 }
 
 #[derive(Template, WebTemplate)]
-#[template(path = "ui/partials/jobs_live.html")]
-pub struct JobsLivePartial {
-    list: JobsList,
-}
-
-#[derive(Template, WebTemplate)]
 #[template(path = "ui/partials/job_history.html")]
 pub struct JobHistoryPartial {
     id: i64,
@@ -146,18 +139,6 @@ pub struct JobPage {
 #[template(path = "ui/partials/job_detail.html")]
 pub struct JobDetailPartial {
     job: JobDetailView,
-}
-
-#[derive(Template, WebTemplate)]
-#[template(path = "ui/not_found.html")]
-pub struct NotFoundPage {
-    nav: Nav,
-    what: String,
-}
-
-fn not_found(state: &AppState, what: String) -> Response {
-    let nav = Nav::new(state, "");
-    (StatusCode::NOT_FOUND, NotFoundPage { nav, what }).into_response()
 }
 
 async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Error> {
@@ -236,7 +217,6 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
         source: params.source.as_str(),
         q: params.q.clone(),
         live,
-        live_href: format!("/ui/jobs/live?{}", params.query(params.status, None, true)),
         pause_href: format!(
             "/ui/jobs?{}",
             params.query(params.status, params.before, false)
@@ -269,15 +249,6 @@ pub async fn jobs_page(State(state): State<Arc<AppState>>, RawQuery(query): RawQ
             list,
         }
         .into_response(),
-        Err(err) => server_error(&err),
-    }
-}
-
-/// The stats and the list, polled by the page (morphed in place).
-pub async fn jobs_live(State(state): State<Arc<AppState>>, RawQuery(query): RawQuery) -> Response {
-    let params = ListParams::parse(query.as_deref());
-    match load_list(&state, &params).await {
-        Ok(list) => JobsLivePartial { list }.into_response(),
         Err(err) => server_error(&err),
     }
 }
@@ -407,14 +378,5 @@ pub async fn job_delete(
     if let Err(err) = db::jobqueue::delete(&state.pool, id).await {
         return server_error(&err);
     }
-    if is_htmx(&headers) {
-        // 200, not 204: htmx skips 204 responses
-        let mut response = StatusCode::OK.into_response();
-        response
-            .headers_mut()
-            .insert("hx-redirect", HeaderValue::from_static("/ui/jobs"));
-        response
-    } else {
-        Redirect::to("/ui/jobs").into_response()
-    }
+    redirect(&headers, "/ui/jobs")
 }

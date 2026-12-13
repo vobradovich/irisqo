@@ -13,7 +13,7 @@ use crate::{
         results::{JobResult, JobResultType},
     },
     models::headers::{HIDDEN, shown_value},
-    models::{CallbackMode, JobRetry, JobRow, JobSink},
+    models::{CallbackMode, JobMeta, JobRetry, JobRow, JobSink},
 };
 
 /// A header of the target's answer: the value is hidden when the name looks like a
@@ -118,10 +118,7 @@ pub struct JobRowView {
 
 impl JobRowView {
     pub fn new(job: &JobView, now: DateTime<Utc>) -> Self {
-        let (method, url) = match &job.meta.sink {
-            JobSink::Http(http) => (http.method.to_string(), http.url.to_string()),
-            JobSink::Noop => ("-".to_owned(), "noop".to_owned()),
-        };
+        let (method, url) = method_url(&job.meta.sink);
         let since = |at: DateTime<Utc>| relative((at - now).num_seconds());
         let (due, due_title) = match job.status {
             JobStatus::Scheduled | JobStatus::Retrying => job
@@ -173,12 +170,15 @@ impl JobRowView {
     }
 }
 
+/// The bytes of a body that [`body_text`] shows.
+pub const BODY_MAX: u16 = 16 * 1024;
+
 /// Up to 16 KiB of a body, as text.
 fn body_text(body: &[u8]) -> String {
-    const MAX: usize = 16 * 1024;
-    let shown = body.get(..MAX).unwrap_or(body);
+    let max = usize::from(BODY_MAX);
+    let shown = body.get(..max).unwrap_or(body);
     let mut text = String::from_utf8_lossy(shown).into_owned();
-    if body.len() > MAX {
+    if body.len() > max {
         text.push_str("\n…");
     }
     text
@@ -196,6 +196,53 @@ fn sorted_headers(
         .collect();
     list.sort();
     list
+}
+
+/// What a job, or each run of a schedule, sends to its target.
+#[derive(Debug, Clone)]
+pub struct RequestView {
+    pub method: String,
+    pub url: String,
+    pub retry_policy: String,
+    pub timeout: String,
+    /// The flow the request names, if any.
+    pub flow_key: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub body_size: usize,
+}
+
+impl RequestView {
+    /// `body` may be only the start of a body of `body_size` bytes.
+    pub fn new(
+        meta: &JobMeta,
+        headers: Option<&HashMap<String, String>>,
+        body: &[u8],
+        body_size: usize,
+    ) -> Self {
+        let (method, url) = method_url(&meta.sink);
+        RequestView {
+            method,
+            url,
+            retry_policy: retry_policy(meta.retry),
+            timeout: meta
+                .timeout
+                .map_or_else(|| "default".into(), |ms| format!("{ms} ms")),
+            flow_key: meta.flow_key.as_ref().map(|k| k.as_str().to_owned()),
+            // ours, for the target: only the open headers are shown, as in the API
+            headers: sorted_headers(headers, shown_value),
+            body: body_text(body),
+            body_size,
+        }
+    }
+}
+
+/// The method and the URL of a sink, `-` and `noop` for none.
+pub fn method_url(sink: &JobSink) -> (String, String) {
+    match sink {
+        JobSink::Http(http) => (http.method.to_string(), http.url.to_string()),
+        JobSink::Noop => ("-".to_owned(), "noop".to_owned()),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -264,14 +311,8 @@ pub struct JobDetailView {
     pub callback_of: Option<&'static str>,
     pub callback: Option<CallbackView>,
     pub created: String,
-    pub retry_policy: String,
-    pub timeout: String,
     pub key: String,
-    /// The flow the job names, if any.
-    pub flow_key: Option<String>,
-    pub headers: Vec<(String, String)>,
-    pub body: String,
-    pub body_size: usize,
+    pub request: RequestView,
     pub result: Option<ResultView>,
     /// The link to the trace of the last attempt, when `--trace-url` is set.
     pub trace_href: Option<String>,
@@ -330,23 +371,22 @@ impl JobDetailView {
             callback_of,
             callback,
             created: utc(view.created_at),
-            retry_policy: retry_policy(view.meta.retry),
-            timeout: view
-                .meta
-                .timeout
-                .map_or_else(|| "default".into(), |ms| format!("{ms} ms")),
             key: view.key.clone().unwrap_or_else(|| "-".into()),
-            flow_key: view.meta.flow_key.as_ref().map(|k| k.as_str().to_owned()),
-            // ours, for the target: only the open headers are shown, as in the API
-            headers: sorted_headers(job.headers.as_ref(), shown_value),
-            body: body_text(body),
-            body_size: body.len(),
+            request: RequestView::new(&view.meta, job.headers.as_ref(), body, body.len()),
             result,
             trace_href,
             history,
             notice: None,
         }
     }
+}
+
+/// The page of the schedule `id`.
+pub fn schedule_path(id: &str) -> String {
+    format!(
+        "/ui/schedules/{}",
+        crate::features::schedules::path_segment(id)
+    )
 }
 
 /// Template filters for one field: `{{ at|utc }}`, `{{ id|short_id }}`. An absent
@@ -420,6 +460,12 @@ pub mod filters {
         Ok(id.text().map_or_else(|| "-".to_owned(), super::short_id))
     }
 
+    /// The page of the schedule with this id.
+    #[askama::filter_fn]
+    pub fn schedule_href(id: impl Text, _: &dyn Values) -> Result<String> {
+        Ok(super::schedule_path(id.text().unwrap_or_default()))
+    }
+
     /// The text, empty for none: for `title` attributes.
     #[askama::filter_fn]
     pub fn or_empty(value: impl Text, _: &dyn Values) -> Result<String> {
@@ -467,9 +513,22 @@ fn a_waiting_job_reads_how_long_it_waits() {
             claimed_at: None,
             instance_id: None,
             processed_at: None,
+            rule_at: None,
         };
         JobRowView::new(&job, now).due
     };
     assert_eq!(row(now - chrono::TimeDelta::seconds(30)), "waiting 30 s");
     assert_eq!(row(now + chrono::TimeDelta::seconds(1)), "waiting now");
+}
+
+#[test]
+fn a_schedule_path_holds_the_id_as_one_segment() {
+    for (id, path) in [
+        ("nightly", "/ui/schedules/nightly"),
+        ("a b/c?d", "/ui/schedules/a%20b%2Fc%3Fd"),
+        ("1+1%", "/ui/schedules/1%2B1%25"),
+        ("отчёт", "/ui/schedules/%D0%BE%D1%82%D1%87%D1%91%D1%82"),
+    ] {
+        assert_eq!(schedule_path(id), path, "{id}");
+    }
 }

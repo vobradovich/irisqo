@@ -70,6 +70,17 @@ impl Api {
         }
     }
 
+    /// Runs the schedule now (`schedule_id` as in a path): the id of the new job.
+    async fn run_now(&self, schedule_id: &str) -> i64 {
+        let response = self
+            .call(Method::POST, &format!("schedules/{schedule_id}/run"), "")
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED, "{schedule_id}");
+        common::header(&response, "irisqo-job-id")
+            .and_then(|id| id.parse().ok())
+            .expect("the id of the run")
+    }
+
     async fn row(&self, schedule_id: &str) -> Row {
         sqlx::query_as(
             "SELECT next_id, next_at, last_id, paused FROM schedules WHERE schedule_id = $1",
@@ -166,6 +177,11 @@ fn next_hour() -> i64 {
 
 fn time(secs: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(secs, 0).expect("a time")
+}
+
+/// One pass of retention over the schedules.
+async fn purge(pool: &PgPool) -> anyhow::Result<u64> {
+    Ok(db::retention::purge_schedules(&mut *pool.acquire().await?).await?)
 }
 
 const YEAR_2100: i64 = 4_102_444_800;
@@ -870,7 +886,7 @@ async fn retention_deletes_only_a_schedule_that_has_ended_unpaused_without_jobs(
         .execute(&pool)
         .await?;
 
-    assert_eq!(db::retention::purge_schedules(&pool).await?, 1);
+    assert_eq!(purge(&pool).await?, 1);
     let left: Vec<String> =
         sqlx::query_scalar("SELECT schedule_id FROM schedules ORDER BY schedule_id")
             .fetch_all(&pool)
@@ -900,14 +916,14 @@ async fn retention_leaves_a_schedule_that_a_declaration_in_flight_gives_a_time(
     sqlx::query("UPDATE schedules SET next_at = now() + interval '1 hour'")
         .execute(&mut *declaration)
         .await?;
-    let purge = tokio::spawn({
+    let purging = tokio::spawn({
         let pool = pool.clone();
-        async move { db::retention::purge_schedules(&pool).await }
+        async move { purge(&pool).await }
     });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     declaration.commit().await?;
     assert_eq!(
-        purge.await??,
+        purging.await??,
         0,
         "the row is looked at again, with its time"
     );
@@ -937,7 +953,7 @@ async fn a_schedule_paused_past_its_until_ends_on_resume_and_retention_deletes_i
     assert_eq!(api.runs("s").await, 1, "no run was made");
 
     sqlx::query("DELETE FROM jobs").execute(&pool).await?;
-    assert_eq!(db::retention::purge_schedules(&pool).await?, 1);
+    assert_eq!(purge(&pool).await?, 1);
     Ok(())
 }
 
@@ -1202,6 +1218,282 @@ async fn a_schedule_row_has_its_last_run(pool: PgPool) -> anyhow::Result<()> {
     let body: serde_json::Value = serde_json::from_str(&common::text(response).await)?;
     assert_eq!(body["last_id"], body["next_id"]);
     assert_ne!(body["last_id"], run.id);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_run_now_queues_a_new_job_and_leaves_the_schedule_as_it_is(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let addr = api.addr;
+    let json = format!(r#"{{"url":"http://{addr}/echo","interval":3600}}"#);
+    let declared = api.declare("s", &json).await;
+    api.declare("p", &json).await;
+    api.post("schedules/p/pause").await;
+    let rows = (api.row("s").await, api.row("p").await);
+
+    let mut runs = Vec::new();
+    for id in ["s", "s", "p"] {
+        let response = api
+            .call(Method::POST, &format!("schedules/{id}/run"), "")
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED, "{id}");
+        assert_eq!(
+            common::header(&response, "irisqo-schedule-id").as_deref(),
+            Some(id)
+        );
+        let key = common::header(&response, "irisqo-job-key").expect("a key");
+        assert!(key.starts_with(&format!("{id}-")), "{key}");
+        let run: i64 = common::header(&response, "irisqo-job-id")
+            .expect("an id")
+            .parse()?;
+        assert_ne!(run, declared.id);
+        runs.push(run);
+    }
+    assert_eq!(
+        common::count(&pool, "SELECT count(*) FROM enqueued").await,
+        3,
+        "each run is a new job in the queue now, also of a paused schedule"
+    );
+    assert_eq!(common::run_enqueued(&api.state).await, 3);
+    for run in runs {
+        assert_eq!(
+            common::processed_status(&pool, run).await.as_deref(),
+            Some("completed")
+        );
+    }
+    assert_eq!(
+        (api.row("s").await, api.row("p").await),
+        rows,
+        "the next run keeps its time and the pause stays"
+    );
+    assert_eq!(api.post("schedules/none/run").await, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_run_now_of_a_flow_waits_for_its_place_without_a_time_of_the_rule(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    api.declare("s", &interval(r#","flow_key":"f""#)).await;
+    let run = api.run_now("s").await;
+    let (waiting, scheduled_at): (i64, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM waiting WHERE id = $1 AND flow_key = 'f'), scheduled_at
+        FROM jobs WHERE id = $1",
+    )
+    .bind(run)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((waiting, scheduled_at), (1, None));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn the_ui_runs_a_schedule_now_and_opens_its_run(pool: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    api.declare("s", &interval("")).await;
+    let uri = |path: &str| format!("http://{}/ui/schedules{path}", api.addr);
+    let (_, _, html) = crate::ui::send(&api.state, Method::GET, &uri(""), false, "").await;
+    assert!(html.contains("action=\"/ui/schedules/s/run\""), "{html}");
+
+    let (status, headers, _) =
+        crate::ui::send(&api.state, Method::POST, &uri("/s/run"), true, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let run: i64 = sqlx::query_scalar("SELECT id FROM enqueued")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        headers.get("hx-redirect").and_then(|v| v.to_str().ok()),
+        Some(format!("/ui/jobs/{run}").as_str())
+    );
+    let (status, headers, _) =
+        crate::ui::send(&api.state, Method::POST, &uri("/none/run"), false, "").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers.get("location").and_then(|v| v.to_str().ok()),
+        Some("/ui/schedules")
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn the_schedule_page_shows_its_declaration_and_its_runs_newest_first(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    // the id `nightly/a b`, encoded
+    let path = "/ui/schedules/nightly%2Fa%20b";
+    let json = r#"{"url":"noop://x","interval":3600,"flow_key":"f","priority":3,
+        "headers":{"x-tenant":"t1"},"body":"hello"}"#;
+    let response = api
+        .call(Method::PUT, "schedules/nightly%2Fa%20b", json)
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        common::header(&response, "location").as_deref(),
+        Some("/api/v1/schedules/nightly%2Fa%20b")
+    );
+    let first_id: i64 = common::header(&response, "irisqo-job-id")
+        .expect("an id")
+        .parse()?;
+    let manual = api.run_now("nightly%2Fa%20b").await;
+
+    let state = &api.state;
+    let get =
+        |uri: String| async move { crate::ui::send(state, Method::GET, &uri, false, "").await };
+    let (status, _, html) = get(format!("http://{}{path}", api.addr)).await;
+    assert_eq!(status, StatusCode::OK);
+    for text in [
+        "noop",
+        "every 1 h",
+        "x-tenant",
+        "hello",
+        ">f<",
+        ">3<",
+        "run now",
+        "Active",
+    ] {
+        assert!(html.contains(text), "{text}: {html}");
+    }
+    let (newest, older) = (
+        html.find(&format!("/ui/jobs/{manual}\""))
+            .expect("the run now"),
+        html.find(&format!("/ui/jobs/{first_id}\""))
+            .expect("the first run"),
+    );
+    assert!(newest < older, "newest first");
+    assert_eq!(html.matches("run now<").count(), 1, "{html}");
+    assert!(html.contains(&format!("action=\"{path}/pause\"")), "{html}");
+    assert!(!html.contains(">Older<"), "{html}");
+    assert!(html.contains(&format!("hx-get=\"{path}\"")), "{html}");
+
+    let (_, _, list) = get(format!("http://{}/ui/schedules", api.addr)).await;
+    assert!(list.contains(&format!("href=\"{path}\"")), "{list}");
+    let (_, _, job) = get(format!("http://{}/ui/jobs/{manual}", api.addr)).await;
+    assert!(job.contains(&format!("href=\"{path}\"")), "{job}");
+
+    let (status, _, _) = get(format!("http://{}/ui/schedules/none", api.addr)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn an_action_on_the_schedule_page_goes_back_to_that_page_and_its_deletion_to_the_list(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool).await;
+    api.declare("s", &interval("")).await;
+    let page = format!("http://{}/ui/schedules/s", api.addr);
+    let current = format!("{page}?live=0");
+    let htmx = [("hx-request", "true"), ("hx-current-url", current.as_str())];
+    let response = common::send(
+        &api.state,
+        Method::POST,
+        &format!("{page}/pause"),
+        &htmx,
+        "",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        common::header(&response, "location").as_deref(),
+        Some("/ui/schedules/s?live=0")
+    );
+    let response = common::request_with(&api.state, Method::GET, &current, &htmx).await;
+    let html = common::text(response).await;
+    assert!(
+        html.contains("id=\"schedule\"") && html.contains("Paused"),
+        "{html}"
+    );
+
+    let response = common::send(
+        &api.state,
+        Method::POST,
+        &format!("{page}/delete"),
+        &htmx,
+        "",
+    )
+    .await;
+    assert_eq!(
+        common::header(&response, "location").as_deref(),
+        Some("/ui/schedules/s?live=0")
+    );
+    // the page that htmx follows to is gone: it goes to the list
+    let response = common::request_with(&api.state, Method::GET, &current, &htmx).await;
+    assert_eq!(
+        common::header(&response, "hx-redirect").as_deref(),
+        Some("/ui/schedules")
+    );
+    let response = common::request(&api.state, Method::GET, &page).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_schedule_called_table_has_its_page_and_the_runs_page_by_fifty(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    api.declare("table", &interval("")).await;
+    for _ in 0..50 {
+        api.run_now("table").await;
+    }
+    let uri = format!("http://{}/ui/schedules/table", api.addr);
+    let page = async || crate::ui::send(&api.state, Method::GET, &uri, false, "").await;
+    let (status, _, html) = page().await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains("<h1>Schedule"),
+        "the page, not the table: {html}"
+    );
+    assert_eq!(html.matches("<td><a href=\"/ui/jobs/").count(), 50);
+    assert!(html.contains(">Older<"), "51 runs: {html}");
+    sqlx::query("DELETE FROM jobs WHERE id = (SELECT min(id) FROM jobs)")
+        .execute(&pool)
+        .await?;
+    let (_, _, html) = page().await;
+    assert!(!html.contains(">Older<"), "50 runs, one page: {html}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_run_now_waits_for_no_result_and_retention_keeps_its_schedule(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    api.declare("s", &interval("")).await;
+    // a run's result in progress: it holds the schedule's row
+    let mut result = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM schedules WHERE schedule_id = 's' FOR NO KEY UPDATE")
+        .execute(&mut *result)
+        .await?;
+    // if it waited, it would wait until the rollback; 10 s leaves room for a loaded machine
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        api.call(Method::POST, "schedules/s/run", ""),
+    )
+    .await
+    .expect("a run now does not wait for the result");
+    assert_eq!(run.status(), StatusCode::CREATED);
+    result.rollback().await?;
+
+    // a finished schedule with no jobs, and a run now not yet committed
+    sqlx::raw_sql("DELETE FROM jobs; UPDATE schedules SET next_id = NULL, next_at = NULL")
+        .execute(&pool)
+        .await?;
+    let mut run_now = pool.begin().await?;
+    sqlx::query("INSERT INTO jobs(meta, schedule_id) VALUES ('{}', 's')")
+        .execute(&mut *run_now)
+        .await?;
+    assert_eq!(purge(&pool).await?, 0, "skipped");
+    run_now.commit().await?;
+    assert_eq!(purge(&pool).await?, 0, "it has a job");
+    assert_eq!(
+        common::count(&pool, "SELECT count(*) FROM jobs WHERE schedule_id = 's'").await,
+        1
+    );
     Ok(())
 }
 

@@ -115,7 +115,6 @@ pub fn routes(state: Arc<AppState>) -> Router {
                 .post(create_job_from_form)
                 .layer(DefaultBodyLimit::max(state.options.max_body_size)),
         )
-        .route("/ui/jobs/live", get(jobs::jobs_live))
         .route("/ui/jobs/new", get(new_job_page))
         .route("/ui/jobs/new/form", get(new_job_form))
         .route("/ui/jobs/new/preview", get(new_job_preview))
@@ -129,19 +128,20 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/ui/jobs/{id}/cancel", post(jobs::job_cancel))
         .route("/ui/jobs/{id}/delete", post(jobs::job_delete))
         .route("/ui/schedules", get(schedules::schedules_page))
-        .route("/ui/schedules/table", get(schedules::schedules_table))
         .route("/ui/settings", get(settings::settings_page))
         .route("/ui/flows", get(flows::flows_page).post(flows::flow_create))
-        .route("/ui/flows/table", get(flows::flows_table))
         .route("/ui/flows/new", get(flows::flow_new))
-        .route("/ui/flows/{id}", post(flows::flow_update))
-        .route("/ui/flows/{id}/edit", get(flows::flow_edit))
+        .route(
+            "/ui/flows/{id}/edit",
+            get(flows::flow_edit).post(flows::flow_update),
+        )
         .route("/ui/flows/{id}/pause", post(flows::flow_pause))
         .route("/ui/flows/{id}/resume", post(flows::flow_resume))
         .route("/ui/flows/{id}/delete", post(flows::flow_delete))
         .route("/ui/instances", get(instances::instances_page))
-        .route("/ui/instances/table", get(instances::instances_table))
+        .route("/ui/schedules/{id}", get(schedules::schedule_page))
         .route("/ui/schedules/{id}/pause", post(schedules::schedule_pause))
+        .route("/ui/schedules/{id}/run", post(schedules::schedule_run))
         .route(
             "/ui/schedules/{id}/resume",
             post(schedules::schedule_resume),
@@ -189,11 +189,40 @@ fn is_htmx(headers: &HeaderMap) -> bool {
     headers.contains_key("hx-request")
 }
 
-/// The query of the page an htmx request comes from (`HX-Current-URL`): an action answers
-/// with the list as that page shows it (its filter, its page, paused or not).
-fn current_query(headers: &HeaderMap) -> Option<String> {
+/// Goes to `location`: the whole page for htmx (`HX-Redirect`), a redirect for a plain form.
+fn redirect(headers: &HeaderMap, location: &str) -> Response {
+    if is_htmx(headers) {
+        // 200, not 204: htmx skips 204 responses
+        [("hx-redirect", location)].into_response()
+    } else {
+        Redirect::to(location).into_response()
+    }
+}
+
+/// The path and query of the UI page an htmx request comes from (`HX-Current-URL`).
+fn current_page(headers: &HeaderMap) -> Option<String> {
     let url = url::Url::parse(headers.get("hx-current-url")?.to_str().ok()?).ok()?;
-    url.query().map(str::to_owned)
+    let path = &url[url::Position::BeforePath..url::Position::AfterQuery];
+    // only a page of the UI, never `//host`
+    path.starts_with("/ui/").then(|| path.to_owned())
+}
+
+/// After an action, back to the page it came from, as that page was; htmx takes its part
+/// of it with `hx-select`. A plain form goes to `list`.
+fn back(headers: &HeaderMap, list: &str) -> Response {
+    Redirect::to(current_page(headers).as_deref().unwrap_or(list)).into_response()
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "ui/not_found.html")]
+pub struct NotFoundPage {
+    nav: Nav,
+    what: String,
+}
+
+fn not_found(state: &AppState, what: String) -> Response {
+    let nav = Nav::new(state, "");
+    (StatusCode::NOT_FOUND, NotFoundPage { nav, what }).into_response()
 }
 
 /// The details go to the log, not to the browser.

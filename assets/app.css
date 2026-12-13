@@ -197,6 +197,8 @@ body > header > nav {
 }
 body > header nav ul { margin: 0; padding: 0; }
 body > header nav li { padding: 0; margin: 0; }
+/* Pico's zero-width `nav li::before` would be one more item of a grid or flex item */
+body > header nav li::before { content: none; }
 .head-brand { grid-column: 1; }
 .head-links {
   grid-column: 2;
@@ -788,6 +790,8 @@ main:has(> #jobs-live) > #jobs-live > .pager { order: 4; }
 .history > p { margin: 0.625rem 0 0; }
 .empty { padding: 1.5rem 1rem; margin: 0; color: var(--muted); }
 .pager { display: flex; gap: 0.5rem; justify-content: flex-end; }
+/* the table has no margin of its own; an empty pager takes no room */
+.table-wrap + .pager:has(a) { margin-top: 1rem; }
 
 /* history */
 .timeline { margin: 0; padding: 0; list-style: none; }

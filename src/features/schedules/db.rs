@@ -5,6 +5,7 @@ use crate::{
 
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Pool, Postgres, Transaction, types::Json};
+use std::collections::HashMap;
 use tracing::error;
 
 use super::{JobSchedule, ScheduleRow};
@@ -211,6 +212,54 @@ async fn create_run(
     Ok(run)
 }
 
+/// The job made by [`run_now`] and its flow.
+#[derive(sqlx::FromRow)]
+pub struct RunNow {
+    #[sqlx(flatten)]
+    pub run: JobCreateRow,
+    pub flow_key: Option<String>,
+}
+
+/// Queues a job from the schedule's declaration now. The schedule is not changed: the job is not
+/// its `next_id`. `None` when there is no such schedule.
+pub async fn run_now(
+    pool: &Pool<Postgres>,
+    schedule_id: &str,
+    instance_id: &str,
+) -> Result<Option<RunNow>, Error> {
+    // `scheduled_at` stays NULL: the run is not for a time of the rule
+    const SQL: &str = "
+    WITH a AS (
+        INSERT INTO jobs(meta, headers, body, schedule_id, key)
+        SELECT s.meta, s.headers, s.body, s.schedule_id, s.schedule_id || '-' || $3::text
+        FROM schedules AS s WHERE s.schedule_id = $1
+        RETURNING id, key, meta->>'flow_key' AS flow_key,
+            coalesce((meta->>'priority')::int, 0) AS priority
+    ), hist AS (
+        INSERT INTO history(id, attempt, kind, instance_id)
+        SELECT id, 0, CASE WHEN flow_key IS NULL THEN 'enqueued' ELSE 'waiting' END, $2 FROM a
+    ), e AS (
+        INSERT INTO enqueued(id, priority) SELECT id, priority FROM a WHERE flow_key IS NULL
+    ), w AS (
+        INSERT INTO waiting(id, flow_key, priority)
+        SELECT id, flow_key, priority FROM a WHERE flow_key IS NOT NULL
+    )
+    SELECT id, $1::text AS schedule_id, key, flow_key FROM a";
+    let run = sqlx::query_as::<_, RunNow>(SQL)
+        .bind(schedule_id)
+        .bind(instance_id)
+        .bind(new_ulid())
+        // the foreign key waits only for a delete of this schedule in progress: one short statement
+        .fetch_optional(pool)
+        .await;
+    match run {
+        Ok(run) => Ok(run),
+        // the schedule was deleted meanwhile
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("23503") => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Advances the schedule after its current run `job_id`, due at `scheduled_at`, is processed, in
 /// the transaction of the result (docs/sql.md). Returns the id of the next run, if one is created.
 pub async fn advance(
@@ -221,10 +270,11 @@ pub async fn advance(
     now: DateTime<Utc>,
     instance_id: &str,
 ) -> Result<Option<i64>, Error> {
-    // locked even when paused: a resume in flight is waited for, not missed
+    // locked even when paused: a resume in flight is waited for, not missed. NO KEY: a run now
+    // does not wait for this lock
     const SQL: &str = "
     SELECT schedule_id, rule, tz, until, next_id, next_at, last_id, paused FROM schedules
-    WHERE schedule_id = $1 AND next_id = $2 FOR UPDATE";
+    WHERE schedule_id = $1 AND next_id = $2 FOR NO KEY UPDATE";
     let Some(row) = sqlx::query_as::<_, ScheduleRow>(SQL)
         .bind(schedule_id)
         .bind(job_id)
@@ -343,14 +393,14 @@ pub struct ScheduleView {
     pub meta: JobMeta,
     /// Its next run is waiting or running.
     pub pending: bool,
-    /// The last run that is processed.
+    /// The newest processed run.
     pub run_id: Option<i64>,
     pub run_status: Option<String>,
     pub run_at: Option<DateTime<Utc>>,
 }
 
-pub async fn list_view(pool: &Pool<Postgres>, limit: i32) -> Result<Vec<ScheduleView>, Error> {
-    const SQL: &str = "
+/// The query of [`ScheduleView`], without `WHERE`.
+const VIEW: &str = "
     SELECT s.schedule_id, s.rule, s.tz, s.until, s.next_id,
         s.next_at, s.paused, s.meta,
         (sc.id IS NOT NULL OR e.id IS NOT NULL OR wt.id IS NOT NULL OR c.id IS NOT NULL) AS pending,
@@ -364,15 +414,48 @@ pub async fn list_view(pool: &Pool<Postgres>, limit: i32) -> Result<Vec<Schedule
         SELECT p.id, p.status, p.at
         FROM jobs AS j2 INNER JOIN processed AS p ON p.id = j2.id
         WHERE j2.schedule_id = s.schedule_id
-        ORDER BY p.at DESC LIMIT 1
-    ) AS lp ON true
-    ORDER BY s.schedule_id DESC
-    LIMIT $1";
-    let rows = sqlx::query_as::<_, ScheduleView>(SQL)
+        ORDER BY j2.id DESC LIMIT 1
+    ) AS lp ON true";
+
+pub async fn list_view(pool: &Pool<Postgres>, limit: i32) -> Result<Vec<ScheduleView>, Error> {
+    let sql = format!("{VIEW} ORDER BY s.schedule_id DESC LIMIT $1");
+    let rows = sqlx::query_as::<_, ScheduleView>(sqlx::AssertSqlSafe(sql))
         .bind(limit)
         .fetch_all(pool)
         .await?;
     Ok(rows)
+}
+
+/// A schedule with the headers and the start of the body of its declaration.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ScheduleDetail {
+    #[sqlx(flatten)]
+    pub view: ScheduleView,
+    pub headers: Option<Json<HashMap<String, String>>>,
+    /// The start of the body; the whole has `body_size` bytes.
+    pub body: Vec<u8>,
+    #[sqlx(try_from = "i32")]
+    pub body_size: usize,
+}
+
+/// The page polls it: only the start of the body, `body_len` bytes, is read.
+pub async fn get_detail(
+    pool: &Pool<Postgres>,
+    schedule_id: &str,
+    body_len: i32,
+) -> Result<Option<ScheduleDetail>, Error> {
+    let sql = format!(
+        "SELECT v.*, d.headers, coalesce(substring(d.body FROM 1 FOR $2), '') AS body,
+            coalesce(octet_length(d.body), 0) AS body_size
+        FROM ({VIEW} WHERE s.schedule_id = $1) AS v
+        INNER JOIN schedules AS d ON d.schedule_id = v.schedule_id"
+    );
+    let row = sqlx::query_as::<_, ScheduleDetail>(sqlx::AssertSqlSafe(sql))
+        .bind(schedule_id)
+        .bind(body_len)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row)
 }
 
 /// Deletes the schedule with its pending (not yet enqueued) next run.

@@ -612,6 +612,32 @@ paths:
           description: Resumed
         '404':
           description: No such schedule
+  /api/v1/schedules/{id}/run:
+    post:
+      tags:
+      - schedules
+      summary: Runs the schedule now as a new job, also when paused or finished. The next run keeps its time.
+      operationId: run_schedule
+      parameters:
+      - name: id
+        in: path
+        description: The id of the schedule
+        required: true
+        schema:
+          type: string
+      responses:
+        '201':
+          description: The run, queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobCreateRow'
+        '404':
+          description: No such schedule
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/undeclared-flows:
     get:
       tags:
@@ -1479,7 +1505,7 @@ components:
           - integer
           - 'null'
           format: int64
-          description: The last run created, also after its job was deleted.
+          description: The last run created, excluding a run now; kept after its job is deleted.
         next_at:
           type:
           - string

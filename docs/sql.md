@@ -88,8 +88,8 @@ CREATE TABLE schedules (
 |---|---|
 | `next_id` | The current run: the only job that advances the schedule, once. `NULL` when there is none. |
 | `next_at` | The time of the next run, by the current declaration: the slot of the current run (its `jobs.scheduled_at`), or the first time of a declaration changed during it. `NULL`: the schedule is finished. It moves on also on a pause, so a slot is counted once. |
-| `last_id` | The last run created, the answer of a declaration. Not a foreign key: the job may be deleted. |
-| `paused` | No run is created until a resume. |
+| `last_id` | The last run created, excluding a run now; the answer of a declaration. Not a foreign key: kept after its job is deleted. |
+| `paused` | No run of the rule is created until a resume; a run now still is. |
 
 Every transition locks the row (`FOR UPDATE`, an `UPDATE`, or the conflict of the upsert) and decides by its latest
 version, in statements after the lock, which see a new snapshot: a completion that held the lock is seen.
@@ -97,10 +97,11 @@ version, in statements after the lock, which see a new snapshot: a completion th
 | Operation | Effect |
 |---|---|
 | `upsert` | One `INSERT … ON CONFLICT DO UPDATE … WHERE` the stored `rule`, `tz`, `until`, `start_at`, `delay`, `meta` without the trace context, `headers` and `body` are distinct: it locks the row also when they are not, and returns nothing then (unchanged: nothing more). New (`last_id IS NULL`) or changed: cancels the pending run and creates the next one, unless paused (`next_id = NULL`, `next_at` is the time it runs at after a resume). Changed while `next_id` has started (in `claimed`, or a retry with `attempt > 0`): only `next_at` = the first time of the new declaration; the result of the run creates the next run at it. No run by `until`: `400`, the declaration rolled back. |
-| `create_run` | The one way to create a run: the job from the declaration, key `{schedule_id}-{ulid}`, `scheduled_at = next_at`, its `scheduled` and `history` rows; `next_id = last_id = id`. |
+| `create_run` | The one way to create a run of the rule: the job from the declaration, key `{schedule_id}-{ulid}`, `scheduled_at = next_at`, its `scheduled` and `history` rows; `next_id = last_id = id`. |
 | `advance` | Only when `next_id = job_id`. The time is `next(max(next_at, now))` when `next_at` is the run's own `scheduled_at` (or that is `NULL`, a run from before `0002`); else `next_at` moved by a declaration: `next_at` if it is ahead, `next(now)` if it has passed. Creates the run; on a pause only `next_id = NULL` and `next_at`; no time left: both `NULL`. |
 | `pause` | `paused = true`, cancels the pending run if it has not started (`attempt = 0`); a running one and its retries go on. `next_id` stays: a manual retry of that run takes its slot. |
 | `resume` | `paused = false`. Nothing more while `next_id` is pending or running (any queue table). Else a run at `next_at` if it is ahead, at `next(now)` if it has passed; with `next_at` `NULL` it stays finished. |
+| `run_now` | One statement, the schedule row is not changed: a job from the declaration, key `{schedule_id}-{ulid}`, `scheduled_at` `NULL`, in `enqueued` (or `waiting` with a flow), with its `history`. It is not `next_id`, so its result does not advance the schedule. Its foreign key waits only for a delete of the schedule in progress, then fails: `404`. It does not wait for `advance`, which locks `FOR NO KEY UPDATE`. |
 | `delete` | Deletes the schedule and its run still in `scheduled`. |
 
 Why:
@@ -119,8 +120,9 @@ Why:
 - A delete removes the run from `scheduled` first and the job only by what that `DELETE` returned: it waits for a
   promotion in flight, and a run already in `enqueued` stays (a `DELETE FROM jobs` by a subquery would see the old
   snapshot and cascade over the promoted job).
-- Retention (`purge_schedules`) deletes a schedule with `NOT paused AND next_at IS NULL AND NOT EXISTS (jobs)` on the
-  deleted row: a concurrent declaration or resume that gives it a time is seen by the re-check of the delete.
+- Retention (`purge_schedules`) locks the schedules with `NOT paused AND next_at IS NULL AND NOT EXISTS (jobs)`
+  (`FOR UPDATE SKIP LOCKED`), then deletes the ones still without jobs in a second statement. A run now does not
+  change the schedule row, so one `DELETE` would not see its new job; the second statement does.
 
 #### Migration 0003
 
@@ -133,7 +135,7 @@ Adds the declaration columns and `last_id`, and fills them from the `next_id` jo
   the transaction of the result, so such a run was the last one. A `cancelled` run or a pause leaves it stopped, and a
   resume goes on. A last run still pending keeps `next_id` and finishes the schedule when it is processed.
 
-Then `meta` is `NOT NULL`; `require_schema` checks `schedules.meta`. The upgrade is in
+Then `meta` is `NOT NULL`; `require_schema` checks `schedules.meta`. Last, `ix_jobs_schedule_runs` on `jobs` replaces `ix_jobs_schedule_id`. The upgrade is in
 [migrations.md](migrations.md#upgrading-to-the-schedule-declaration).
 
 ### Jobs: what to run (immutable)
@@ -153,8 +155,9 @@ CREATE TABLE jobs (
     scheduled_at timestamptz NULL
 );
 CREATE UNIQUE INDEX ux_jobs_key  ON jobs (key) WHERE key IS NOT NULL;
-CREATE INDEX ix_jobs_schedule_id ON jobs (schedule_id) WHERE schedule_id IS NOT NULL;
 CREATE INDEX ix_jobs_parent_id   ON jobs (parent_id, id) WHERE parent_id IS NOT NULL;
+-- the runs of a schedule, newest first (0003, in place of ix_jobs_schedule_id on schedule_id)
+CREATE INDEX ix_jobs_schedule_runs ON jobs (schedule_id, id) WHERE schedule_id IS NOT NULL;
 ```
 
 `scheduled_at` (`Irisqo-Scheduled-At`) is written with the run, the same value as `schedules.next_at` then, and never

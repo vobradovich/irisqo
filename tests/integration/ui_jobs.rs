@@ -287,14 +287,12 @@ async fn ui_pages_and_actions(pool: PgPool) -> anyhow::Result<()> {
     assert!(html.contains("hx-trigger=\"every 2s\"") && html.contains("hx-swap=\"outerMorph\""));
     let (_, _, html) = send(&state, Method::GET, &ui("/ui/jobs?live=0"), false).await;
     assert!(!html.contains("hx-trigger=\"every 2s\""), "paused");
-    let (_, _, html) = send(
-        &state,
-        Method::GET,
-        &ui("/ui/jobs/live?status=scheduled"),
-        true,
-    )
-    .await;
-    assert!(html.starts_with("<div id=\"jobs-live\""));
+    let (_, _, html) = send(&state, Method::GET, &ui("/ui/jobs?status=scheduled"), true).await;
+    // the list polls its own page and selects itself
+    assert!(
+        html.contains("hx-get=\"/ui/jobs?status=scheduled\" hx-select=\"#jobs-live\""),
+        "{html}"
+    );
 
     let (status, _, html) = send(
         &state,
@@ -386,8 +384,9 @@ async fn ui_pages_and_actions(pool: PgPool) -> anyhow::Result<()> {
         true,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(html.starts_with("<div id=\"schedules\"") && html.contains("Resume"));
+    assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+    let (_, _, html) = send(&state, Method::GET, &ui("/ui/schedules"), false).await;
+    assert!(html.contains("Resume"));
     Ok(())
 }
 
@@ -439,12 +438,15 @@ async fn instances_page_shows_heartbeats_and_work(pool: PgPool) -> anyhow::Resul
     let (status, _, html) = send(
         &state,
         Method::GET,
-        &format!("http://{addr}/ui/instances/table"),
+        &format!("http://{addr}/ui/instances"),
         true,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(html.starts_with("<div id=\"instances\"") && html.contains("hx-trigger=\"every 5s\""));
+    assert!(
+        html.contains("hx-select=\"#instances\" hx-trigger=\"every 5s\""),
+        "{html}"
+    );
 
     let (_, _, html) = send(
         &state,
@@ -499,7 +501,7 @@ async fn instances_are_listed_page_by_page(pool: PgPool) -> anyhow::Result<()> {
     assert_eq!(second.matches("<td title=\"host-").count(), 50);
     assert!(second.contains("host-051:") && second.contains("host-100:"));
     assert!(second.contains(">Newest</a>"));
-    assert!(second.contains("hx-get=\"/ui/instances/table?show=live&#38;before="));
+    assert!(second.contains("hx-get=\"/ui/instances?show=live&#38;before="));
 
     let all = get("/ui/instances?show=all".into()).await;
     assert!(all.contains("aria-current=\"page\">All</a>"));
@@ -561,10 +563,13 @@ async fn every_page_has_a_live_switch_in_the_header(pool: PgPool) -> anyhow::Res
         );
     }
 
-    // the polled table of the schedules
-    let (status, _, html) = send(&state, Method::GET, &ui("/ui/schedules/table"), true).await;
+    // the table of the schedules polls its own page
+    let (status, _, html) = send(&state, Method::GET, &ui("/ui/schedules"), true).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(html.starts_with("<div id=\"schedules\"") && html.contains("hx-trigger=\"every 2s\""));
+    assert!(
+        html.contains("hx-get=\"/ui/schedules\" hx-trigger=\"every 2s\"")
+            && html.contains("hx-select:inherited=\"#schedules\"")
+    );
 
     // a job page does not refresh itself: a button does
     let (_, _, html) = send(&state, Method::GET, &ui(&job_path), false).await;
@@ -601,31 +606,17 @@ async fn every_page_has_a_live_switch_in_the_header(pool: PgPool) -> anyhow::Res
     Ok(())
 }
 
-/// An htmx post from the page at `current`, as a row button sends it.
+/// Where an htmx post from the page at `current` goes back to, as a row button sends it.
 async fn post_from(state: &irisqo::AppState, uri: &str, current: &str) -> String {
-    use http_body_util::{BodyExt, Full};
-    let req = hyper::Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .header("hx-request", "true")
-        .header("hx-current-url", current)
-        .body(Full::default())
-        .expect("request");
-    let response = state.client.request(req).await.expect("response");
-    assert_eq!(response.status(), StatusCode::OK, "{uri}");
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .expect("body")
-        .to_bytes();
-    String::from_utf8_lossy(&bytes).into_owned()
+    let headers = [("hx-request", "true"), ("hx-current-url", current)];
+    let response = common::send(state, Method::POST, uri, &headers, "").await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{uri}");
+    common::header(&response, "location").expect("location")
 }
 
-/// A row action answers with the table as its page shows it: a paused page stays paused, and
-/// the flows keep their filter.
+/// A row action goes back to its page as that page was: paused, filtered, paged; never off the UI.
 #[sqlx::test(migrations = "./sql/migrations")]
-async fn row_actions_keep_the_page_as_it_is(pool: PgPool) -> anyhow::Result<()> {
+async fn row_actions_go_back_to_the_page_as_it_was(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state(pool.clone());
     let addr = common::spawn_app(&state).await;
     let ui = |path: &str| format!("http://{addr}{path}");
@@ -634,13 +625,14 @@ async fn row_actions_keep_the_page_as_it_is(pool: PgPool) -> anyhow::Result<()> 
     let pause = ui(&format!("/ui/schedules/{schedule}/pause"));
     let resume = ui(&format!("/ui/schedules/{schedule}/resume"));
 
-    let html = post_from(&state, &pause, &ui("/ui/schedules?live=0")).await;
-    assert!(
-        html.contains("Resume") && !html.contains("hx-trigger=\"every"),
-        "stays paused"
-    );
-    let html = post_from(&state, &resume, &ui("/ui/schedules")).await;
-    assert!(html.contains("hx-trigger=\"every 2s\""), "stays live");
+    let back = post_from(&state, &pause, &ui("/ui/schedules?live=0")).await;
+    assert_eq!(back, "/ui/schedules?live=0");
+    let back = post_from(&state, &resume, &ui("/ui/schedules")).await;
+    assert_eq!(back, "/ui/schedules");
+    let back = post_from(&state, &pause, "http://evil.example//evil.example/ui/").await;
+    assert_eq!(back, "/ui/schedules", "a path of another host");
+    let back = post_from(&state, &resume, "http://evil.example/login").await;
+    assert_eq!(back, "/ui/schedules", "a page outside the UI");
 
     let (status, _, _) = crate::ui::send(
         &state,
@@ -651,15 +643,12 @@ async fn row_actions_keep_the_page_as_it_is(pool: PgPool) -> anyhow::Result<()> 
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    let html = post_from(
+    let back = post_from(
         &state,
         &ui("/ui/flows/reports/pause"),
-        &ui("/ui/flows?live=0"),
+        &ui("/ui/flows?show=paused&live=0"),
     )
     .await;
-    assert!(
-        html.contains("Resume") && !html.contains("hx-trigger=\"every"),
-        "stays paused"
-    );
+    assert_eq!(back, "/ui/flows?show=paused&live=0");
     Ok(())
 }

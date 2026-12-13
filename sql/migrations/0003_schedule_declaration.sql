@@ -19,3 +19,5 @@ WHERE (s.until < now()
     AND NOT EXISTS (SELECT 1 FROM waiting WHERE id = s.next_id)
     AND NOT EXISTS (SELECT 1 FROM claimed WHERE id = s.next_id);
 ALTER TABLE schedules ALTER COLUMN meta SET NOT NULL;
+CREATE INDEX ix_jobs_schedule_runs ON jobs (schedule_id, id) WHERE schedule_id IS NOT NULL;
+DROP INDEX ix_jobs_schedule_id;

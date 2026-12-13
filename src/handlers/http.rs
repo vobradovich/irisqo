@@ -159,40 +159,59 @@ pub fn prepare_job<'a>(
 /// Stores a prepared job (or returns the existing one with the same key), or declares a schedule.
 pub async fn create_job(state: &AppState, job: NewJob) -> Result<(JobCreateRow, Stored), Error> {
     let (pool, instance_id) = (&state.pool, state.instance_id.as_str());
-    let (job_type, flow_key, res) = match job {
+    let (created, res) = match job {
         NewJob::Schedule(schedule) => {
             debug!(sink = ?schedule.meta.sink, "declare schedule");
             let res = features::schedules::db::upsert(pool, schedule, instance_id).await;
-            ("scheduled", None, res)
+            (Created::Schedule, res)
         }
         NewJob::Job(job) => {
             debug!(sink = ?job.meta.sink, "create job");
-            let job_type = if job.at.is_some() {
-                "delayed"
-            } else {
-                "immediate"
+            let created = match job.at {
+                Some(_) => Created::Delayed,
+                None => Created::Immediate {
+                    flow_key: job.meta.flow_key.as_ref().map(|k| k.as_str().to_owned()),
+                },
             };
-            let flow_key = job.meta.flow_key.clone();
             let res = db::jobqueue::create(pool, job, instance_id).await;
-            (job_type, flow_key, res)
+            (created, res)
         }
     };
     res.inspect(|&(_, stored)| {
-        if !stored.queued {
-            return;
+        if stored.queued {
+            created.notify(state);
         }
+    })
+}
+
+/// A job just queued: it is counted, and an immediate one wakes what takes it.
+pub enum Created {
+    /// In the queue now; one of a flow waits there for a place.
+    Immediate { flow_key: Option<String> },
+    /// Taken to the queue by the scheduler at its time.
+    Delayed,
+    /// The first run of a schedule, taken to the queue by the scheduler.
+    Schedule,
+}
+
+impl Created {
+    pub fn notify(&self, state: &AppState) {
+        let job_type = match self {
+            Created::Immediate { .. } => "immediate",
+            Created::Delayed => "delayed",
+            Created::Schedule => "scheduled",
+        };
         metrics()
             .jobs_created
             .add(1, &[KeyValue::new("job.type", job_type)]);
-        // a delayed job or a schedule goes to the queue by the scheduler
-        if job_type == "immediate" {
+        if let Created::Immediate { flow_key } = self {
             // a job of a flow waits for a place: the promoter gives it one and wakes the workers
-            match &flow_key {
+            match flow_key {
                 Some(key) => state.wake_promoter([key.as_str()]),
                 None => state.wake_workers(),
             }
         }
-    })
+    }
 }
 
 /// What is wrong with a time that [`JobSchedule::parse_time`] refuses.

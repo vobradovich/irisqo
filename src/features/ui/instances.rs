@@ -137,7 +137,6 @@ pub struct InstancesList {
     live: bool,
     pause_href: String,
     resume_href: String,
-    table_href: String,
     empty: &'static str,
     newest_href: Option<String>,
     older_href: Option<String>,
@@ -150,12 +149,6 @@ pub struct InstancesPage {
     heartbeat_secs: u64,
     expire_secs: u64,
     filters: Vec<FilterLink>,
-    list: InstancesList,
-}
-
-#[derive(Template, WebTemplate)]
-#[template(path = "ui/partials/instances_table.html")]
-pub struct InstancesPartial {
     list: InstancesList,
 }
 
@@ -183,7 +176,6 @@ async fn load(state: &AppState, params: &ListParams) -> Result<InstancesList, Er
         live: params.live,
         pause_href: href("/ui/instances", params.before.as_deref(), false),
         resume_href: href("/ui/instances", params.before.as_deref(), true),
-        table_href: href("/ui/instances/table", params.before.as_deref(), true),
         empty: match params.filter {
             InstanceFilter::Live => "No live instances.",
             InstanceFilter::All => "No instances yet.",
@@ -226,18 +218,6 @@ pub async fn instances_page(
             list,
         }
         .into_response(),
-        Err(err) => server_error(&err),
-    }
-}
-
-/// The table alone, refreshed every 5 s by the page.
-pub async fn instances_table(
-    State(state): State<Arc<AppState>>,
-    RawQuery(query): RawQuery,
-) -> Response {
-    let params = ListParams::parse(query.as_deref());
-    match load(&state, &params).await {
-        Ok(list) => InstancesPartial { list }.into_response(),
         Err(err) => server_error(&err),
     }
 }

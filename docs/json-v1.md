@@ -148,7 +148,8 @@ after it has passed, `delay` as the number of seconds; leaving out one that was 
 | any | changed, the current run running or waiting for a retry | the run goes on; the next run is the first of the new declaration, made when the run ends (the next time of its rule, if that time has passed) | `200`, the last run |
 | new, or changed | no run by `until` | nothing | `400` |
 
-The last run keeps its `id` after retention deleted its job; its `key` is then omitted.
+The last run keeps its `id` after retention deleted its job; its `key` is then omitted. A run now (below) is
+never the last run.
 
 **Runs.** Each run is a new job; a running job, and a retry of it, keep their own request. Only the current run
 advances the schedule, once, to the next time of the rule after `max(its time, now)`: the runs a schedule makes never
@@ -159,6 +160,12 @@ are dropped. The schedule is finished when no time is left by `until`.
 retried by hand, that run still takes its slot. A `resume` makes the next run when none is pending or running, also
 after the current run was cancelled or deleted (an unchanged declaration does not); a finished schedule stays
 finished.
+
+**Run now.** `POST /api/v1/schedules/{id}/run` queues a new job of the declaration at once (`201`, a new id
+and key `{id}-{ULID}`, a flow and a priority as declared), whatever the state of the schedule, paused and
+finished too. It is not a run of the rule: it has no `Irisqo-Scheduled-At`, does not advance the schedule, and
+the next run keeps its time, so it can run beside the current one. A run of the same request again is
+a new job, not a retry: a receiver drops a repeated `Irisqo-Job-Id`.
 
 **Retention** deletes a schedule only when it is finished, not paused and has no jobs left.
 
