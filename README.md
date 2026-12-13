@@ -180,7 +180,7 @@ The forwarded headers are stored for the target and never given back: the API
 
 Every delivery also carries:
 - `Irisqo-Job-Id` - the job, the same on every attempt and signed: delivery is at least once, use it to drop repeats of a delivery;
-- `Irisqo-Attempt` - the attempt, from 0;
+- `Irisqo-Attempt` - the attempt, from 0; a job released at a shutdown keeps its attempt, so a delivery the shutdown cut off is repeated with the same one;
 - `Irisqo-Job-Key` - the `key` of the job, when it has one in ASCII (a schedule run: `{schedule}-{ULID}`): the service's own, use it to drop repeats of the work (the same work queued again); not signed;
 - `Irisqo-Schedule-Id` - the schedule of a schedule run (every run is a new job);
 - `Irisqo-Scheduled-At` - unix seconds, the time of a schedule run by its rule, the same on every attempt (a run late
@@ -240,9 +240,10 @@ POST   {{host}}/api/v1/schedules/{id}/resume      resume a paused or stopped sch
 PUT    {{host}}/api/v1/schedules/{id}             create or update a schedule: the fields of a job and cron | interval, tz, until
 DELETE {{host}}/api/v1/schedules/{id}
 ```
-A new job or schedule returns `201 Created`, an existing one `200 OK`: a repeated job key returns that job. An
-unchanged schedule declaration changes nothing, so a service can declare its schedules at every start without
-replacing a pending run or lifting a pause. A changed one replaces the pending run, unless the schedule is paused; a
+A new job or schedule returns `201 Created`, an existing one `200 OK`: a repeated job key returns that job while the
+job is kept (`--retention`, `--retention-failed` for a failed one); once it is deleted, the same key creates a new
+job. An unchanged schedule declaration changes nothing, so a service can declare its schedules at every start
+without replacing a pending run or lifting a pause. A changed one replaces the pending run, unless the schedule is paused; a
 run that has started (running, or waiting for a retry) finishes with its own request, and the next run is the new one. See [JSON v1](docs/json-v1.md#schedules).
 
 `cron` has 5 fields (`minute hour day month weekday`) or 6 with seconds first; weekdays are
@@ -386,7 +387,9 @@ Each option can also be set by an `IRISQO_` variable, in the environment or a `.
 The default is 65536 bytes (64 KiB). For JSON jobs this includes the metadata, target headers and payload.
 `--max-response-size` (`IRISQO_MAX_RESPONSE_SIZE`) limits the target's response body, in the bytes it
 sends (a compressed body counts compressed). The default is 65536 bytes (64 KiB). A longer response fails
-the job with `Response Too Large`, and it is not retried: the target has already got the request.
+the job with `Response Too Large`, and it is not retried: the target has already got the request. Each response
+is held in memory until its result is written, so a raised limit needs memory of several times the limit ×
+`--workers` × `--prefetch` per instance: with 10 MiB and 9 MB responses, 40 in flight took 3.4 GB.
 
 The database URL is required: set `IRISQO_DB_URL` (better than `--db-url`: a flag shows the password in `ps`).
 

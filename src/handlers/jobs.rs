@@ -29,8 +29,8 @@ pub fn routes(state: Arc<AppState>) -> Router {
 }
 
 /// Creates a job from JSON, or declares a schedule with `cron` or `interval`.
-/// A repeated job `key` returns the existing job; a schedule `key` works as
-/// `PUT /api/v1/schedules/{id}`. Job identifiers are in the body and in the headers.
+/// A repeated job `key` returns the existing job while it is kept (`--retention`,
+/// `--retention-failed` for a failed one); a schedule `key` works as `PUT /api/v1/schedules/{id}`. Job identifiers are in the body and in the headers.
 #[utoipa::path(
     post,
     path = "/api/v1/jobs",
