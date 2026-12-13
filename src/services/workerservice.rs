@@ -1,17 +1,22 @@
 use async_channel::Receiver;
 use futures::StreamExt;
-use tokio::{select, sync::mpsc, task::JoinSet, time};
+use tokio::{
+    select,
+    sync::{Semaphore, mpsc},
+    task::JoinSet,
+    time,
+};
 use tracing::{error, info, warn};
 
 use crate::{
     db,
-    models::{AppState, JobEntry, JobWithAttempt},
+    models::{AppState, JobEntry, JobWithAttempt, LARGE_RESPONSE},
     services::jobrunner::{self, Outcome},
 };
 use std::{sync::Arc, time::Duration};
 
 /// Max results written by one statement.
-const COMPLETE_BATCH: usize = 256;
+const COMPLETE_BATCH: usize = 64;
 /// Time for the last results after the workers stopped (`--shutdown-timeout` excluded).
 const COMPLETER_GRACE: Duration = Duration::from_secs(5);
 
@@ -21,10 +26,13 @@ const COMPLETER_GRACE: Duration = Duration::from_secs(5);
 /// - `--workers` long-lived worker tasks drive up to `--prefetch` jobs each concurrently
 ///   (`for_each_concurrent`); they all pull from the same channel, so a slow job never
 ///   blocks the others.
-/// - The completer writes every outcome, final results and retries: the workers never write
-///   to the database. Whatever has piled up while the previous write was running goes into
-///   the next statement, so under load results are written in batches, and a lone result is
-///   written right away.
+/// - The completer writes the outcomes, final results and retries. Whatever has piled up while
+///   the previous write was running goes into the next statements (up to 16 MiB of bodies each),
+///   so under load results are written in batches, and a lone result is written right away.
+/// - A result whose body is above [`LARGE_RESPONSE`] is written by its worker, one such result
+///   at a time: a batch would hold all their bodies at once in one statement, and the worker
+///   takes no new job until its body is written and freed. With `--max-response-size` of 1 MiB
+///   or less no body is that large.
 /// - A written result that enqueues a callback wakes the loader from its pause, and so does the
 ///   promoter after it promotes a job: the job is taken at once, not at the next poll.
 ///   So do the other parts of this process that queue a job ([`AppState::wake_workers`]):
@@ -57,6 +65,7 @@ impl WorkerService {
 
         let (tx, rx) = async_channel::bounded::<JobWithAttempt>(batch);
         let (done_tx, done_rx) = mpsc::channel::<Outcome>(concurrency);
+        let single_writer = Arc::new(Semaphore::new(1));
         // a permit stored before this loop (a job created at the start) only costs one fetch
         let wake = &app_state.wake;
 
@@ -69,8 +78,9 @@ impl WorkerService {
             let state = Arc::clone(app_state);
             let rx_worker = rx.clone();
             let done_tx = done_tx.clone();
+            let single_writer = Arc::clone(&single_writer);
             running_workers.spawn(async move {
-                run_worker(&state, idx, per_worker, rx_worker, done_tx).await
+                run_worker(&state, idx, per_worker, rx_worker, done_tx, &single_writer).await
             });
         }
         drop(done_tx);
@@ -148,6 +158,7 @@ async fn run_worker(
     per_worker: usize,
     rx: Receiver<JobWithAttempt>,
     done_tx: mpsc::Sender<Outcome>,
+    single_writer: &Semaphore,
 ) {
     let instance_id = &app_state.instance_id;
     info!({ instance_id, idx, per_worker }, "run_worker");
@@ -155,10 +166,15 @@ async fn run_worker(
     let done_tx = &done_tx;
     // each job sends its own result: one waiting for the completer's channel must not stall the others
     rx.for_each_concurrent(per_worker, |entry| async move {
-        // the completer outlives the workers: send fails only if it panicked
-        _ = done_tx
-            .send(jobrunner::job_execute(state, entry).await)
-            .await;
+        let outcome = jobrunner::job_execute(state, entry).await;
+        if outcome.body_len() > LARGE_RESPONSE {
+            // the semaphore is never closed
+            let _permit = single_writer.acquire().await;
+            jobrunner::complete(state, vec![outcome]).await;
+        } else {
+            // the completer outlives the workers: send fails only if it panicked
+            _ = done_tx.send(outcome).await;
+        }
     })
     .await;
     info!({ instance_id, idx }, "stop_worker");
@@ -168,10 +184,6 @@ async fn run_worker(
 async fn run_completer(app_state: &AppState, mut rx: mpsc::Receiver<Outcome>) {
     let mut buf = Vec::with_capacity(COMPLETE_BATCH);
     while rx.recv_many(&mut buf, COMPLETE_BATCH).await > 0 {
-        let wakes = buf.iter().any(Outcome::wakes);
         jobrunner::complete(app_state, std::mem::take(&mut buf)).await;
-        if wakes {
-            app_state.wake.notify_one();
-        }
     }
 }

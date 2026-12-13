@@ -358,7 +358,7 @@ IRISQO_DB_URL=postgres://user:pass@localhost/irisqo cargo run --release -- --hel
 | `--port` | 8102 | API port |
 | `--workers` | 16 | worker tasks; each holds and runs up to `--prefetch` jobs at once |
 | `--db-url` | — | Postgres URL, `postgres://user:pass@host/db`; better `IRISQO_DB_URL`: a flag shows in `ps`. Required |
-| `--db-connections` | 32 | connections per instance, keep the sum over instances below Postgres `max_connections`. The background services take 2 + worker 2 + scheduler 2 + retention 1 of them, + 1 for the promoter with `worker`, `api` or `ui` (8 with every role), API and UI the rest |
+| `--db-connections` | 32 | connections per instance, keep the sum over instances below Postgres `max_connections`. The background services take 2 + worker 2 (3 with `--max-response-size` above 1 MiB) + scheduler 2 + retention 1 of them, + 1 for the promoter with `worker`, `api` or `ui` (8 with every role, 9 with `--max-response-size` above 1 MiB), API and UI the rest |
 | `--db-schema` | irisqo | Postgres schema of the tables and functions, created when missing; `IRISQO_DB_SCHEMA` |
 | `--db-statement-timeout` | — | ms, at most 10000: `statement_timeout` of the background services' connections, so the server ends a statement they gave up on (they wait 10 s at most for any call). Not through PgBouncer, which refuses it; with or without it, set `idle_in_transaction_session_timeout` on the server, see [Connection poolers](docs/migrations.md#connection-poolers); `IRISQO_DB_STATEMENT_TIMEOUT` |
 | `--interval` | 200 | ms before the first re-poll of an empty queue; the pause doubles with each empty poll and starts over when a claim finds jobs |
@@ -389,7 +389,9 @@ The default is 65536 bytes (64 KiB). For JSON jobs this includes the metadata, t
 sends (a compressed body counts compressed). The default is 65536 bytes (64 KiB). A longer response fails
 the job with `Response Too Large`, and it is not retried: the target has already got the request. Each response
 is held in memory until its result is written, so a raised limit needs memory of several times the limit ×
-`--workers` × `--prefetch` per instance: with 10 MiB and 9 MB responses, 40 in flight took 3.4 GB.
+`--workers` × `--prefetch` per instance. A response above 1 MiB is written by its worker on its own, one at a
+time, and that worker takes no new job until then: smaller ones are written in batches of 16 MiB at most. With a
+10 MiB limit and 9 MB responses, about 40 in flight took up to 0.9 GB per instance.
 
 The database URL is required: set `IRISQO_DB_URL` (better than `--db-url`: a flag shows the password in `ps`).
 
