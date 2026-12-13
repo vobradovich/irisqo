@@ -230,11 +230,12 @@ pub(crate) fn parse_body<T: serde::de::DeserializeOwned>(
 }
 
 /// What is wrong with a key that [`is_key`] refuses.
-pub(crate) const KEY_RULE: &str = "must be 1 to 255 characters without control characters";
+pub(crate) const KEY_RULE: &str = "must be 1 to 255 visible ASCII characters, no space";
 
-/// An idempotency key (as in `enqueue_v1`): 1 to 255 characters, no control characters.
+/// An idempotency key: 1 to 255 visible ASCII characters, so a header value (`Irisqo-Job-Key`)
+/// always. `enqueue_v1` still takes any text without control characters (docs/sql.md).
 pub(crate) fn is_key(value: &str) -> bool {
-    !value.is_empty() && value.chars().count() <= 255 && !value.chars().any(char::is_control)
+    (1..=255).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
 #[cfg(test)]

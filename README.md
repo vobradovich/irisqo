@@ -314,7 +314,12 @@ followed.
 [Pico CSS](https://picocss.com) for the base styles. Both are compiled into the binary (`assets/`), so
 there is nothing to fetch from a CDN, and the pages carry a strict `Content-Security-Policy`
 (no inline scripts or styles). The New job form builds the same `/to/` request as the API and goes
-through the same validation; its preview shows that request.
+through the same validation; its preview shows that request. The form goes only in POST bodies, its
+preview too: a header value typed in it stays out of URLs and their logs. Clone fills it with the request of a job,
+Edit of a schedule with its declaration, in the zone of the schedule:
+a hidden header value shows as `••••` and stays as it is while the URL keeps its origin (another
+origin needs it typed again), and the callback, which the form has no fields for, is kept. A schedule
+changed since its form was opened is not overwritten: the form asks to open it again.
 The theme follows the system setting; the switch in the header picks light or dark instead, kept in
 the browser (`assets/theme.js`; with `assets/copy.js`, the copy buttons, the only scripts besides htmx).
 A request of the UI that changes something (a form, cancel, delete, pause) must come from the UI
@@ -338,11 +343,11 @@ behind a proxy). A page of another site cannot make a user's browser post to it 
 - **Jobs** (the screenshot at the top): the queue stats and the jobs by state (scheduled, retrying, waiting, enqueued,
   processing, completed, failed, cancelled), searchable by id, key or URL; a row opens its history in place.
   The Live badge in the header refreshes the lists every 2 s (5 s on Instances) and pauses them.
-- **Job**: the request, the result, the history; retry, cancel, delete; copy buttons for the key,
+- **Job**: the request, the result, the history, the time of its schedule's rule; retry, clone, cancel, delete; copy buttons for the key,
   flow, trace and bodies. With `--trace-url` (e.g. `http://localhost:5080/web/traces?trace_id={trace_id}`)
   the trace links to it.
 - **New job**: the form; its preview is the same request with the API.
-- **Schedules**: rule, state, next and last run; pause, resume, run now, delete. The page of a schedule: its declaration (request, headers, body, retry, flow) and its runs, newest first, each with the time of its rule or "run now".
+- **Schedules**: rule, state, next and last run; pause, resume, run now, edit, delete. The page of a schedule: its declaration (request, headers, body, retry, flow) and its runs, newest first, each with the time of its rule or "run now".
 - **Flows**: declared flows with their limits, waiting and running jobs; create, edit, pause, delete.
 - **Instances**: the irisqo processes on this queue: roles, state, last heartbeat, start, the jobs
   each holds and its results of the last 24 hours.

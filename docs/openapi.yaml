@@ -1004,6 +1004,7 @@ components:
             format: int64
             examples:
             - 1893456000
+          description: An RFC 3339 time or unix seconds; a fraction of a second is dropped.
         body:
           description: A string is sent as it is, any other JSON value as JSON text (`content-type` defaults to JSON).
         body_base64:
@@ -1057,9 +1058,9 @@ components:
           - string
           - 'null'
           description: |-
-            A repeated key returns the existing job while it is kept (`--retention`, `--retention-failed`
-            for a failed one). With `cron` or `interval` it is the id of the schedule (a new one when
-            absent), and a repeated key declares it again.
+            1 to 255 visible ASCII characters, no space. A repeated key returns the
+            existing job while it is kept (`--retention`, `--retention-failed` for a failed one). With
+            `cron` or `interval` it is the id of the schedule, and a repeated key declares it again.
         method:
           type:
           - string
@@ -1106,6 +1107,7 @@ components:
             format: int64
             examples:
             - 1893456000
+          description: An RFC 3339 time or unix seconds; a fraction of a second is dropped.
         url:
           type: string
           description: An `http` or `https` URL; `noop://…` is the `noop` sink. Required.

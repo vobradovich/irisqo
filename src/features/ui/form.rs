@@ -15,12 +15,14 @@ use jiff::civil;
 use jiff::tz::{AmbiguousOffset, TimeZone};
 use url::form_urlencoded;
 
+use super::views::method_url;
 use crate::{
-    features::schedules::JobSchedule,
+    features::schedules::{JobSchedule, ScheduleRule},
     handlers::{http::prepare_job, job_request::JobRequest},
     models::{
-        NewJob, ParamError, TargetPolicy, WorkerOptions,
-        headers::{is_reserved_header, shown_value},
+        JobCallback, JobMeta, JobRetry, JobSink, NewJob, ParamError, ScheduleCreate, TargetPolicy,
+        WorkerOptions,
+        headers::{HIDDEN, is_reserved_header, shown_value},
     },
 };
 
@@ -67,6 +69,67 @@ pub struct Created {
     pub exists: bool,
 }
 
+/// What a form of a stored request keeps from it: the form shows neither the values of hidden
+/// headers nor the callback.
+pub struct Source {
+    /// The URL of the request: hidden values go only to its origin.
+    url: String,
+    headers: HashMap<String, String>,
+    /// `None` for a body that is not text: the form cannot show it, so it never keeps it.
+    body: Option<String>,
+    callback: Option<JobCallback>,
+}
+
+impl Source {
+    pub fn new(
+        meta: JobMeta,
+        headers: Option<HashMap<String, String>>,
+        body: Option<&[u8]>,
+    ) -> Self {
+        Source {
+            url: method_url(&meta.sink).1,
+            headers: headers.unwrap_or_default(),
+            body: String::from_utf8(body.unwrap_or_default().to_vec()).ok(),
+            callback: meta.callback,
+        }
+    }
+
+    /// The job of the form with the callback of its source, which the form has no fields for.
+    pub fn apply(source: Option<Self>, mut job: NewJob) -> NewJob {
+        let Some(Source {
+            url: _,
+            headers: _,
+            body: _,
+            callback,
+        }) = source
+        else {
+            return job;
+        };
+        match &mut job {
+            NewJob::Job(job) => job.meta.callback = callback,
+            NewJob::Schedule(schedule) => schedule.meta.callback = callback,
+        }
+        job
+    }
+}
+
+/// What a form starts from (its hidden fields `clone_of`, `schedule_of`, `zone`, `version`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormSource {
+    New,
+    /// The job cloned: its hidden header values and its callback are kept.
+    Clone(i64),
+    /// The schedule changed: its times are in its `zone`, and a declaration other than `version`
+    /// (one changed since the form was opened) is not overwritten.
+    Edit {
+        id: String,
+        zone: String,
+        version: String,
+    },
+    /// Fields that name no source: a `clone_of` that is not an id, or both kinds.
+    Invalid,
+}
+
 /// The form as submitted: raw strings, so a rejected value is shown back as typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobForm {
@@ -95,6 +158,7 @@ pub struct JobForm {
     pub key: String,
     pub flow_key: String,
     pub priority: String,
+    pub source: FormSource,
     /// Field id -> message; `form` for errors of the whole form.
     pub errors: BTreeMap<&'static str, String>,
     pub created: Option<Created>,
@@ -127,6 +191,7 @@ impl Default for JobForm {
             key: String::new(),
             flow_key: String::new(),
             priority: String::new(),
+            source: FormSource::New,
             errors: BTreeMap::new(),
             created: None,
             default_timeout: 3000,
@@ -151,6 +216,8 @@ impl JobForm {
         let mut form = JobForm::default();
         let mut op = String::new();
         let mut index = String::new();
+        let (mut clone_of, mut schedule_of, mut zone, mut version) =
+            (String::new(), String::new(), String::new(), String::new());
         for (key, value) in form_urlencoded::parse(pairs) {
             let value = value.into_owned();
             match key.as_ref() {
@@ -183,6 +250,10 @@ impl JobForm {
                 "key" => form.key = value,
                 "flow_key" => form.flow_key = value,
                 "priority" => form.priority = value,
+                "clone_of" => clone_of = value,
+                "schedule_of" => schedule_of = value,
+                "zone" => zone = value,
+                "version" => version = value,
                 "op" => op = value,
                 "index" => index = value,
                 _ => {}
@@ -192,6 +263,22 @@ impl JobForm {
         form.when = one_of(form.when, &["now", "delay", "at"]);
         form.repeat = one_of(form.repeat, &["once", "interval", "cron"]);
         form.retry = one_of(form.retry, &["none", "fixed", "fibonacci", "exponential"]);
+        form.source = match (clone_of.is_empty(), schedule_of.is_empty()) {
+            (true, true) => FormSource::New,
+            (false, true) => clone_of
+                .parse()
+                .map_or(FormSource::Invalid, FormSource::Clone),
+            // the key of a schedule changed is its id: the version checked is of this one
+            (true, false) => {
+                form.key.clone_from(&schedule_of);
+                FormSource::Edit {
+                    id: schedule_of,
+                    zone,
+                    version,
+                }
+            }
+            (false, false) => FormSource::Invalid,
+        };
         // after the loop: `index` may come after `op`
         let index = index
             .parse::<usize>()
@@ -210,7 +297,7 @@ impl JobForm {
     fn job_params(&self) -> (Vec<(&'static str, String)>, BTreeMap<&'static str, String>) {
         let mut params = Vec::new();
         let mut errors = BTreeMap::new();
-        let zone = JobSchedule::zone(self.tz.trim());
+        let zone = JobSchedule::zone(self.zone().trim());
         let mut time = |field: &'static str, value: &str| {
             local_time(&zone, value.trim())
                 .map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true))
@@ -229,13 +316,14 @@ impl JobForm {
         }
         match self.repeat.as_str() {
             "interval" => params.push(("_interval", self.interval.trim().to_owned())),
-            "cron" => {
-                params.push(("_cron", self.cron.trim().to_owned()));
-                if zone != TimeZone::UTC {
-                    params.push(("_tz", JobSchedule::zone_name(&zone).to_owned()));
-                }
-            }
+            "cron" => params.push(("_cron", self.cron.trim().to_owned())),
             _ => {}
+        }
+        // a changed schedule keeps its zone, an interval one too
+        let zoned = self.repeat == "cron"
+            || (self.repeat == "interval" && matches!(self.source, FormSource::Edit { .. }));
+        if zoned && zone != TimeZone::UTC {
+            params.push(("_tz", JobSchedule::zone_name(&zone).to_owned()));
         }
         if self.repeat != "once"
             && let Some(t) = filled(&self.until).and_then(|until| time("until", &until))
@@ -260,8 +348,9 @@ impl JobForm {
         if let Some(timeout) = filled(&self.timeout) {
             params.push(("_timeout", timeout));
         }
-        if let Some(id) = filled(&self.key) {
-            params.push(("_key", id));
+        // as typed: a key with a space is refused, not changed
+        if !self.key.is_empty() {
+            params.push(("_key", self.key.clone()));
         }
         if let Some(flow) = filled(&self.flow_key) {
             params.push(("_flow_key", flow));
@@ -326,6 +415,13 @@ impl JobForm {
             HashMap::new(),
             now,
         ) {
+            Ok(NewJob::Schedule(mut schedule)) if errors.is_empty() => {
+                // the upsert checks it: a schedule changed since is not overwritten
+                if let FormSource::Edit { version, .. } = &self.source {
+                    schedule.expected_version = Some(version.clone());
+                }
+                Ok(NewJob::Schedule(schedule))
+            }
             Ok(job) if errors.is_empty() => Ok(job),
             Ok(_) => Err(errors),
             Err(param_errors) => {
@@ -377,6 +473,212 @@ impl JobForm {
     pub fn error(&self, field: &str) -> Option<&str> {
         self.errors.get(field).map(String::as_str)
     }
+
+    /// The zone the times of the form are in: the schedule's when one is changed, the browser's
+    /// otherwise.
+    fn zone(&self) -> &str {
+        match &self.source {
+            FormSource::Edit { zone, .. } => zone,
+            FormSource::New | FormSource::Clone(_) | FormSource::Invalid => &self.tz,
+        }
+    }
+
+    /// The title of the page: what the form does.
+    pub fn title(&self) -> String {
+        match &self.source {
+            FormSource::Clone(id) => format!("Clone job {id}"),
+            FormSource::Edit { id, .. } => format!("Change schedule {id}"),
+            FormSource::New | FormSource::Invalid => "New job".into(),
+        }
+    }
+
+    /// The form filled with a stored request, a hidden header value shown hidden
+    /// ([`JobForm::with_source`]); what the form cannot show of it otherwise.
+    pub fn of_request(
+        meta: &JobMeta,
+        headers: Option<&HashMap<String, String>>,
+        body: &[u8],
+    ) -> Result<Self, &'static str> {
+        // every field is named: a new one is either in the form or left out here on purpose
+        let JobMeta {
+            sink,
+            retry,
+            timeout,
+            flow_key,
+            priority,
+            // a new request, a new trace
+            traceparent: _,
+            tracestate: _,
+            // no fields in the form: the source keeps it (`Source::apply`)
+            callback: _,
+            // a clone of a callback is a job of its own
+            callback_as: _,
+        } = meta;
+        let mut form = JobForm {
+            body: String::from_utf8(body.to_vec())
+                .ok()
+                // a browser sends NUL as U+FFFD
+                .filter(|body| !body.contains('\0'))
+                .ok_or("a body that is not text")?,
+            ..JobForm::default()
+        };
+        match sink {
+            JobSink::Noop => form.url = "noop://clone".into(),
+            JobSink::Http(http) => {
+                form.method = METHODS
+                    .iter()
+                    .find(|m| **m == http.method.as_str())
+                    .ok_or("a method the form has not")?
+                    .to_string();
+                form.url = http.url.to_string();
+            }
+        }
+        // none is none, not the default of a new form
+        form.content_type = String::new();
+        let mut rows = Vec::new();
+        for (name, value) in headers.into_iter().flatten() {
+            let lower = name.to_ascii_lowercase();
+            if lower == "content-type" {
+                form.content_type.clone_from(value);
+            } else if !is_reserved_header(&lower) {
+                // the ones of a callback (`irisqo-*`) are not the request of a job
+                rows.push(HeaderRow {
+                    name: name.clone(),
+                    value: shown_value(&lower, value).to_owned(),
+                });
+            }
+        }
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        form.headers = rows;
+        // no retry keeps the defaults of the fields: they show when a policy is picked
+        let (retry_name, count_delay, max_delay) = match *retry {
+            None => ("none", None, None),
+            Some(JobRetry::Fixed { count, delay }) => ("fixed", Some((count, delay)), None),
+            Some(JobRetry::Fibonacci {
+                count,
+                delay,
+                max_delay,
+            }) => ("fibonacci", Some((count, delay)), max_delay),
+            Some(JobRetry::Exponential {
+                count,
+                delay,
+                max_delay,
+            }) => ("exponential", Some((count, delay)), max_delay),
+        };
+        form.retry = retry_name.into();
+        if let Some((count, delay)) = count_delay {
+            form.retry_count = count.to_string();
+            form.retry_delay = delay.to_string();
+        }
+        form.retry_max_delay = max_delay.map(|s| s.to_string()).unwrap_or_default();
+        form.timeout = timeout.map(|ms| ms.to_string()).unwrap_or_default();
+        form.flow_key = flow_key
+            .as_ref()
+            .map(|key| key.as_str().to_owned())
+            .unwrap_or_default();
+        form.priority = priority.map(|p| p.to_string()).unwrap_or_default();
+        Ok(form)
+    }
+
+    /// The declaration of a schedule in its form, at the version it was read at: the same values
+    /// declare it unchanged.
+    pub fn of_schedule(declaration: &ScheduleCreate) -> Result<Self, &'static str> {
+        let ScheduleCreate {
+            key,
+            schedule: JobSchedule { rule, tz, until },
+            start_at,
+            delay,
+            meta,
+            headers,
+            body,
+            expected_version,
+        } = declaration;
+        let mut form =
+            Self::of_request(meta, headers.as_ref(), body.as_deref().unwrap_or_default())?;
+        let local = |at: DateTime<Utc>| {
+            jiff::Timestamp::from_second(at.timestamp())
+                .map(|t| tz.to_datetime(t).strftime(DATETIME_FORMATS[1]).to_string())
+                .unwrap_or_else(|_| at.to_rfc3339())
+        };
+        form.key = key.clone().unwrap_or_default();
+        form.source = FormSource::Edit {
+            id: form.key.clone(),
+            zone: JobSchedule::zone_name(tz).to_owned(),
+            version: expected_version.clone().unwrap_or_default(),
+        };
+        match rule {
+            ScheduleRule::Interval(secs) => {
+                form.repeat = "interval".into();
+                form.interval = secs.to_string();
+            }
+            ScheduleRule::Cron(cron) => {
+                form.repeat = "cron".into();
+                form.cron.clone_from(cron);
+            }
+        }
+        form.until = until.map(local).unwrap_or_default();
+        (form.when, form.at, form.delay) = match (start_at, delay) {
+            (Some(at), _) => ("at".into(), local(*at), String::new()),
+            (None, Some(secs)) => ("delay".into(), String::new(), secs.to_string()),
+            (None, None) => ("now".into(), String::new(), String::new()),
+        };
+        Ok(form)
+    }
+
+    /// The form with its source's values: `••••` of a header, only for the origin of the source's
+    /// URL (a secret goes nowhere else), and the body when only the browser's CRLF differ.
+    pub fn with_source(&self, source: &Source) -> Self {
+        let mut form = self.clone();
+        let same_origin = matches!(
+            (url::Url::parse(form.url.trim()), url::Url::parse(&source.url)),
+            (Ok(a), Ok(b)) if a.origin() == b.origin()
+        );
+        for row in &mut form.headers {
+            if same_origin
+                && row.value.trim() == HIDDEN
+                && let Some(value) = source
+                    .headers
+                    .iter()
+                    .find_map(|(n, v)| n.eq_ignore_ascii_case(row.name.trim()).then_some(v))
+            {
+                row.value.clone_from(value);
+            }
+        }
+        if let Some(body) = &source.body
+            && form.body.replace("\r\n", "\n") == body.replace("\r\n", "\n")
+        {
+            form.body.clone_from(body);
+        }
+        form
+    }
+
+    /// A header value still shown hidden: one that no source gives.
+    pub fn hides_a_value(&self) -> bool {
+        self.headers.iter().any(|row| row.value.trim() == HIDDEN)
+    }
+
+    /// The hidden fields of the source, as `from_pairs` reads them back.
+    pub fn source_fields(&self) -> Vec<(&'static str, String)> {
+        match &self.source {
+            FormSource::New | FormSource::Invalid => Vec::new(),
+            FormSource::Clone(id) => vec![("clone_of", id.to_string())],
+            FormSource::Edit { id, zone, version } => vec![
+                ("schedule_of", id.clone()),
+                ("zone", zone.clone()),
+                ("version", version.clone()),
+            ],
+        }
+    }
+
+    /// The hint of a time field: the zone it is read in.
+    pub fn zone_hint(&self) -> String {
+        match &self.source {
+            FormSource::Edit { zone, .. } => format!("In the time zone of the schedule, {zone}."),
+            FormSource::New | FormSource::Clone(_) | FormSource::Invalid => {
+                "In the time zone of your browser, UTC when it is not known.".into()
+            }
+        }
+    }
 }
 
 /// The fields of the form that show an error of their own.
@@ -399,6 +701,8 @@ pub fn add_field_errors(
 /// moves; `url` for one that the form has no place for (`method`, `body`).
 fn field_of(field: &str) -> &'static str {
     match field {
+        // the version of a schedule changed is no field of its own
+        "form" | "version" => "form",
         "retry" => "retry_count",
         "tz" => "cron",
         field => FIELDS.into_iter().find(|f| *f == field).unwrap_or("url"),
@@ -611,5 +915,157 @@ mod tests {
         };
         assert!(preview("Europe%2FBerlin").contains("&_tz=Europe/Berlin"));
         assert!(!preview("").contains("_tz"), "UTC is the default");
+    }
+
+    fn prepared(form: &JobForm) -> NewJob {
+        form.prepare(
+            &options(),
+            &TargetPolicy::allow_all(),
+            DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+        )
+        .expect("valid")
+    }
+
+    #[test]
+    fn a_form_of_a_job_makes_the_same_job_and_keeps_its_hidden_values_only_for_its_origin() {
+        let job = prepared(&JobForm::from_pairs(
+            b"method=PUT&url=https%3A%2F%2Fexample.com%2Fhook&body=a%0Ab&header_name=Authorization&header_value=Bearer+x&header_name=x-trace&header_value=1&retry=exponential&retry_count=3&retry_delay=2&retry_max_delay=60&timeout=2000&flow_key=orders&priority=5",
+        ))
+        .into_job()
+        .expect("a job");
+        let source = Source::new(job.meta.clone(), job.headers.clone(), Some(&job.body));
+        let shown =
+            JobForm::of_request(&job.meta, job.headers.as_ref(), &job.body).expect("a text body");
+        assert!(
+            !shown.headers.iter().any(|h| h.value.contains("Bearer")),
+            "{shown:?}"
+        );
+        // the browser sends the line ends of a textarea as CRLF
+        let sent = JobForm {
+            body: shown.body.replace('\n', "\r\n"),
+            ..shown.clone()
+        };
+        let again = prepared(&sent.with_source(&source))
+            .into_job()
+            .expect("a job");
+        assert_eq!(again.meta, job.meta);
+        assert_eq!(again.headers, job.headers);
+        assert_eq!(again.body, job.body);
+        let elsewhere = JobForm {
+            url: "https://example.org/hook".into(),
+            ..shown
+        };
+        assert!(elsewhere.with_source(&source).hides_a_value());
+    }
+
+    #[test]
+    fn a_form_names_no_source_a_job_a_schedule_or_an_invalid_one_by_its_hidden_fields() {
+        let source = |query: &str| JobForm::from_pairs(query.as_bytes()).source;
+        assert_eq!(source(""), FormSource::New);
+        assert_eq!(source("clone_of=7"), FormSource::Clone(7));
+        assert_eq!(
+            source("schedule_of=daily&zone=Europe%2FBerlin&version=v"),
+            FormSource::Edit {
+                id: "daily".into(),
+                zone: "Europe/Berlin".into(),
+                version: "v".into(),
+            }
+        );
+        for query in ["clone_of=abc", "clone_of=7&schedule_of=daily"] {
+            assert_eq!(source(query), FormSource::Invalid, "{query}");
+        }
+    }
+
+    #[test]
+    fn a_form_of_a_job_takes_neither_a_body_that_is_not_text_nor_a_method_it_has_not() {
+        let job = prepared(&JobForm::from_pairs(b"url=https%3A%2F%2Fexample.com"))
+            .into_job()
+            .expect("a job");
+        for body in [&[0xff, 0xfe][..], b"a\0b"] {
+            assert_eq!(
+                JobForm::of_request(&job.meta, None, body).err(),
+                Some("a body that is not text")
+            );
+        }
+        let mut meta = job.meta.clone();
+        if let JobSink::Http(http) = &mut meta.sink {
+            http.method = Method::HEAD;
+        }
+        assert_eq!(
+            JobForm::of_request(&meta, None, b"").err(),
+            Some("a method the form has not")
+        );
+    }
+
+    #[test]
+    fn a_form_of_a_schedule_declares_it_unchanged_in_its_zone() {
+        let declare = |query: &str| {
+            prepared(&JobForm::from_pairs(query.as_bytes()))
+                .into_schedule()
+                .expect("a schedule")
+        };
+        for query in [
+            "url=https%3A%2F%2Fexample.com&key=daily&repeat=cron&cron=0+9+*+*+*&tz=Europe%2FBerlin&when=at&at=2030-01-02T03%3A04&until=2031-01-02T03%3A04%3A05&header_name=authorization&header_value=x",
+            "url=https%3A%2F%2Fexample.com&key=often&repeat=interval&interval=60&when=delay&delay=30&body=hi&content_type=",
+        ] {
+            let schedule = ScheduleCreate {
+                expected_version: Some("v".into()),
+                ..declare(query)
+            };
+            // another browser, in another zone
+            let form = JobForm {
+                tz: "Asia/Tokyo".into(),
+                ..JobForm::of_schedule(&schedule).expect("a form")
+            }
+            .with_source(&Source::new(
+                schedule.meta.clone(),
+                schedule.headers.clone(),
+                schedule.body.as_deref(),
+            ));
+            let sent = form_query(&form);
+            assert_eq!(JobForm::from_pairs(&sent).source, form.source, "{query}");
+            assert_eq!(
+                declare(&String::from_utf8_lossy(&sent)),
+                schedule,
+                "{query}"
+            );
+        }
+    }
+
+    /// The fields of the form as the browser sends them.
+    fn form_query(form: &JobForm) -> Vec<u8> {
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        for (name, value) in [
+            ("method", &form.method),
+            ("url", &form.url),
+            ("content_type", &form.content_type),
+            ("body", &form.body),
+            ("when", &form.when),
+            ("delay", &form.delay),
+            ("at", &form.at),
+            ("repeat", &form.repeat),
+            ("interval", &form.interval),
+            ("cron", &form.cron),
+            ("until", &form.until),
+            ("tz", &form.tz),
+            ("retry", &form.retry),
+            ("retry_count", &form.retry_count),
+            ("retry_delay", &form.retry_delay),
+            ("retry_max_delay", &form.retry_max_delay),
+            ("timeout", &form.timeout),
+            ("key", &form.key),
+            ("flow_key", &form.flow_key),
+            ("priority", &form.priority),
+        ] {
+            query.append_pair(name, value);
+        }
+        for (name, value) in form.source_fields() {
+            query.append_pair(name, &value);
+        }
+        for row in &form.headers {
+            query.append_pair("header_name", &row.name);
+            query.append_pair("header_value", &row.value);
+        }
+        query.finish().into_bytes()
     }
 }

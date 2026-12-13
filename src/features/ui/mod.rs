@@ -14,6 +14,7 @@ mod settings;
 pub mod views;
 
 use crate::{
+    db, features,
     handlers::http::create_job,
     models::{AppState, Error, NewJob},
 };
@@ -22,16 +23,17 @@ use askama_web::WebTemplate;
 use axum::{
     Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, RawQuery, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware,
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use chrono::Utc;
-use form::{Created, JobForm};
-use std::{collections::BTreeMap, sync::Arc};
+use form::{Created, FormSource, JobForm, Source};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use tracing::error;
+use views::filters;
 
 /// No inline scripts or styles anywhere in the UI: everything comes from `/ui/assets`.
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
@@ -116,8 +118,8 @@ pub fn routes(state: Arc<AppState>) -> Router {
                 .layer(DefaultBodyLimit::max(state.options.max_body_size)),
         )
         .route("/ui/jobs/new", get(new_job_page))
-        .route("/ui/jobs/new/form", get(new_job_form))
-        .route("/ui/jobs/new/preview", get(new_job_preview))
+        .route("/ui/jobs/new/form", post(new_job_form))
+        .route("/ui/jobs/new/preview", post(new_job_preview))
         .route(
             "/ui/jobs/{id}",
             get(jobs::job_page).delete(jobs::job_delete),
@@ -127,6 +129,7 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/ui/jobs/{id}/retry", post(jobs::job_retry))
         .route("/ui/jobs/{id}/cancel", post(jobs::job_cancel))
         .route("/ui/jobs/{id}/delete", post(jobs::job_delete))
+        .route("/ui/jobs/{id}/clone", get(job_clone))
         .route("/ui/schedules", get(schedules::schedules_page))
         .route("/ui/settings", get(settings::settings_page))
         .route("/ui/flows", get(flows::flows_page).post(flows::flow_create))
@@ -142,6 +145,7 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/ui/schedules/{id}", get(schedules::schedule_page))
         .route("/ui/schedules/{id}/pause", post(schedules::schedule_pause))
         .route("/ui/schedules/{id}/run", post(schedules::schedule_run))
+        .route("/ui/schedules/{id}/edit", get(schedule_edit))
         .route(
             "/ui/schedules/{id}/resume",
             post(schedules::schedule_resume),
@@ -249,24 +253,92 @@ async fn new_job_page(State(state): State<Arc<AppState>>) -> NewJobPage {
     )
 }
 
-/// The whole form again, for a choice that shows other fields (`hx-get` on change).
-async fn new_job_form(
-    State(state): State<Arc<AppState>>,
-    RawQuery(query): RawQuery,
-) -> JobFormPartial {
-    let form = JobForm::from_pairs(query.unwrap_or_default().as_bytes());
+/// The form of a new job with the request of the job `id`.
+async fn job_clone(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> Response {
+    let job = match db::jobqueue::get_by_id(&state.pool, id).await {
+        Ok(Some(job)) => job,
+        Ok(None) => return not_found(&state, format!("Job {id}")),
+        Err(err) => return server_error(&err),
+    };
+    let body = job.body.as_deref().unwrap_or_default();
+    let form = JobForm::of_request(&job.meta, job.headers.as_ref(), body).map(|form| JobForm {
+        source: FormSource::Clone(id),
+        ..form
+    });
+    filled(&state, form, &format!("job {id}"))
+}
+
+/// The form of the schedule `id` with its declaration.
+async fn schedule_edit(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let declaration = match features::schedules::db::get_declaration(&state.pool, &id).await {
+        Ok(Some(declared)) => declared,
+        Ok(None) => return not_found(&state, format!("Schedule {id}")),
+        Err(err) => return server_error(&err),
+    };
+    let form = JobForm::of_schedule(&declaration);
+    filled(&state, form, &format!("schedule {id}"))
+}
+
+/// The page of a filled form, or of what the form cannot show of the request.
+fn filled(state: &AppState, form: Result<JobForm, &str>, what: &str) -> Response {
+    let form = form.unwrap_or_else(|cannot| JobForm {
+        errors: BTreeMap::from([("form", format!("{what} has {cannot}; the API takes it."))]),
+        ..JobForm::default()
+    });
+    page(state, form.with_limits(&state.options.worker)).into_response()
+}
+
+/// The whole form again, with a header row added or removed. A POST, as the preview: the form
+/// holds secrets, which a query would leave in the logs on the way.
+async fn new_job_form(State(state): State<Arc<AppState>>, body: Bytes) -> JobFormPartial {
+    let form = JobForm::from_pairs(&body);
     JobFormPartial {
         form: form.with_limits(&state.options.worker),
     }
 }
 
-async fn new_job_preview(
-    State(state): State<Arc<AppState>>,
-    RawQuery(query): RawQuery,
-) -> JobPreviewPartial {
-    let form = JobForm::from_pairs(query.unwrap_or_default().as_bytes());
+async fn new_job_preview(State(state): State<Arc<AppState>>, body: Bytes) -> JobPreviewPartial {
+    let form = JobForm::from_pairs(&body);
     JobPreviewPartial {
         form: form.with_limits(&state.options.worker),
+    }
+}
+
+/// The source the form names as it is stored now; `None` for a new job. A source the form
+/// cannot use is refused as its `form` error.
+async fn source_of(state: &AppState, form: &JobForm) -> Result<Option<Source>, Error> {
+    let gone = || Error::invalid("form", "its source is gone.");
+    match &form.source {
+        FormSource::New => Ok(None),
+        FormSource::Invalid => Err(Error::invalid(
+            "form",
+            "it names no job or schedule it can start from.",
+        )),
+        FormSource::Clone(id) => {
+            let job = db::jobqueue::get_by_id(&state.pool, *id)
+                .await?
+                .ok_or_else(gone)?;
+            Ok(Some(Source::new(
+                job.meta,
+                job.headers,
+                job.body.as_deref(),
+            )))
+        }
+        // its version is checked where it is written: the declaration read here may be newer
+        FormSource::Edit {
+            id,
+            zone: _,
+            version: _,
+        } => {
+            let declared = features::schedules::db::get_declaration(&state.pool, id)
+                .await?
+                .ok_or_else(gone)?;
+            Ok(Some(Source::new(
+                declared.meta,
+                declared.headers,
+                declared.body.as_deref(),
+            )))
+        }
     }
 }
 
@@ -278,7 +350,32 @@ async fn create_job_from_form(
     body: Bytes,
 ) -> Response {
     let form = JobForm::from_pairs(&body).with_limits(&state.options.worker);
-    let outcome = match form.prepare(&state.options.worker, &state.targets, Utc::now()) {
+    let prepared = match source_of(&state, &form).await {
+        Ok(source) => {
+            // the values of the source fill a copy: the form sent back shows them hidden again
+            let filled = match &source {
+                Some(source) => Cow::Owned(form.with_source(source)),
+                None => Cow::Borrowed(&form),
+            };
+            if filled.hides_a_value() {
+                Err(BTreeMap::from([(
+                    "headers",
+                    "values shown as •••• are kept only for the origin of the URL they were sent to: enter them again.".to_owned(),
+                )]))
+            } else {
+                filled
+                    .prepare(&state.options.worker, &state.targets, Utc::now())
+                    .map(|job| Source::apply(source, job))
+            }
+        }
+        Err(Error::InvalidParams(param_errors)) => {
+            let mut errors = BTreeMap::new();
+            form::add_field_errors(&mut errors, param_errors);
+            Err(errors)
+        }
+        Err(err) => return server_error(&err),
+    };
+    let outcome = match prepared {
         Err(errors) => Err(errors),
         Ok(job) => {
             let declared = matches!(job, NewJob::Schedule(_));

@@ -163,7 +163,7 @@ impl JobMeta {
 }
 
 /// The declaration of a schedule, stored and compared as declared (docs/sql.md).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScheduleCreate {
     /// The id of the schedule; a new one when absent.
     pub key: Option<String>,
@@ -176,6 +176,9 @@ pub struct ScheduleCreate {
     pub headers: Option<HashMap<String, String>>,
     /// The body, none when it is empty, as `jobs.body`.
     pub body: Option<Bytes>,
+    /// The version of the stored declaration this one was read at, or changes (an Edit in the UI):
+    /// a schedule changed or gone since is refused, not overwritten. Not part of the declaration.
+    pub expected_version: Option<String>,
 }
 
 impl ScheduleCreate {
