@@ -12,7 +12,7 @@ use irisqo::{
     services,
 };
 use tokio::net::TcpListener;
-use tokio::{signal, time};
+use tokio::signal;
 use tokio_util::sync::CancellationToken;
 use utoipa::OpenApi;
 
@@ -79,7 +79,7 @@ async fn serve(options: Options) {
     }
     otel::metrics::register_pool_metrics(vec![
         ("http", state.pool.clone()),
-        ("services", state.service_pool.clone()),
+        ("services", state.service_pool.pool().clone()),
     ]);
     // The heartbeat outlives the other services: it stops only once the workers are done.
     let heartbeat_stop = CancellationToken::new();
@@ -99,12 +99,10 @@ async fn serve(options: Options) {
         .inspect_err(|err| tracing::error!("heartbeat error {:?}", err));
 
     // All workers have finished their jobs: release whatever is still locked by this instance.
-    let killed = time::timeout(
-        KILL_TIMEOUT,
-        db::instances::kill(&state.service_pool, &state.instance_id),
-    )
-    .await;
-    if let Err(err) = killed.map_err(irisqo::models::Error::from).flatten() {
+    let killed = state.service_pool.run_within(KILL_TIMEOUT, async |conn| {
+        db::instances::kill(conn, &state.instance_id).await
+    });
+    if let Err(err) = killed.await {
         tracing::error!("db::instances::kill error {:?}", err);
     }
     tracing::info!("shutdown");

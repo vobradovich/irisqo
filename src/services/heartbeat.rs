@@ -3,8 +3,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
 use crate::{
-    db::{self, setup::bounded},
-    features,
+    db, features,
     models::{AppState, HEARTBEAT_INTERVAL},
 };
 
@@ -26,18 +25,20 @@ pub async fn run(app_state: &AppState, stop: CancellationToken) {
             () = stop.cancelled() => break,
             _ = interval.tick() => {},
         );
-        _ = bounded(pool, HEARTBEAT_INTERVAL, async |conn| {
-            features::instances::live(conn, instance_id, &roles).await
-        })
-        .await
-        .inspect_err(|err| error!({ instance_id }, "instances::live error {:?}", err));
-        let (ids, attempts) = app_state.held.columns();
-        if !ids.is_empty() {
-            _ = bounded(pool, HEARTBEAT_INTERVAL, async |conn| {
-                db::jobqueue::renew_leases(conn, instance_id, &ids, &attempts).await
+        _ = pool
+            .run_within(HEARTBEAT_INTERVAL, async |conn| {
+                features::instances::live(conn, instance_id, &roles).await
             })
             .await
-            .inspect_err(|err| error!({ instance_id }, "renew_leases error {:?}", err));
+            .inspect_err(|err| error!({ instance_id }, "instances::live error {:?}", err));
+        let (ids, attempts) = app_state.held.columns();
+        if !ids.is_empty() {
+            _ = pool
+                .run_within(HEARTBEAT_INTERVAL, async |conn| {
+                    db::jobqueue::renew_leases(conn, instance_id, &ids, &attempts).await
+                })
+                .await
+                .inspect_err(|err| error!({ instance_id }, "renew_leases error {:?}", err));
         }
     }
     info!({ instance_id }, "stop");

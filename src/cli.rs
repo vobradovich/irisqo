@@ -35,6 +35,9 @@ xflags::xflags! {
         optional --db-schema name: String
         /// The schema exists: do not create it (a role without CREATE on the database).
         optional --no-create-schema
+        /// statement_timeout of the background services' connections in milliseconds, at most
+        /// 10000: the server ends a statement they gave up on. PgBouncer refuses it. Default: none
+        optional --db-statement-timeout n: u64
         /// Worker tasks; each holds and runs up to --prefetch jobs at once. Default: 16
         optional -w,--workers n: usize
         /// Pause before the first re-poll of an empty queue, in milliseconds; it doubles while the queue stays empty. Default: 200
@@ -195,6 +198,7 @@ impl Serve {
             db_url,
             db_connections,
             db_schema,
+            db_statement_timeout,
             workers,
             interval,
             max_interval,
@@ -223,6 +227,7 @@ impl Serve {
         take(db_url, "IRISQO_DB_URL", &var)?;
         take(db_connections, "IRISQO_DB_CONNECTIONS", &var)?;
         take(db_schema, "IRISQO_DB_SCHEMA", &var)?;
+        take(db_statement_timeout, "IRISQO_DB_STATEMENT_TIMEOUT", &var)?;
         take(workers, "IRISQO_WORKERS", &var)?;
         take(interval, "IRISQO_INTERVAL", &var)?;
         take(max_interval, "IRISQO_MAX_INTERVAL", &var)?;
@@ -258,6 +263,7 @@ impl Serve {
                 connections: self.db_connections.unwrap_or(d.db.connections),
                 schema: self.db_schema.unwrap_or(d.db.schema),
                 create_schema: !self.no_create_schema,
+                statement_timeout: self.db_statement_timeout.map(Duration::from_millis),
             },
             port: self.port.unwrap_or(d.port),
             environment: self.env.unwrap_or(d.environment),
@@ -400,6 +406,7 @@ mod tests {
             "IRISQO_MAX_RESPONSE_SIZE" => Some("10485760".to_owned()),
             "IRISQO_MAX_TIMEOUT" => Some("1000".to_owned()),
             "IRISQO_RETENTION_FAILED" => Some("2d10h".to_owned()),
+            "IRISQO_DB_STATEMENT_TIMEOUT" => Some("250".to_owned()),
             "IRISQO_ENV" => Some("dev".to_owned()),
             _ => None,
         };
@@ -409,6 +416,7 @@ mod tests {
         assert_eq!(serve.max_body_size, Some(131072));
         assert_eq!(serve.max_response_size, Some(10_485_760));
         assert_eq!(serve.max_timeout, Some(1000));
+        assert_eq!(serve.db_statement_timeout, Some(250));
         assert_eq!(serve.env, Some(Environment::Development));
         assert_eq!(
             serve.retention_failed,

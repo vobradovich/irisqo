@@ -225,6 +225,17 @@ impl SettingsView {
                 ),
                 Field::new("Pool size", options.db.connections.to_string()),
                 Field::new(
+                    "Statement timeout",
+                    options
+                        .db
+                        .statement_timeout
+                        .map_or("not set".to_owned(), duration),
+                )
+                .hint(format!(
+                    "Of the background services; they wait for a database call {} at most.",
+                    duration(crate::models::DB_DEADLINE)
+                )),
+                Field::new(
                     "Migrations at start",
                     if options.no_migrate { "no" } else { "yes" },
                 ),

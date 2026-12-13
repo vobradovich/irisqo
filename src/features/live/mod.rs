@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use sqlx::{Pool, Postgres};
+use sqlx::PgConnection;
 
 use crate::db::setup;
 use crate::models::{AppState, Error, Role};
@@ -68,7 +68,9 @@ const READY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 200 when both pools reach a writable server with the current schema, else 503.
 async fn ready(State(state): State<Arc<AppState>>) -> StatusCode {
-    match tokio::try_join!(check(&state.pool), check(&state.service_pool)) {
+    let http = setup::bounded(&state.pool, READY_TIMEOUT, check);
+    let services = state.service_pool.run_within(READY_TIMEOUT, check);
+    match tokio::try_join!(http, services) {
         Ok(_) => StatusCode::OK,
         Err(err) => {
             tracing::warn!("/ready: not ready: {err}");
@@ -77,12 +79,9 @@ async fn ready(State(state): State<Arc<AppState>>) -> StatusCode {
     }
 }
 
-async fn check(pool: &Pool<Postgres>) -> Result<(), Error> {
-    setup::bounded(pool, READY_TIMEOUT, async |conn| {
-        setup::refuse_read_only(conn).await?;
-        Ok(setup::require_schema(conn).await?)
-    })
-    .await
+async fn check(conn: &mut PgConnection) -> Result<(), Error> {
+    setup::refuse_read_only(conn).await?;
+    Ok(setup::require_schema(conn).await?)
 }
 
 #[cfg(test)]

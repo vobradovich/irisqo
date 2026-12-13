@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::{Held, Options, TargetPolicy, targets::GuardedResolver};
-use crate::db::setup;
+use crate::db::setup::{self, ServicePool};
 
 #[cfg(not(any(feature = "rustls", feature = "native-tls")))]
 compile_error!("enable a TLS backend: feature `rustls` (default) or `native-tls`");
@@ -112,7 +112,7 @@ pub struct AppState {
     pub pool: Pool<Postgres>,
     /// Background services (heartbeat, worker, scheduler, retention): sized by
     /// [`Options::service_connections`], so that HTTP cannot starve them.
-    pub service_pool: Pool<Postgres>,
+    pub service_pool: ServicePool,
     pub client: Client<HttpsConnector<HttpConnector<GuardedResolver>>, Full<Bytes>>,
     /// The addresses a job may call, from `options.environment` and `options.allow_targets`;
     /// the resolver of `client` holds the same policy.
@@ -146,8 +146,9 @@ impl AppState {
             setup::migrate_schema(&pool, &options.db).await;
         }
         warn_on_clock_skew(&pool).await;
+        // the migrations above run on `pool`: only the services' statements are timed out
         let service_pool =
-            setup::connect(&options.db, options.service_connections(), &instance_id).await;
+            setup::connect_services(&options.db, options.service_connections(), &instance_id).await;
 
         Self::with_pools(pool, service_pool, instance_id, options)
     }
@@ -159,7 +160,7 @@ impl AppState {
     /// On options that [`Options::validate`] refuses.
     #[must_use]
     pub fn with_pool(pool: Pool<Postgres>, instance_id: String, options: Options) -> Arc<AppState> {
-        Self::with_pools(pool.clone(), pool, instance_id, options)
+        Self::with_pools(pool.clone(), ServicePool::new(pool), instance_id, options)
     }
 
     /// Builds the state on top of already connected (and migrated) pools.
@@ -167,9 +168,9 @@ impl AppState {
     /// # Panics
     /// On options that [`Options::validate`] refuses.
     #[must_use]
-    pub fn with_pools(
+    pub(crate) fn with_pools(
         pool: Pool<Postgres>,
-        service_pool: Pool<Postgres>,
+        service_pool: ServicePool,
         instance_id: String,
         options: Options,
     ) -> Arc<AppState> {

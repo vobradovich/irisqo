@@ -73,7 +73,9 @@ impl RetentionService {
             if let Some(period) = period {
                 let deadline = Some(Instant::now() + CLASS_BUDGET);
                 let count = drain_batches(state, "purge_processed", PURGE_BATCH, deadline, || {
-                    db::retention::purge_processed(pool, end, period, PURGE_BATCH)
+                    pool.run(async move |conn| {
+                        db::retention::purge_processed(conn, end, period, PURGE_BATCH).await
+                    })
                 })
                 .await;
                 counts.push((end.status(), count));
@@ -82,14 +84,16 @@ impl RetentionService {
         let jobs: u64 = counts.iter().map(|&(_, count)| count).sum();
         // schedules lose their last jobs only when jobs are purged
         if jobs > 0 {
-            let count = db::retention::purge_schedules(pool)
+            let count = pool
+                .run(async |conn| db::retention::purge_schedules(conn).await)
                 .await
                 .inspect_err(|err| error!({ instance_id }, "purge_schedules error {:?}", err))
                 .unwrap_or_default();
             counts.push(("schedules", count));
         }
         if let Some(period) = retention.jobs {
-            let count = db::retention::purge_instances(pool, period)
+            let count = pool
+                .run(async |conn| db::retention::purge_instances(conn, period).await)
                 .await
                 .inspect_err(|err| error!({ instance_id }, "purge_instances error {:?}", err))
                 .unwrap_or_default();

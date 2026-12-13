@@ -1,12 +1,12 @@
 use std::time::Duration;
 
 use crate::models::Error;
-use sqlx::{Pool, Postgres};
+use sqlx::PgExecutor;
 
 /// Marks instances without a heartbeat for `expire` as dead and releases their jobs
 /// (`attempt + 1`, so a late result from the dead instance is rejected).
 pub async fn kill_expired(
-    pool: &Pool<Postgres>,
+    db: impl PgExecutor<'_>,
     expire: Duration,
     instance_id: &str,
 ) -> Result<u64, Error> {
@@ -28,13 +28,13 @@ pub async fn kill_expired(
     let res = sqlx::query(SQL)
         .bind(expire)
         .bind(instance_id)
-        .execute(pool)
+        .execute(db)
         .await?;
     Ok(res.rows_affected())
 }
 
 /// Graceful shutdown: releases the jobs still locked by this instance and marks it dead.
-pub async fn kill(pool: &Pool<Postgres>, instance_id: &str) -> Result<u64, Error> {
+pub async fn kill(db: impl PgExecutor<'_>, instance_id: &str) -> Result<u64, Error> {
     const SQL: &str = "
     WITH a AS (
         DELETE FROM claimed WHERE instance_id = $1 RETURNING id, attempt, flow_key, priority
@@ -48,6 +48,6 @@ pub async fn kill(pool: &Pool<Postgres>, instance_id: &str) -> Result<u64, Error
     )
     UPDATE instances SET stopped_at = now() WHERE instance_id = $1 RETURNING instance_id
     ";
-    let res = sqlx::query(SQL).bind(instance_id).execute(pool).await?;
+    let res = sqlx::query(SQL).bind(instance_id).execute(db).await?;
     Ok(res.rows_affected())
 }

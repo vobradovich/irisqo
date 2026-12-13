@@ -161,7 +161,8 @@ pub async fn promote_pending(state: &AppState) -> i32 {
 
 /// Claims up to `limit` enqueued jobs for this instance, promoting nothing.
 pub async fn claim(state: &AppState, limit: i32) -> Vec<JobWithAttempt> {
-    db::jobqueue::fetch_job_with_attempt(&state.pool, &state.instance_id, limit)
+    let mut conn = state.pool.acquire().await.expect("a connection");
+    db::jobqueue::fetch_job_with_attempt(&mut conn, &state.instance_id, limit)
         .await
         .expect("fetch_job_with_attempt")
 }

@@ -27,15 +27,15 @@ pub async fn run(app_state: &AppState) {
 }
 
 pub async fn record(app_state: &AppState) {
-    let Ok(stats) = db::stats::queue_stats(&app_state.service_pool)
-        .await
-        .inspect_err(|err| {
-            error!(
-                { instance_id = app_state.instance_id },
-                "queue_stats error {:?}", err
-            )
-        })
-    else {
+    let stats = app_state
+        .service_pool
+        .run(async |conn| db::stats::queue_stats(conn).await);
+    let Ok(stats) = stats.await.inspect_err(|err| {
+        error!(
+            { instance_id = app_state.instance_id },
+            "queue_stats error {:?}", err
+        )
+    }) else {
         return;
     };
     let metrics = metrics();

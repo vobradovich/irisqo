@@ -76,19 +76,21 @@ impl WorkerService {
         drop(done_tx);
 
         while !app_state.shutdown_token.is_cancelled() {
-            let jobs = db::jobqueue::fetch_job_with_attempt(
-                &app_state.service_pool,
-                instance_id,
-                i32::try_from(batch).unwrap_or(i32::MAX),
-            )
-            .await
-            .inspect_err(|err| {
-                error!(
-                    { instance_id },
-                    "db::jobqueue::fetch_job_with_attempt {:?}", err
-                );
-            })
-            .unwrap_or_default();
+            // a claim that timed out after its commit is not held: the reaper releases it
+            let jobs = app_state
+                .service_pool
+                .run(async |conn| {
+                    let prefetch = i32::try_from(batch).unwrap_or(i32::MAX);
+                    db::jobqueue::fetch_job_with_attempt(conn, instance_id, prefetch).await
+                })
+                .await
+                .inspect_err(|err| {
+                    error!(
+                        { instance_id },
+                        "db::jobqueue::fetch_job_with_attempt {:?}", err
+                    );
+                })
+                .unwrap_or_default();
             // held from the claim on: the heartbeat renews their leases until the completer is done
             app_state.held.add(jobs.iter().map(|j| JobEntry {
                 id: j.job.id,
