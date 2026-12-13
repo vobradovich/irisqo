@@ -5,7 +5,7 @@ use crate::models::{JobCreate, JobRow, Stored};
 use crate::otel::metrics::metrics;
 use chrono::{DateTime, Utc};
 use opentelemetry::KeyValue;
-use sqlx::{FromRow, Pool, Postgres, Row, types::Json};
+use sqlx::{FromRow, PgConnection, PgExecutor, Pool, Postgres, Row, types::Json};
 
 /// Creates a job, or returns the existing one with the same key.
 pub async fn create(
@@ -164,7 +164,7 @@ pub async fn delete(pool: &Pool<Postgres>, job_id: i64) -> Result<u64, Error> {
 
 /// Moves up to `limit` due jobs from `scheduled` to `enqueued`, the jobs of a flow to `waiting`.
 pub async fn enqueue_scheduled(
-    pool: &Pool<Postgres>,
+    db: impl PgExecutor<'_>,
     instance_id: &str,
     limit: i32,
 ) -> Result<u64, Error> {
@@ -183,7 +183,7 @@ pub async fn enqueue_scheduled(
     let res = sqlx::query(SQL)
         .bind(limit)
         .bind(instance_id)
-        .execute(pool)
+        .execute(db)
         .await?;
     Ok(res.rows_affected())
 }
@@ -226,7 +226,7 @@ impl Retries {
 /// (`at` is `None`) or to `scheduled` at `at`. Only the current attempt (`instance_id` +
 /// `attempt`) may do it: returns the number of jobs put back.
 pub async fn retry_many(
-    pool: &Pool<Postgres>,
+    db: impl PgExecutor<'_>,
     instance_id: &str,
     retries: &Retries,
 ) -> Result<u64, Error> {
@@ -260,7 +260,7 @@ pub async fn retry_many(
         .bind(&retries.attempts)
         .bind(&retries.ats)
         .bind(&retries.messages)
-        .execute(pool)
+        .execute(db)
         .await?;
     Ok(res.rows_affected())
 }
@@ -294,7 +294,7 @@ pub async fn renew_leases(
 /// Releases up to `limit` jobs whose lease has ended (`attempt + 1`, so a late result of the
 /// stuck attempt is rejected), whatever instance holds them.
 pub async fn reap_expired_locks(
-    pool: &Pool<Postgres>,
+    db: impl PgExecutor<'_>,
     instance_id: &str,
     limit: i32,
 ) -> Result<u64, Error> {
@@ -313,7 +313,7 @@ pub async fn reap_expired_locks(
     let res = sqlx::query(SQL)
         .bind(instance_id)
         .bind(limit)
-        .execute(pool)
+        .execute(db)
         .await?;
     Ok(res.rows_affected())
 }
@@ -321,14 +321,14 @@ pub async fn reap_expired_locks(
 /// Promotes the waiting jobs of `flow_keys` into their free places (`promote_flows_v1`). Returns
 /// the number of jobs moved and the flows skipped as locked by another transaction.
 pub async fn promote_flows(
-    pool: &Pool<Postgres>,
+    db: impl PgExecutor<'_>,
     flow_keys: &[String],
 ) -> Result<(i32, Vec<String>), Error> {
     Ok(
         sqlx::query_as("SELECT o_moved, o_skipped FROM promote_flows_v1($1, $2)")
             .bind(flow_keys)
             .bind(PROMOTE_MAX)
-            .fetch_one(pool)
+            .fetch_one(db)
             .await?,
     )
 }
@@ -343,12 +343,12 @@ pub const PROMOTE_FLOWS: i32 = 100;
 
 /// The scheduler's pass over flows with waiting jobs (`promote_sweep_v1`): `enqueue_v1`, a run a
 /// schedule takes back, raised limits, a refilled rate, keys a process lost. Returns the jobs moved.
-pub async fn promote_sweep(pool: &Pool<Postgres>, instance_id: &str) -> Result<i32, Error> {
+pub async fn promote_sweep(db: impl PgExecutor<'_>, instance_id: &str) -> Result<i32, Error> {
     let moved = sqlx::query_scalar::<_, i32>("SELECT promote_sweep_v1($1, $2, $3)")
         .bind(instance_id)
         .bind(PROMOTE_FLOWS)
         .bind(PROMOTE_MAX)
-        .fetch_one(pool)
+        .fetch_one(db)
         .await?;
     Ok(moved)
 }
@@ -399,7 +399,7 @@ pub const CLAIM_SQL: &str = "
 /// Claims up to `prefetch` enqueued jobs for `instance_id` ([`CLAIM_SQL`], lease [`CLAIM_LEASE`]).
 /// Checks no flow: a job of a flow is in `enqueued` only once promoted.
 pub async fn fetch_job_with_attempt(
-    pool: &Pool<Postgres>,
+    conn: &mut PgConnection,
     instance_id: &str,
     prefetch: i32,
 ) -> Result<Vec<JobWithAttempt>, Error> {
@@ -409,7 +409,7 @@ pub async fn fetch_job_with_attempt(
         .bind(CLAIM_LEASE)
         // a coin, so that a backlog of one class does not starve the other
         .bind(fastrand::bool())
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?;
     let mut jobs = Vec::with_capacity(rows.len());
     for row in rows {
@@ -437,7 +437,7 @@ pub async fn fetch_job_with_attempt(
                 tracing::error!(job_id = id, "unreadable job: {err:?}");
                 let result = JobResult::failed(attempt, Error::from(err));
                 // if this fails too, the job stays claimed (the reaper frees it); the batch goes on
-                _ = results::processed(pool, id, instance_id, &result, None)
+                _ = results::processed(&mut *conn, id, instance_id, &result, None)
                     .await
                     .inspect_err(|err| {
                         tracing::error!(job_id = id, "result of an unreadable job: {err:?}");

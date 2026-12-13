@@ -160,6 +160,18 @@ Older PgBouncer in `transaction` mode, until it is updated:
   they refuse the connection; with it on an older Postgres they lose the schema silently.
 - Do not use `ignore_startup_parameters = options` as a workaround: it drops the schema.
 
+`--db-statement-timeout` is another `-c` of `options`, and PgBouncer refuses it in every mode
+(`unsupported startup parameter in options: statement_timeout`, checked with 1.26.1): it passes on only the
+parameters it tracks. Through PgBouncer leave it unset, or set it on the role of the services
+(`ALTER ROLE … SET statement_timeout`) when the migrations run as another role. The other poolers are not
+checked with it.
+
+`statement_timeout` does not end a transaction left open between two statements: the outcome of a schedule run
+and its next run are one transaction, and when the connection dies between them the server keeps it open, with
+the lock on the job, until it notices the client is gone (its TCP keepalive, about two hours by default). Set
+`idle_in_transaction_session_timeout` on the server or the role (`ALTER ROLE … SET
+idle_in_transaction_session_timeout = '30s'`); as a startup parameter PgBouncer refuses it too.
+
 pgcat drops the startup parameters, so set the schema on the role:
 
 ```sql

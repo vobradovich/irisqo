@@ -14,9 +14,14 @@ pub const INSTANCE_EXPIRE: Duration = Duration::from_secs(30);
 /// job, the lock reaper releases a job whose lease has ended.
 pub const CLAIM_LEASE: Duration = Duration::from_secs(30);
 
+/// The longest a background service waits for a database call ([`crate::db::setup::bounded`]).
+pub const DB_DEADLINE: Duration = Duration::from_secs(10);
+
 // an instance and a lease outlive at least three missed heartbeats
 const _: () = assert!(HEARTBEAT_INTERVAL.as_secs() * 3 <= INSTANCE_EXPIRE.as_secs());
 const _: () = assert!(HEARTBEAT_INTERVAL.as_secs() * 3 <= CLAIM_LEASE.as_secs());
+// a write of an outcome that hangs gives up while the job is still leased
+const _: () = assert!(DB_DEADLINE.as_secs() < CLAIM_LEASE.as_secs());
 
 /// The longest timeout of a job in milliseconds, as `enqueue_v1` takes it: an `int32` of the API.
 pub const MAX_TIMEOUT: u32 = 999_999_999;
@@ -145,6 +150,16 @@ impl Options {
             return Err(ConfigError::new("the database URL is empty"));
         }
         check_schema(&self.db.schema)?;
+        if self
+            .db
+            .statement_timeout
+            .is_some_and(|t| t < Duration::from_millis(1) || t > DB_DEADLINE)
+        {
+            return Err(ConfigError::new(format!(
+                "db.statement_timeout must be from 1 ms to {} ms: the services wait no longer",
+                DB_DEADLINE.as_millis()
+            )));
+        }
         if self.http_connections() == 0 {
             let services = self.service_connections();
             return Err(ConfigError::new(format!(
@@ -320,6 +335,9 @@ pub struct DbOptions {
     /// Create the schema when missing; false when it exists already and the role may not
     /// create schemas (`CREATE` on the database).
     pub create_schema: bool,
+    /// `statement_timeout` of the services' connections: the server ends a statement they no
+    /// longer wait for.
+    pub statement_timeout: Option<Duration>,
 }
 
 impl DbOptions {
@@ -330,6 +348,7 @@ impl DbOptions {
             connections: DEFAULT_DB_CONNECTIONS,
             schema: DEFAULT_SCHEMA.to_owned(),
             create_schema: true,
+            statement_timeout: None,
         }
     }
 }
@@ -343,12 +362,14 @@ impl fmt::Debug for DbOptions {
             connections,
             schema,
             create_schema,
+            statement_timeout,
         } = self;
         f.debug_struct("DbOptions")
             .field("url", &"<redacted>")
             .field("connections", connections)
             .field("schema", schema)
             .field("create_schema", create_schema)
+            .field("statement_timeout", statement_timeout)
             .finish()
     }
 }
@@ -554,6 +575,17 @@ fn a_setting_that_cannot_work_is_named() {
     assert!(bad(|o| o.worker.timeout = o.worker.max_timeout + 1).contains("max_timeout"));
     assert!(bad(|o| o.worker.max_timeout = MAX_TIMEOUT + 1).contains("at most 999999999"));
     assert!(bad(|o| o.trace_url = Some("http://t/".into())).contains("{trace_id}"));
+    // under 1 ms it would be sent as `0ms`, no limit at all; past the deadline nobody waits for it
+    for timeout in [
+        Duration::ZERO,
+        Duration::from_micros(500),
+        DB_DEADLINE + Duration::from_millis(1),
+    ] {
+        let mut options = Options::new("postgres://localhost/irisqo");
+        options.db.statement_timeout = Some(timeout);
+        let err = options.validate().expect_err("out of range").to_string();
+        assert!(err.contains("statement_timeout"), "{timeout:?}");
+    }
     for url in [
         "ftp://irisqo.example",
         "https://irisqo.example/?a=1",

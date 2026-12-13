@@ -259,7 +259,8 @@ start of its transaction), and the heartbeat of the holder renews it every 5 s f
 the claim (in its channel or running) to the write of their outcome, by `(id, attempt)`. The lock reaper of the
 scheduler releases a job whose lease has ended (`attempt + 1`, so a late result is rejected); it knows no timeouts. A
 job is released ≤ 30 s after its holder stopped holding it: the process died, the write of the outcome failed, or the
-answer of the claim never came, so the worker never had it. A long job, or one waiting behind long jobs, is renewed for
+answer of the claim never came, so the worker never had it, or the call timed out (a call of a background service
+waits 10 s at most, then its connection is closed). A long job, or one waiting behind long jobs, is renewed for
 as long as it is held. The renewal skips a locked row (`SKIP LOCKED`), a later beat renews it. `until` has no index:
 `claimed` is small and the reaper reads it whole, and the renewal is a HOT update.
 

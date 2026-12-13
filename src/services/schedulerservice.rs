@@ -3,7 +3,10 @@ use tokio::{select, time};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::{
-    db, models::AppState, models::INSTANCE_EXPIRE, otel::metrics::metrics, services::drain_batches,
+    db,
+    models::{AppState, INSTANCE_EXPIRE},
+    otel::metrics::metrics,
+    services::drain_batches,
 };
 use std::{sync::Arc, time::Instant};
 
@@ -41,7 +44,8 @@ impl SchedulerService {
         let instance_id = &self.app_state.instance_id;
         let pool = &self.app_state.service_pool;
         trace!({ instance_id }, "tick");
-        _ = db::instances::kill_expired(pool, INSTANCE_EXPIRE, instance_id)
+        _ = pool
+            .run(async |conn| db::instances::kill_expired(conn, INSTANCE_EXPIRE, instance_id).await)
             .await
             .inspect(|&expired| {
                 if expired > 0 {
@@ -52,7 +56,8 @@ impl SchedulerService {
                 }
             })
             .inspect_err(|err| error!({ instance_id }, "kill_expired error {:?}", err));
-        _ = db::jobqueue::reap_expired_locks(pool, instance_id, REAP_LIMIT)
+        _ = pool
+            .run(async |conn| db::jobqueue::reap_expired_locks(conn, instance_id, REAP_LIMIT).await)
             .await
             .inspect(|&reaped| {
                 if reaped > 0 {
@@ -73,7 +78,9 @@ impl SchedulerService {
         // a pass may find few free flows among busy ones, with more further along the walk
         let total = drain_batches(state, "promote", 1, Some(deadline), || async move {
             // each pass commits on its own: its jobs are claimable at once
-            db::jobqueue::promote_sweep(&state.service_pool, &state.instance_id)
+            state
+                .service_pool
+                .run(async |conn| db::jobqueue::promote_sweep(conn, &state.instance_id).await)
                 .await
                 .map(|moved| {
                     if moved > 0 {
@@ -101,7 +108,11 @@ impl SchedulerService {
             Some(deadline),
             || async move {
                 // each batch is committed on its own: its jobs are claimable before the next one
-                db::jobqueue::enqueue_scheduled(&state.service_pool, &state.instance_id, limit)
+                state
+                    .service_pool
+                    .run(async |conn| {
+                        db::jobqueue::enqueue_scheduled(conn, &state.instance_id, limit).await
+                    })
                     .await
                     .inspect(|&queued| {
                         if queued > 0 {

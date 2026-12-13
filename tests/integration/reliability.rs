@@ -178,6 +178,61 @@ async fn a_read_only_session_is_refused(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A call past its deadline is a transient error, and its connection does not go back to the pool.
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_database_call_past_its_deadline_closes_its_connection(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let db = irisqo::models::DbOptions::new(common::database_url(&pool).to_string());
+    let one = db::setup::connect(&db, 1, "test").await;
+    const PID: &str = "SELECT pg_backend_pid()";
+    let before: i32 = sqlx::query_scalar(PID).fetch_one(&one).await?;
+    let err = db::setup::bounded(&one, Duration::from_millis(100), async |conn| {
+        Ok(sqlx::query("SELECT pg_sleep(5)").execute(conn).await?)
+    })
+    .await
+    .expect_err("past the deadline");
+    // not `Error::Timeout`: that one is the target's, a failed attempt of the job
+    assert!(
+        matches!(err, irisqo::models::Error::DbDeadline) && err.is_transient(),
+        "{err:?}"
+    );
+    let after: i32 = sqlx::query_scalar(PID).fetch_one(&one).await?;
+    assert_ne!(before, after, "a new connection");
+    one.close().await;
+    Ok(())
+}
+
+/// `--db-statement-timeout` ends the statements of the services; the HTTP pool, which runs the
+/// migrations, has none.
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn the_statement_timeout_ends_a_statement_of_the_services(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let url = common::database_url(&pool);
+    let args = [
+        "--env",
+        "development",
+        "--db-url",
+        url.as_str(),
+        "--db-statement-timeout",
+        "100",
+    ];
+    let options = irisqo::cli::options_from_args(args.map(Into::into).to_vec())
+        .map_err(anyhow::Error::msg)?;
+    let state = irisqo::models::AppState::new(options).await;
+    let show = |pool| sqlx::query_scalar::<_, String>("SHOW statement_timeout").fetch_one(pool);
+    assert_eq!(show(state.service_pool.pool()).await?, "100ms");
+    assert_eq!(show(&state.pool).await?, "0");
+    let err = sqlx::query("SELECT pg_sleep(5)")
+        .execute(state.service_pool.pool())
+        .await
+        .expect_err("timed out by the server");
+    let err = irisqo::models::Error::from(err);
+    assert!(err.is_transient(), "{err:?}");
+    Ok(())
+}
+
 /// HTTP cannot starve the services: with the HTTP pool taken the heartbeat still beats.
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn the_services_have_their_own_pool(pool: PgPool) -> anyhow::Result<()> {
@@ -194,7 +249,7 @@ async fn the_services_have_their_own_pool(pool: PgPool) -> anyhow::Result<()> {
         .map_err(anyhow::Error::msg)?;
     let state = irisqo::models::AppState::new(options).await;
     assert_eq!(state.pool.options().get_max_connections(), 1);
-    assert_eq!(state.service_pool.options().get_max_connections(), 8);
+    assert_eq!(state.service_pool.pool().options().get_max_connections(), 8);
 
     let _taken = state.pool.acquire().await?;
     let stop = tokio_util::sync::CancellationToken::new();
@@ -209,7 +264,7 @@ async fn the_services_have_their_own_pool(pool: PgPool) -> anyhow::Result<()> {
 
     let seen: i64 = sqlx::query_scalar("SELECT count(*) FROM instances WHERE instance_id = $1")
         .bind(&state.instance_id)
-        .fetch_one(&state.service_pool)
+        .fetch_one(state.service_pool.pool())
         .await?;
     assert_eq!(seen, 1, "the heartbeat wrote through the service pool");
     Ok(())
@@ -781,7 +836,7 @@ async fn claimed_with_a_stale_attempt(
     let (j, k) = (jobs[0].job.id, jobs[1].job.id);
     sqlx::query("UPDATE claimed SET attempt = attempt + 1 WHERE id = $1")
         .bind(j)
-        .execute(&state.service_pool)
+        .execute(state.service_pool.pool())
         .await
         .expect("next attempt");
     [

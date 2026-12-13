@@ -9,7 +9,7 @@ use sqlx::{
 };
 use tokio::time::{self, Instant};
 
-use crate::models::{DbOptions, Error};
+use crate::models::{DB_DEADLINE, DbOptions, Error};
 
 /// The migrations of `sql/migrations`, embedded in the binary; a const, so that each run can
 /// add its schema.
@@ -17,13 +17,33 @@ const MIGRATOR: Migrator = sqlx::migrate!("./sql/migrations");
 
 /// A pool of `connections` whose connections see the tables of the schema first.
 pub async fn connect(db: &DbOptions, connections: u32, app_name: &str) -> Pool<Postgres> {
-    let conn = PgConnectOptions::from_str(&db.url)
+    open(connect_options(db, app_name), connections).await
+}
+
+/// The pool of the background services: also ends a statement after `db.statement_timeout`,
+/// which only [`crate::models::Options::validate`] checks, so the state alone connects it.
+pub(crate) async fn connect_services(
+    db: &DbOptions,
+    connections: u32,
+    app_name: &str,
+) -> ServicePool {
+    let timeout = db
+        .statement_timeout
+        .map(|t| ("statement_timeout", format!("{}ms", t.as_millis())));
+    ServicePool(open(connect_options(db, app_name).options(timeout), connections).await)
+}
+
+fn connect_options(db: &DbOptions, app_name: &str) -> PgConnectOptions {
+    PgConnectOptions::from_str(&db.url)
         .expect("Unable to parse the database URL")
         .application_name(app_name)
         // every statement and every function sees the tables of the schema
         .options([("search_path", db.schema.as_str())])
         // PgBouncer refuses it, and since Postgres 12 the default (1) is exact already
-        .extra_float_digits(None);
+        .extra_float_digits(None)
+}
+
+async fn open(conn: PgConnectOptions, connections: u32) -> Pool<Postgres> {
     PgPoolOptions::new()
         .max_connections(connections)
         .acquire_timeout(Duration::from_secs(10))
@@ -59,6 +79,41 @@ pub async fn require_schema(conn: &mut PgConnection) -> Result<(), sqlx::Error> 
     Ok(())
 }
 
+/// The pool of the background services, which reach it only through [`bounded`]: a call they
+/// add cannot wait without a deadline.
+#[derive(Debug, Clone)]
+pub struct ServicePool(Pool<Postgres>);
+
+impl ServicePool {
+    #[must_use]
+    pub(crate) fn new(pool: Pool<Postgres>) -> Self {
+        Self(pool)
+    }
+
+    /// Runs `query` within [`DB_DEADLINE`].
+    pub async fn run<T>(
+        &self,
+        query: impl AsyncFnOnce(&mut PgConnection) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        bounded(&self.0, DB_DEADLINE, query).await
+    }
+
+    /// Runs `query` within `limit`: the heartbeat, the probe and the shutdown have their own.
+    pub async fn run_within<T>(
+        &self,
+        limit: Duration,
+        query: impl AsyncFnOnce(&mut PgConnection) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        bounded(&self.0, limit, query).await
+    }
+
+    /// The pool itself, without a deadline: for its metrics and for tests.
+    #[must_use]
+    pub fn pool(&self) -> &Pool<Postgres> {
+        &self.0
+    }
+}
+
 /// Runs `query` within `limit`, the wait for a connection included: a frozen server would hold it
 /// for ever. A timed-out connection is closed: sqlx would ping it back into the pool and hang.
 pub async fn bounded<T>(
@@ -67,12 +122,14 @@ pub async fn bounded<T>(
     query: impl AsyncFnOnce(&mut PgConnection) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let deadline = Instant::now() + limit;
-    let mut conn = time::timeout_at(deadline, pool.acquire()).await??;
+    let mut conn = time::timeout_at(deadline, pool.acquire())
+        .await
+        .map_err(|_| Error::DbDeadline)??;
     let res = time::timeout_at(deadline, query(&mut conn)).await;
     if res.is_err() {
         conn.close_on_drop();
     }
-    res?
+    res.map_err(|_| Error::DbDeadline)?
 }
 
 /// Drops the schema with everything in it. The caller checks the environment: this is for

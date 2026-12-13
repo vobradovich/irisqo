@@ -21,6 +21,7 @@ use opentelemetry::{
     Context, KeyValue, global,
     trace::{SpanKind, TraceContextExt},
 };
+use sqlx::{Connection, PgConnection};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -198,8 +199,8 @@ async fn job_attempt(app_state: &AppState, job_with_attempt: JobWithAttempt) -> 
     })
 }
 
-/// Pauses between repeats of a failed write: 250 ms doubling, 30 s in all (the lease is renewed
-/// meanwhile).
+/// Pauses between repeats of a failed write: 250 ms doubling, 30 s in all besides the attempts,
+/// each within `DB_DEADLINE` (the lease is renewed meanwhile).
 fn write_pauses() -> impl Iterator<Item = Duration> {
     (0..7).map(|i| Duration::from_millis(250 << i))
 }
@@ -229,6 +230,7 @@ where
 /// jobs, a transaction per scheduled job (its result and the next run are written atomically).
 pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
     let instance_id = &app_state.instance_id;
+    let pool = &app_state.service_pool;
     let (mut plain, mut scheduled) = (Vec::with_capacity(outcomes.len()), Vec::new());
     let mut retries = db::jobqueue::Retries::default();
     // every outcome frees its flow place
@@ -260,7 +262,9 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
     if !retries.is_empty() {
         let total = retries.len() as u64;
         _ = write_with_retry(write_pauses(), || {
-            db::jobqueue::retry_many(&app_state.service_pool, instance_id, &retries)
+            pool.run(async |conn| {
+                db::jobqueue::retry_many(conn, instance_id, &retries).await
+            })
         })
         .await
         .inspect(|&affected| {
@@ -269,11 +273,15 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
             }
         })
         .inspect_err(|err| error!({ instance_id, total }, "db::jobqueue::retry_many error {:?}", err));
+        // given up or not, each group frees its jobs now: a hung write renews no other lease
+        app_state.held.remove(retries.entries());
     }
     if !plain.is_empty() {
         let total = plain.len() as u64;
         _ = write_with_retry(write_pauses(), || {
-            results::processed_many(&app_state.service_pool, plain.iter().map(Completion::row), instance_id)
+            pool.run(async |conn| {
+                results::processed_many(conn, plain.iter().map(Completion::row), instance_id).await
+            })
         })
         .await
             .inspect(|&affected| {
@@ -285,22 +293,21 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
             .inspect_err(|err| {
                 error!({ instance_id, total }, "results::processed_many error {:?}", err);
             });
+        app_state.held.remove(plain.iter().map(Completion::entry));
     }
     for completion in &scheduled {
         let job_id = completion.job_id;
         _ = write_with_retry(write_pauses(), || {
-            processed_scheduled(app_state, completion)
+            pool.run(async |conn| processed_scheduled(conn, instance_id, completion).await)
         })
         .await
         .inspect_err(|err| error!({ instance_id, job_id }, "processed error {:?}", err));
+        app_state.held.remove([completion.entry()]);
     }
     // off the path of the next results
     if !freed.is_empty() {
         app_state.wake_promoter(freed);
     }
-    // written or given up: a job still claimed is released when its lease ends
-    let done = plain.iter().chain(&scheduled).map(Completion::entry);
-    app_state.held.remove(done.chain(retries.entries()));
 }
 
 /// Calls the target of the job. The body of the row is taken out: the one buffer is signed and
@@ -575,6 +582,7 @@ fn error_type(err: &Error) -> &'static str {
         | Error::ResultNotFound(_)
         | Error::ScheduleNotFound(_)
         | Error::FlowNotFound(_)
+        | Error::DbDeadline
         | Error::DbError(_)
         | Error::HttpError(_)
         | Error::InvalidParams(_)
@@ -583,8 +591,11 @@ fn error_type(err: &Error) -> &'static str {
     }
 }
 
-async fn processed_scheduled(app_state: &AppState, completion: &Completion) -> Result<(), Error> {
-    let instance_id = &app_state.instance_id;
+async fn processed_scheduled(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    completion: &Completion,
+) -> Result<(), Error> {
     let Completion {
         job_id,
         schedule_id,
@@ -596,7 +607,7 @@ async fn processed_scheduled(app_state: &AppState, completion: &Completion) -> R
     } = completion;
     let job_id = *job_id;
     // Result and next schedule run are written atomically
-    let mut tx = app_state.service_pool.begin().await?;
+    let mut tx = conn.begin().await?;
     let affected =
         results::processed(&mut *tx, job_id, instance_id, result, callback.as_deref()).await?;
     if affected == 0 {
@@ -640,6 +651,7 @@ fn retry_or_error(
         | Error::ResultNotFound(_)
         | Error::ScheduleNotFound(_)
         | Error::FlowNotFound(_)
+        | Error::DbDeadline
         | Error::DbError(_)
         | Error::IoError(_)
         | Error::HttpError(_)
@@ -675,6 +687,7 @@ fn error_message(err: &Error) -> String {
         | Error::ResultNotFound(_)
         | Error::ScheduleNotFound(_)
         | Error::FlowNotFound(_)
+        | Error::DbDeadline
         | Error::DbError(_)
         | Error::IoError(_)
         | Error::HttpError(_)

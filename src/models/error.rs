@@ -126,8 +126,13 @@ pub enum Error {
     #[error("Flow Not Found - {0}")]
     FlowNotFound(String),
 
+    /// The target did not answer within the timeout of the job.
     #[error(transparent)]
     Timeout(#[from] Elapsed),
+
+    /// A database call past its deadline (`db::setup::bounded`): its connection is closed.
+    #[error("database call past its deadline")]
+    DbDeadline,
 
     #[error(transparent)]
     DbError(#[from] sqlx::Error),
@@ -165,7 +170,8 @@ impl Error {
         Error::InvalidParams(vec![ParamError::new(parameter, detail)])
     }
 
-    /// A database error that may pass (lost connection, restart, deadlock, failover): the write may be repeated.
+    /// A database error that may pass (lost connection, restart, deadlock, failover, a deadline): the
+    /// write may be repeated.
     pub fn is_transient(&self) -> bool {
         match self {
             Error::DbError(err) => match err {
@@ -177,6 +183,7 @@ impl Error {
                 // sqlx::Error is non-exhaustive
                 _ => false,
             },
+            Error::DbDeadline => true,
             Error::JobNotFound(_)
             | Error::ResultNotFound(_)
             | Error::ScheduleNotFound(_)
@@ -227,6 +234,7 @@ impl From<Error> for Problem {
             Error::FlowNotFound(name) => not_found(format!("Flow {name} does not exist.")),
             Error::DbError(sqlx::Error::RowNotFound) => Problem::new(StatusCode::NOT_FOUND),
             Error::Timeout(_)
+            | Error::DbDeadline
             | Error::DbError(_)
             | Error::IoError(_)
             | Error::HttpError(_)

@@ -359,6 +359,7 @@ IRISQO_DB_URL=postgres://user:pass@localhost/irisqo cargo run --release -- --hel
 | `--db-url` | — | Postgres URL, `postgres://user:pass@host/db`; better `IRISQO_DB_URL`: a flag shows in `ps`. Required |
 | `--db-connections` | 32 | connections per instance, keep the sum over instances below Postgres `max_connections`. The background services take 2 + worker 2 + scheduler 2 + retention 1 of them, + 1 for the promoter with `worker`, `api` or `ui` (8 with every role), API and UI the rest |
 | `--db-schema` | irisqo | Postgres schema of the tables and functions, created when missing; `IRISQO_DB_SCHEMA` |
+| `--db-statement-timeout` | — | ms, at most 10000: `statement_timeout` of the background services' connections, so the server ends a statement they gave up on (they wait 10 s at most for any call). Not through PgBouncer, which refuses it; with or without it, set `idle_in_transaction_session_timeout` on the server, see [Connection poolers](docs/migrations.md#connection-poolers); `IRISQO_DB_STATEMENT_TIMEOUT` |
 | `--interval` | 200 | ms before the first re-poll of an empty queue; the pause doubles with each empty poll and starts over when a claim finds jobs |
 | `--max-interval` | 1000 | ms, longest pause between polls of an empty queue |
 | `--no-wake` | — | a job queued by the API, the UI or the scheduler of this process does not wake its worker: it waits for the next poll (fewer, larger claims, a delay up to `--max-interval`) |
@@ -494,6 +495,8 @@ At least once. Every instance sends a heartbeat; jobs of an instance silent for 
 a 30 s lease that the heartbeat renews while the worker holds it, however long the job runs or waits: a job no longer
 held (a failed result write, a lost claim) is released when its lease ends.
 A late result of such an attempt is rejected: a job is completed only by its current attempt.
+A background service waits for a database call 10 s at most, the wait for a connection included: a call past it closes
+its connection (a frozen server, a connection dead without a reset) and is repeated, its answer counted as lost.
 On `SIGINT`/`SIGTERM` the instance stops taking jobs, finishes the ones in
 flight (up to `--shutdown-timeout`), writes their results and releases the rest: an abandoned
 attempt runs again elsewhere.

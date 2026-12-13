@@ -48,7 +48,10 @@ pub async fn promote_pending(state: &AppState) -> (i32, Vec<String>) {
         if keys.is_empty() {
             return (total, locked);
         }
-        match db::jobqueue::promote_flows(&state.service_pool, &keys).await {
+        let promoted = state
+            .service_pool
+            .run(async |conn| db::jobqueue::promote_flows(conn, &keys).await);
+        match promoted.await {
             Ok((moved, skipped)) => {
                 total += moved;
                 locked.extend(skipped);

@@ -1,5 +1,5 @@
 use crate::models::Error;
-use sqlx::{Pool, Postgres};
+use sqlx::PgExecutor;
 
 /// The whole queue (all instances).
 #[derive(Debug, Clone, Copy, sqlx::FromRow)]
@@ -15,7 +15,7 @@ pub struct QueueStats {
     pub lag: f64,
 }
 
-pub async fn queue_stats(pool: &Pool<Postgres>) -> Result<QueueStats, Error> {
+pub async fn queue_stats(db: impl PgExecutor<'_>) -> Result<QueueStats, Error> {
     const SQL: &str = "
     SELECT
         (SELECT count(*) FROM scheduled) AS scheduled,
@@ -30,6 +30,6 @@ pub async fn queue_stats(pool: &Pool<Postgres>) -> Result<QueueStats, Error> {
             ) AS d
         )), 0))::float8 AS lag
     FROM (SELECT count(*) AS enqueued, min(at) AS due FROM enqueued) AS e";
-    let stats = sqlx::query_as::<_, QueueStats>(SQL).fetch_one(pool).await?;
+    let stats = sqlx::query_as::<_, QueueStats>(SQL).fetch_one(db).await?;
     Ok(stats)
 }
