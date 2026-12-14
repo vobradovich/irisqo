@@ -222,7 +222,7 @@ async fn schedule_run_has_its_schedule_id_and_time(pool: PgPool) -> anyhow::Resu
         .expect("job-id");
     let schedule_id = common::header(&response, "irisqo-schedule-id").expect("irisqo-schedule-id");
     let next_at: i64 = sqlx::query_scalar(
-        "SELECT extract(epoch FROM next_at)::bigint FROM schedules WHERE schedule_id = $1",
+        "SELECT extract(epoch FROM next_at)::bigint FROM schedule_runs WHERE schedule_id = $1",
     )
     .bind(&schedule_id)
     .fetch_one(&pool)

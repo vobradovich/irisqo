@@ -73,7 +73,7 @@ repeated.
 |---|---|---|---|
 | `0001_init` | 0.4.0 | the schema: the state tables, `jobs`, `history`, `schedules`, `flows`, `instances`, the functions | — |
 | `0002_jobs_scheduled_at` | next | adds `jobs.scheduled_at` (`Irisqo-Scheduled-At`); metadata only. The run each schedule has waiting is delivered without the header, the runs after it with | works; its schedule runs are delivered without the header |
-| `0003_schedule_declaration` | next | adds the declaration to `schedules` (`start_at`, `delay`, `meta`, `headers`, `body`) and `last_id`; fills them from the `next_id` job, deletes the schedules whose job is gone, finishes the ones whose `until` has passed or whose last run is done; builds `ix_jobs_schedule_runs` on `jobs` in place of `ix_jobs_schedule_id`; see [Upgrading to the schedule declaration](#upgrading-to-the-schedule-declaration) | not compatible: see below |
+| `0003_schedule_declaration` | next | adds the declaration to `schedules` (`start_at`, `delay`, `meta`, `headers`, `body`) and moves the state of the runs to `schedule_runs` (`next_id`, `next_at`, `last_id`, `paused`; the old columns stay unused); fills them from the `next_id` job, deletes the schedules whose job is gone, finishes the ones whose `until` has passed or whose last run is done; builds `ix_jobs_schedule_runs` on `jobs` in place of `ix_jobs_schedule_id`; see [Upgrading to the schedule declaration](#upgrading-to-the-schedule-declaration) | not compatible: see below |
 
 ## Upgrading to the schedule declaration
 

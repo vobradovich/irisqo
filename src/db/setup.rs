@@ -65,15 +65,14 @@ pub async fn refuse_read_only(conn: &mut PgConnection) -> Result<(), sqlx::Error
     Ok(())
 }
 
-/// Refuses a schema without `schedules.meta` (the latest migration): not migrated, or older.
+/// Refuses a schema without `schedule_runs` (the latest migration): not migrated, or older.
 /// Not `_sqlx_migrations`: `migrations_sql` does not create it.
 pub async fn require_schema(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
-    const SQL: &str = "SELECT EXISTS (SELECT 1 FROM pg_attribute
-        WHERE attrelid = to_regclass('schedules') AND attname = 'meta' AND NOT attisdropped)";
+    const SQL: &str = "SELECT to_regclass('schedule_runs') IS NOT NULL";
     let migrated: bool = sqlx::query_scalar(SQL).fetch_one(conn).await?;
     if !migrated {
         return Err(sqlx::Error::Configuration(
-            "the schema has no schedules.meta: run the migrations".into(),
+            "the schema has no schedule_runs: run the migrations".into(),
         ));
     }
     Ok(())

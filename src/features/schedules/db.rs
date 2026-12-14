@@ -4,20 +4,25 @@ use crate::{
 };
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgConnection, Pool, Postgres, Transaction, types::Json};
+use sqlx::{PgConnection, PgExecutor, Pool, Postgres, Transaction, types::Json};
 use std::collections::HashMap;
 use tracing::error;
 
 use super::{JobSchedule, ScheduleRow};
 
+/// A schedule with the state of its runs: every schedule has its `schedule_runs` row.
+const FROM: &str = "schedules AS s INNER JOIN schedule_runs AS r ON r.schedule_id = s.schedule_id";
+/// The columns of [`ScheduleRow`] from [`FROM`].
+const ROW: &str = "s.schedule_id, s.rule, s.tz, s.until, r.next_id, r.next_at, r.last_id, r.paused";
+
 pub async fn get_by_id(
-    pool: &Pool<Postgres>,
+    db: impl PgExecutor<'_>,
     schedule_id: &str,
 ) -> Result<Option<ScheduleRow>, Error> {
-    const SQL: &str = "SELECT schedule_id, rule, tz, until, next_id, next_at, last_id, paused FROM schedules WHERE schedule_id = $1";
-    let row = sqlx::query_as::<_, ScheduleRow>(SQL)
+    let sql = format!("SELECT {ROW} FROM {FROM} WHERE s.schedule_id = $1");
+    let row = sqlx::query_as::<_, ScheduleRow>(sqlx::AssertSqlSafe(sql))
         .bind(schedule_id)
-        .fetch_optional(pool)
+        .fetch_optional(db)
         .await?;
     Ok(row)
 }
@@ -27,8 +32,8 @@ pub async fn get_all(
     limit: i32,
     offset: i32,
 ) -> Result<Vec<ScheduleRow>, Error> {
-    const SQL: &str = "SELECT schedule_id, rule, tz, until, next_id, next_at, last_id, paused FROM schedules ORDER BY schedule_id LIMIT $1 OFFSET $2";
-    let res = sqlx::query_as::<_, ScheduleRow>(SQL)
+    let sql = format!("SELECT {ROW} FROM {FROM} ORDER BY s.schedule_id LIMIT $1 OFFSET $2");
+    let res = sqlx::query_as::<_, ScheduleRow>(sqlx::AssertSqlSafe(sql))
         .bind(limit)
         .bind(offset)
         .fetch_all(pool)
@@ -44,10 +49,9 @@ struct Declared {
     paused: bool,
 }
 
-/// The version of a declaration (`s`): a hash of what `upsert` compares. jsonb as text has its
-/// keys sorted, and the body is hashed on its own, not written out as hex.
-const VERSION: &str = "md5(row(s.rule, s.tz, s.until, s.start_at, s.delay,
-    s.meta - 'traceparent' - 'tracestate', s.headers, md5(s.body))::text)";
+/// The version of a declaration (`s`): only a declaration writes `schedules`, its runs write
+/// `schedule_runs`. Nothing of the declaration can be told from it.
+const VERSION: &str = "s.xmin::text";
 
 /// Declares a schedule (docs/sql.md): a new one gets its first run, an unchanged declaration
 /// changes nothing, a changed one replaces the pending run or follows the running one.
@@ -69,11 +73,16 @@ pub async fn upsert(
         IS DISTINCT FROM (EXCLUDED.rule, EXCLUDED.tz, EXCLUDED.until, EXCLUDED.start_at,
             EXCLUDED.delay, EXCLUDED.meta - 'traceparent' - 'tracestate', EXCLUDED.headers,
             EXCLUDED.body)
-    RETURNING next_id, last_id, paused";
+    RETURNING true";
+    // after the lock of the upsert, a new snapshot: the latest state of the runs
+    const SQL_STATE: &str = "
+    INSERT INTO schedule_runs AS r (schedule_id) VALUES ($1)
+    ON CONFLICT (schedule_id) DO NOTHING";
+    const SQL_DECLARED: &str = "SELECT next_id, last_id, paused FROM schedule_runs WHERE schedule_id = $1 FOR NO KEY UPDATE";
     const SQL_LAST: &str = "
-    SELECT s.last_id AS id, s.schedule_id, j.key
-    FROM schedules AS s LEFT JOIN jobs AS j ON j.id = s.last_id
-    WHERE s.schedule_id = $1";
+    SELECT r.last_id AS id, r.schedule_id, j.key
+    FROM schedule_runs AS r LEFT JOIN jobs AS j ON j.id = r.last_id
+    WHERE r.schedule_id = $1";
 
     // every field is named here, next to the comparison of `SQL_UPSERT`
     let ScheduleCreate {
@@ -109,7 +118,7 @@ pub async fn upsert(
             Some(_) => {}
         }
     }
-    let declared = sqlx::query_as::<_, Declared>(SQL_UPSERT)
+    let changed = sqlx::query_scalar::<_, bool>(SQL_UPSERT)
         .bind(&schedule_id)
         .bind(rule.to_string())
         .bind(JobSchedule::zone_name(tz))
@@ -128,11 +137,19 @@ pub async fn upsert(
             .await
     };
     // a service declares its schedules at every start: a deploy changes nothing
-    let Some(declared) = declared else {
+    if changed.is_none() {
         let last = last_run(&mut tx).await?;
         tx.commit().await?;
         return Ok((last, Stored::EXISTING));
-    };
+    }
+    sqlx::query(SQL_STATE)
+        .bind(&schedule_id)
+        .execute(&mut *tx)
+        .await?;
+    let declared = sqlx::query_as::<_, Declared>(SQL_DECLARED)
+        .bind(&schedule_id)
+        .fetch_one(&mut *tx)
+        .await?;
     // an error rolls the declaration back
     let at = declaration
         .schedule
@@ -146,11 +163,13 @@ pub async fn upsert(
         // running, or its retry waiting: it goes on, and its result makes the next run
         if cancelled.is_none() && queued(&mut tx, next_id).await? {
             // the time of the declaration; the run keeps its own in `jobs.scheduled_at`
-            sqlx::query("UPDATE schedules SET next_at = $2::timestamptz WHERE schedule_id = $1")
-                .bind(&schedule_id)
-                .bind(at)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE schedule_runs SET next_at = $2::timestamptz WHERE schedule_id = $1",
+            )
+            .bind(&schedule_id)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
             let last = last_run(&mut tx).await?;
             tx.commit().await?;
             return Ok((last, Stored::EXISTING));
@@ -194,7 +213,7 @@ async fn set_next_at(
     at: Option<DateTime<Utc>>,
 ) -> Result<(), Error> {
     const SQL: &str =
-        "UPDATE schedules SET next_id = NULL, next_at = $2::timestamptz WHERE schedule_id = $1";
+        "UPDATE schedule_runs SET next_id = NULL, next_at = $2::timestamptz WHERE schedule_id = $1";
     sqlx::query(SQL)
         .bind(schedule_id)
         .bind(at)
@@ -218,8 +237,8 @@ async fn create_run(
         RETURNING id, key, meta->>'flow_key' AS flow_key,
             coalesce((meta->>'priority')::int, 0) AS priority
     ), b AS (
-        UPDATE schedules SET next_id = a.id, last_id = a.id, next_at = $2::timestamptz
-        FROM a WHERE schedules.schedule_id = $1
+        UPDATE schedule_runs SET next_id = a.id, last_id = a.id, next_at = $2::timestamptz
+        FROM a WHERE schedule_runs.schedule_id = $1
     ), hist AS (
         INSERT INTO history(id, attempt, kind, instance_id) SELECT id, 0, 'scheduled', $3 FROM a
     ), sc AS (
@@ -296,11 +315,12 @@ pub async fn advance(
     instance_id: &str,
 ) -> Result<Option<i64>, Error> {
     // locked even when paused: a resume in flight is waited for, not missed. NO KEY: a run now
-    // does not wait for this lock
-    const SQL: &str = "
-    SELECT schedule_id, rule, tz, until, next_id, next_at, last_id, paused FROM schedules
-    WHERE schedule_id = $1 AND next_id = $2 FOR NO KEY UPDATE";
-    let Some(row) = sqlx::query_as::<_, ScheduleRow>(SQL)
+    // does not wait for this lock. Both rows, the schedule first: a lock waited for rechecks the
+    // latest runs
+    let sql = format!(
+        "SELECT {ROW} FROM {FROM} WHERE s.schedule_id = $1 AND r.next_id = $2 FOR NO KEY UPDATE"
+    );
+    let Some(row) = sqlx::query_as::<_, ScheduleRow>(sqlx::AssertSqlSafe(sql))
         .bind(schedule_id)
         .bind(job_id)
         .fetch_optional(&mut **tx)
@@ -343,9 +363,13 @@ pub async fn pause(
     schedule_id: &str,
     instance_id: &str,
 ) -> Result<bool, Error> {
-    const SQL: &str = "UPDATE schedules SET paused = true WHERE schedule_id = $1 RETURNING next_id";
+    let sql = format!(
+        "WITH l AS (SELECT s.schedule_id FROM {FROM} WHERE s.schedule_id = $1 FOR NO KEY UPDATE)
+        UPDATE schedule_runs AS r SET paused = true FROM l WHERE r.schedule_id = l.schedule_id
+        RETURNING r.next_id"
+    );
     let mut tx = pool.begin().await?;
-    let Some(next_id) = sqlx::query_scalar::<_, Option<i64>>(SQL)
+    let Some(next_id) = sqlx::query_scalar::<_, Option<i64>>(sqlx::AssertSqlSafe(sql))
         .bind(schedule_id)
         .fetch_optional(&mut *tx)
         .await?
@@ -370,15 +394,18 @@ pub async fn resume(
     instance_id: &str,
 ) -> Result<bool, Error> {
     // its lock serializes a resume with the declarations and the completions of its runs
-    const SQL: &str = "
-    UPDATE schedules SET paused = false WHERE schedule_id = $1
-    RETURNING schedule_id, rule, tz, until, next_id, next_at, last_id, paused";
+    let sql_resume = format!(
+        "WITH l AS (SELECT s.schedule_id FROM {FROM} WHERE s.schedule_id = $1 FOR NO KEY UPDATE)
+        UPDATE schedule_runs AS r SET paused = false FROM l WHERE r.schedule_id = l.schedule_id
+"
+    );
     let mut tx = pool.begin().await?;
-    let Some(row) = sqlx::query_as::<_, ScheduleRow>(SQL)
+    sqlx::query(sqlx::AssertSqlSafe(sql_resume))
         .bind(schedule_id)
-        .fetch_optional(&mut *tx)
-        .await?
-    else {
+        .execute(&mut *tx)
+        .await?;
+    // after the lock, a new snapshot: the latest state
+    let Some(row) = get_by_id(&mut *tx, schedule_id).await? else {
         return Ok(false);
     };
     // the rule is written after it parsed: one that does not now is the server's, not the request's
@@ -426,15 +453,16 @@ pub struct ScheduleView {
 
 /// The query of [`ScheduleView`], without `WHERE`.
 const VIEW: &str = "
-    SELECT s.schedule_id, s.rule, s.tz, s.until, s.next_id,
-        s.next_at, s.paused, s.meta,
+    SELECT s.schedule_id, s.rule, s.tz, s.until, r.next_id,
+        r.next_at, r.paused, s.meta,
         (sc.id IS NOT NULL OR e.id IS NOT NULL OR wt.id IS NOT NULL OR c.id IS NOT NULL) AS pending,
         lp.id AS run_id, lp.status AS run_status, lp.at AS run_at
     FROM schedules AS s
-    LEFT JOIN scheduled AS sc ON sc.id = s.next_id
-    LEFT JOIN enqueued AS e ON e.id = s.next_id
-    LEFT JOIN waiting AS wt ON wt.id = s.next_id
-    LEFT JOIN claimed AS c ON c.id = s.next_id
+    INNER JOIN schedule_runs AS r ON r.schedule_id = s.schedule_id
+    LEFT JOIN scheduled AS sc ON sc.id = r.next_id
+    LEFT JOIN enqueued AS e ON e.id = r.next_id
+    LEFT JOIN waiting AS wt ON wt.id = r.next_id
+    LEFT JOIN claimed AS c ON c.id = r.next_id
     LEFT JOIN LATERAL (
         SELECT p.id, p.status, p.at
         FROM jobs AS j2 INNER JOIN processed AS p ON p.id = j2.id
@@ -489,8 +517,8 @@ pub async fn delete(pool: &Pool<Postgres>, schedule_id: &str) -> Result<u64, Err
     // the job goes only by the run removed here: one promoted meanwhile stays (docs/sql.md)
     const SQL_NEXT: &str = "
     WITH n AS (
-        DELETE FROM scheduled AS sc USING schedules AS s
-        WHERE s.schedule_id = $1 AND sc.id = s.next_id
+        DELETE FROM scheduled AS sc USING schedule_runs AS r
+        WHERE r.schedule_id = $1 AND sc.id = r.next_id
         RETURNING sc.id
     )
     DELETE FROM jobs WHERE id IN (SELECT id FROM n)";
