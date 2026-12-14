@@ -36,8 +36,9 @@ pub async fn purge_processed(
 pub async fn purge_schedules(conn: &mut PgConnection) -> Result<u64, Error> {
     // a run now does not change the row, so one DELETE would miss its job (docs/sql.md)
     const SQL_LOCK: &str = "
-    SELECT s.schedule_id FROM schedules AS s
-    WHERE NOT s.paused AND s.next_at IS NULL
+    SELECT s.schedule_id
+    FROM schedules AS s INNER JOIN schedule_runs AS r ON r.schedule_id = s.schedule_id
+    WHERE NOT r.paused AND r.next_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM jobs AS j WHERE j.schedule_id = s.schedule_id)
     FOR UPDATE SKIP LOCKED";
     const SQL: &str = "

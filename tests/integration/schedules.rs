@@ -83,7 +83,7 @@ impl Api {
 
     async fn row(&self, schedule_id: &str) -> Row {
         sqlx::query_as(
-            "SELECT next_id, next_at, last_id, paused FROM schedules WHERE schedule_id = $1",
+            "SELECT next_id, next_at, last_id, paused FROM schedule_runs WHERE schedule_id = $1",
         )
         .bind(schedule_id)
         .fetch_one(&self.pool)
@@ -121,7 +121,7 @@ impl Api {
     async fn start(&self, schedule_id: &str) -> Vec<JobWithAttempt> {
         sqlx::query(
             "UPDATE scheduled SET at = to_timestamp(1)
-            WHERE id = (SELECT next_id FROM schedules WHERE schedule_id = $1)",
+            WHERE id = (SELECT next_id FROM schedule_runs WHERE schedule_id = $1)",
         )
         .bind(schedule_id)
         .execute(&self.pool)
@@ -858,8 +858,9 @@ async fn a_pause_longer_than_the_retention_keeps_the_schedule_and_resume_makes_a
 async fn retention_deletes_only_a_schedule_that_has_ended_unpaused_without_jobs(
     pool: PgPool,
 ) -> anyhow::Result<()> {
-    let insert = "INSERT INTO schedules(schedule_id, rule, meta, next_id, next_at, paused)
-        VALUES ($1, '60', '{\"sink\": \"noop\"}', $2, $3, $4)";
+    let insert = "WITH s AS (INSERT INTO schedules(schedule_id, rule, meta)
+            VALUES ($1, '60', '{\"sink\": \"noop\"}'))
+        INSERT INTO schedule_runs(schedule_id, next_id, next_at, paused) VALUES ($1, $2, $3, $4)";
     let later = Utc::now() + Duration::hours(1);
     for (id, next_id, next_at, paused) in [
         ("ended", None, None, false),
@@ -878,7 +879,8 @@ async fn retention_deletes_only_a_schedule_that_has_ended_unpaused_without_jobs(
     }
     // a finished schedule with a job left
     sqlx::query(
-        "INSERT INTO schedules(schedule_id, rule, meta) VALUES ('ended-with-job', '60', '{}')",
+        "WITH s AS (INSERT INTO schedules(schedule_id, rule, meta) VALUES ('ended-with-job', '60', '{}'))
+        INSERT INTO schedule_runs(schedule_id) VALUES ('ended-with-job')",
     )
     .execute(&pool)
     .await?;
@@ -908,12 +910,18 @@ async fn retention_deletes_only_a_schedule_that_has_ended_unpaused_without_jobs(
 async fn retention_leaves_a_schedule_that_a_declaration_in_flight_gives_a_time(
     pool: PgPool,
 ) -> anyhow::Result<()> {
-    sqlx::query("INSERT INTO schedules(schedule_id, rule, meta) VALUES ('s', '60', '{}')")
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "WITH s AS (INSERT INTO schedules(schedule_id, rule, meta) VALUES ('s', '60', '{}'))
+        INSERT INTO schedule_runs(schedule_id) VALUES ('s')",
+    )
+    .execute(&pool)
+    .await?;
     // a declaration that has the row, and has not committed
     let mut declaration = pool.begin().await?;
-    sqlx::query("UPDATE schedules SET next_at = now() + interval '1 hour'")
+    sqlx::query("SELECT 1 FROM schedules WHERE schedule_id = 's' FOR NO KEY UPDATE")
+        .execute(&mut *declaration)
+        .await?;
+    sqlx::query("UPDATE schedule_runs SET next_at = now() + interval '1 hour'")
         .execute(&mut *declaration)
         .await?;
     let purging = tokio::spawn({
@@ -942,8 +950,9 @@ async fn a_schedule_paused_past_its_until_ends_on_resume_and_retention_deletes_i
     api.declare("s", &interval("")).await;
     api.post("schedules/s/pause").await;
     // the time passes: its slot and its end are behind
-    sqlx::query(
-        "UPDATE schedules SET next_at = now() - interval '2 hours', until = now() - interval '1 hour'",
+    sqlx::raw_sql(
+        "UPDATE schedule_runs SET next_at = now() - interval '2 hours';
+        UPDATE schedules SET until = now() - interval '1 hour'",
     )
     .execute(&pool)
     .await?;
@@ -1134,7 +1143,7 @@ async fn the_migration_copies_the_declaration_and_ends_a_schedule_whose_last_run
     );
     for kind in others {
         let next_id: Option<i64> =
-            sqlx::query_scalar("SELECT next_id FROM schedules WHERE schedule_id = $1")
+            sqlx::query_scalar("SELECT next_id FROM schedule_runs WHERE schedule_id = $1")
                 .bind(kind)
                 .fetch_one(&pool)
                 .await?;
@@ -1150,8 +1159,8 @@ async fn the_migration_copies_the_declaration_and_ends_a_schedule_whose_last_run
         Option<i32>,
     );
     let declaration: Declaration = sqlx::query_as(
-        "SELECT next_id, last_id, meta, headers, body, start_at, delay FROM schedules
-        WHERE schedule_id = 'live'",
+        "SELECT r.next_id, r.last_id, meta, headers, body, start_at, delay
+        FROM schedules JOIN schedule_runs AS r USING (schedule_id) WHERE schedule_id = 'live'",
     )
     .fetch_one(&pool)
     .await?;
@@ -1164,7 +1173,7 @@ async fn the_migration_copies_the_declaration_and_ends_a_schedule_whose_last_run
 
     let state = |id: &'static str| {
         sqlx::query_as::<_, (Option<i64>, Option<DateTime<Utc>>)>(
-            "SELECT next_id, next_at FROM schedules WHERE schedule_id = $1",
+            "SELECT next_id, next_at FROM schedule_runs WHERE schedule_id = $1",
         )
         .bind(id)
         .fetch_one(&pool)
@@ -1496,7 +1505,7 @@ async fn a_run_now_waits_for_no_result_and_retention_keeps_its_schedule(
     result.rollback().await?;
 
     // a finished schedule with no jobs, and a run now not yet committed
-    sqlx::raw_sql("DELETE FROM jobs; UPDATE schedules SET next_id = NULL, next_at = NULL")
+    sqlx::raw_sql("DELETE FROM jobs; UPDATE schedule_runs SET next_id = NULL, next_at = NULL")
         .execute(&pool)
         .await?;
     let mut run_now = pool.begin().await?;
@@ -1564,7 +1573,7 @@ async fn old_schedule(pool: &PgPool, id: &str, until: &str, job: &str) -> anyhow
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
-async fn the_ui_changes_a_schedule_in_its_form_by_its_id_its_values_change_nothing_and_an_old_form_is_refused(
+async fn the_ui_changes_a_schedule_in_its_form_by_its_id_its_values_change_nothing_and_only_a_changed_declaration_refuses_an_old_form(
     pool: PgPool,
 ) -> anyhow::Result<()> {
     let api = Api::new(pool.clone()).await;
@@ -1608,6 +1617,12 @@ async fn the_ui_changes_a_schedule_in_its_form_by_its_id_its_values_change_nothi
         .expect("the schedule")
     };
     let before = declared().await;
+    // runs, a pause and a resume write the state of the runs, not the version of the declaration
+    api.post("schedules/daily/pause").await;
+    api.post("schedules/daily/resume").await;
+    sqlx::query("UPDATE schedule_runs SET next_at = next_at + interval '1 day'")
+        .execute(&pool)
+        .await?;
     let send_as = |key: &str, cron: &str| {
         let form = format!(
             "method=POST&url=http%3A%2F%2F{}%2Fecho&content_type=&body=&when=now&repeat=cron&cron={cron}&tz=Asia%2FTokyo&retry=none&key={key}&schedule_of=daily&zone=Europe%2FBerlin&version={version}&header_name=authorization&header_value=%E2%80%A2%E2%80%A2%E2%80%A2%E2%80%A2",

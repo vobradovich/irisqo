@@ -97,7 +97,7 @@ async fn flow_and_priority_reach_the_tables(pool: PgPool) -> anyhow::Result<()> 
         StatusCode::CREATED
     );
     assert_eq!(stored().await?, [(None, 3)]);
-    let (id,): (i64,) = sqlx::query_as("SELECT next_id FROM schedules")
+    let (id,): (i64,) = sqlx::query_as("SELECT next_id FROM schedule_runs")
         .fetch_one(&pool)
         .await?;
     let mut tx = pool.begin().await?;
@@ -239,7 +239,7 @@ async fn a_schedule_is_declared_with_put(pool: PgPool) -> anyhow::Result<()> {
         1
     );
     let (rule, url): (String, String) = sqlx::query_as(
-        "SELECT s.rule, j.meta->>'url' FROM schedules s JOIN jobs j ON j.id = s.next_id",
+        "SELECT s.rule, j.meta->>'url' FROM schedules s JOIN schedule_runs r USING (schedule_id) JOIN jobs j ON j.id = r.next_id",
     )
     .fetch_one(&pool)
     .await?;
@@ -259,13 +259,13 @@ async fn a_schedule_is_declared_with_put(pool: PgPool) -> anyhow::Result<()> {
     );
 
     // the pause stays under a declaration, the same or changed
-    sqlx::query("UPDATE schedules SET paused = true")
+    sqlx::query("UPDATE schedule_runs SET paused = true")
         .execute(&pool)
         .await?;
     put_schedule(&state, addr, "nightly", &job(7200, "error")).await;
     put_schedule(&state, addr, "nightly", &job(3600, "error")).await;
     assert_eq!(
-        common::count(&pool, "SELECT count(*) FROM schedules WHERE paused").await,
+        common::count(&pool, "SELECT count(*) FROM schedule_runs WHERE paused").await,
         1
     );
 
@@ -332,7 +332,7 @@ async fn a_cron_schedule_runs_in_its_time_zone(pool: PgPool) -> anyhow::Result<(
     // the hour of the next run in UTC
     let next = || async {
         sqlx::query_as::<_, (String, i32)>(
-            "SELECT tz, extract(hour FROM next_at AT TIME ZONE 'UTC')::int FROM schedules",
+            "SELECT tz, extract(hour FROM r.next_at AT TIME ZONE 'UTC')::int FROM schedules JOIN schedule_runs AS r USING (schedule_id)",
         )
         .fetch_one(&pool)
         .await
@@ -458,8 +458,12 @@ async fn a_run_that_finishes_during_a_declaration_does_not_continue_the_old_sche
     )
     .fetch_one(&pool)
     .await?;
+    // as `upsert`: the schedule first, then the state of its runs
     let mut declaration = pool.begin().await?;
-    sqlx::query("UPDATE schedules SET next_id = $1")
+    sqlx::query("SELECT 1 FROM schedules WHERE schedule_id = 'nightly' FOR NO KEY UPDATE")
+        .execute(&mut *declaration)
+        .await?;
+    sqlx::query("UPDATE schedule_runs SET next_id = $1")
         .bind(new_run)
         .execute(&mut *declaration)
         .await?;
@@ -490,7 +494,7 @@ async fn a_run_that_finishes_during_a_declaration_does_not_continue_the_old_sche
         None,
         "the old run is not the next one any more"
     );
-    let next_id: Option<i64> = sqlx::query_scalar("SELECT next_id FROM schedules")
+    let next_id: Option<i64> = sqlx::query_scalar("SELECT next_id FROM schedule_runs")
         .fetch_one(&pool)
         .await?;
     assert_eq!(next_id, Some(new_run));

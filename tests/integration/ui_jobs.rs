@@ -238,7 +238,7 @@ async fn schedule_pause_resume_and_one_chain(pool: PgPool) -> anyhow::Result<()>
         1
     );
     assert_eq!(
-        common::count(&pool, "SELECT count(*) FROM schedules WHERE paused").await,
+        common::count(&pool, "SELECT count(*) FROM schedule_runs WHERE paused").await,
         0
     );
     // resuming again does not add a run
