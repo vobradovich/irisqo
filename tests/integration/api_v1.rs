@@ -166,6 +166,30 @@ async fn json_job_with_delay_is_scheduled(pool: PgPool) -> anyhow::Result<()> {
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
+async fn a_job_stores_its_urls_in_their_canonical_form(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+
+    // a delay keeps the job from running: the hosts do not resolve
+    let json = r#"{"url":"https://Пример.РФ:443/a/../путь","delay":3600,
+                   "callback":{"url":"HTTPS://München.DE:443/./hook"}}"#;
+    let response = post_job(&state, addr, json).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let stored: (String, String) =
+        sqlx::query_as("SELECT meta->>'url', meta->'callback'->>'url' FROM jobs")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        stored,
+        (
+            "https://xn--e1afmkfd.xn--p1ai/%D0%BF%D1%83%D1%82%D1%8C".to_owned(),
+            "https://xn--mnchen-3ya.de/hook".to_owned(),
+        )
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
 async fn an_invalid_job_is_a_problem_and_is_not_stored(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state(pool.clone());
     let addr = common::spawn_app(&state).await;

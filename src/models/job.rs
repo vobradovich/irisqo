@@ -281,7 +281,13 @@ pub fn deserialize_uri_of<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Uri, D::Error> {
     let url = String::deserialize(deserializer)?;
-    Uri::try_from(url).map_err(|_| serde::de::Error::custom(format!("{field}: is not a valid URL")))
+    parse_url(&url).ok_or_else(|| serde::de::Error::custom(format!("{field}: is not a valid URL")))
+}
+
+/// A URL in its canonical form (WHATWG, as `/to/` and the UI form parse it): one target is stored
+/// and compared as one string, an IDN host as punycode.
+pub fn parse_url(url: &str) -> Option<Uri> {
+    Uri::try_from(url::Url::parse(url).ok()?.as_str()).ok()
 }
 
 /// The key of a flow: 1 to 128 characters of `a-z 0-9 . _ : -`, the first a letter or a digit.
@@ -396,6 +402,52 @@ impl JobRow {
 mod tests {
     use super::*;
     use hyper::{Method, Uri, header};
+
+    #[test]
+    fn parse_url_stores_one_canonical_form_of_a_target() {
+        let cases = [
+            (
+                "https://Pay.Example:443/a/../charge",
+                "https://pay.example/charge",
+            ),
+            ("http://example.com:80", "http://example.com/"),
+            ("https://example.com:8443/x", "https://example.com:8443/x"),
+            (
+                "https://пример.рф/путь?q=да",
+                "https://xn--e1afmkfd.xn--p1ai/%D0%BF%D1%83%D1%82%D1%8C?q=%D0%B4%D0%B0",
+            ),
+            ("https://ПРИМЕР.РФ/", "https://xn--e1afmkfd.xn--p1ai/"),
+            (
+                "https://xn--e1afmkfd.xn--p1ai/",
+                "https://xn--e1afmkfd.xn--p1ai/",
+            ),
+            ("https://münchen.de/", "https://xn--mnchen-3ya.de/"),
+            ("https://例え.テスト/", "https://xn--r8jz45g.xn--zckzah/"),
+            ("https://ｅｘａｍｐｌｅ.com/", "https://example.com/"),
+            ("https://example.com/a b", "https://example.com/a%20b"),
+            ("http://[::1]:8080/", "http://[::1]:8080/"),
+            ("http://127.0.0.1/", "http://127.0.0.1/"),
+            ("noop://x", "noop://x/"),
+        ];
+        for (input, canonical) in cases {
+            let url = parse_url(input).unwrap_or_else(|| panic!("{input} does not parse"));
+            assert_eq!(url.to_string(), canonical, "{input}");
+            assert_eq!(
+                parse_url(canonical).map(|u| u.to_string()).as_deref(),
+                Some(canonical)
+            );
+        }
+        for input in [
+            "",
+            "example.com",
+            "/path",
+            "https://",
+            "https://exa mple.com/",
+            "https://xn--a.com/",
+        ] {
+            assert!(parse_url(input).is_none(), "{input} parses");
+        }
+    }
 
     #[test]
     fn a_sink_checks_its_target() {
