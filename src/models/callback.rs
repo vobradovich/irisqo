@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     FlowKey, JobRetry, MILLISECONDS_RULE, PRIORITY_RULE, ParamError, Params,
-    job::{deserialize_method_of, deserialize_uri_of, null_as_default, parse_method},
+    job::{deserialize_method_of, deserialize_uri_of, null_as_default, parse_method, parse_url},
 };
 
 /// The format of a callback: what it sends and how.
@@ -152,7 +152,7 @@ impl JobCallback {
         }
         let mut p = Params::new(params, "callback.");
         let url = if p.raw("url").is_some_and(|url| !url.is_empty()) {
-            p.parse("url", "is not a valid URL", |v| Uri::try_from(v).ok())
+            p.parse("url", "is not a valid URL", parse_url)
         } else {
             p.error(
                 "url",

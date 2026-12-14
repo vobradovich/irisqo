@@ -363,7 +363,7 @@ async fn only_a_cancel_by_a_user_makes_a_callback(pool: PgPool) -> anyhow::Resul
 
     let id = job_id(&state, addr, &target(addr, "_delay=600")).await;
     sqlx::query(
-        r#"UPDATE jobs SET meta = jsonb_set(meta, '{callback,url}', '"http://h/a b"') WHERE id = $1"#,
+        r#"UPDATE jobs SET meta = jsonb_set(meta, '{callback,url}', '"http://h a/"') WHERE id = $1"#,
     )
     .bind(id)
     .execute(&pool)

@@ -35,7 +35,7 @@ An optional field set to `null` is the same as one left out, in `retry` and `cal
 
 | Field | Type | Default | Rules |
 |-------|------|---------|-------|
-| `url` | string | — | Required. `http://` or `https://` is the `http` sink; `noop://…` is the `noop` sink (completes at once, does nothing). |
+| `url` | string | — | Required. `http://` or `https://` is the `http` sink; `noop://…` is the `noop` sink (completes at once, does nothing). Stored in its canonical form (WHATWG URL): lowercase host, an IDN host as punycode, no default port, `.` and `..` resolved, the rest percent-encoded. `enqueue_v1` stores it as given. |
 | `method` | string | `POST` | HTTP method, any case (`post` is `POST`). `http` sink only. |
 | `headers` | object of strings | — | Headers for the target. Names that differ only by case are refused. |
 | `body` | any JSON | — | A string is sent as it is, any other value as JSON text (`content-type` defaults to JSON). |

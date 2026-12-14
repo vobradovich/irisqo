@@ -19,6 +19,7 @@ pub use job::Stored;
 pub use job::deserialize_method_of;
 pub use job::deserialize_uri_of;
 pub use job::parse_method;
+pub use job::parse_url;
 pub use jobretry::JobRetry;
 pub use options::{
     CLAIM_LEASE, ConfigError, DB_DEADLINE, DbOptions, HEARTBEAT_INTERVAL, INSTANCE_EXPIRE,
