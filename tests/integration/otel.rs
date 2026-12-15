@@ -230,6 +230,10 @@ async fn schedule_runs_start_linked_traces(pool: PgPool) -> anyhow::Result<()> {
         linked[1].span_context.trace_id()
     );
     assert!(spans_of(&trace_id).iter().all(|s| s.name != "job.run"));
+    // a run claimed after the time of its rule records how late
+    telemetry().meter_provider.force_flush()?;
+    let metrics = telemetry().metrics.get_finished_metrics()?;
+    assert!(!points(&metrics, "irisqo.schedule.lateness").is_empty());
     Ok(())
 }
 

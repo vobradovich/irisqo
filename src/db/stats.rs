@@ -1,5 +1,12 @@
-use crate::models::Error;
-use sqlx::PgExecutor;
+use std::{
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
+
+use chrono::{DateTime, Utc};
+use sqlx::{Acquire, PgConnection, PgExecutor, PgPool, types::Json};
+
+use crate::models::{Error, JobMeta};
 
 /// The whole queue (all instances).
 #[derive(Debug, Clone, Copy, sqlx::FromRow)]
@@ -32,4 +39,349 @@ pub async fn queue_stats(db: impl PgExecutor<'_>) -> Result<QueueStats, Error> {
     FROM (SELECT count(*) AS enqueued, min(at) AS due FROM enqueued) AS e";
     let stats = sqlx::query_as::<_, QueueStats>(SQL).fetch_one(db).await?;
     Ok(stats)
+}
+
+/// The width of a bucket of `stats` and `stats_top` closed now; a row of `stats` keeps its own.
+pub const BUCKET: Duration = Duration::from_secs(60);
+/// A bucket is closed this long after its end: a result commits after `processed.at`, the start
+/// of its transaction; a later one is not counted.
+pub const MARGIN: Duration = Duration::from_secs(30);
+/// How long `stats` keeps a bucket.
+pub const STATS_KEPT: Duration = Duration::from_secs(30 * 86_400);
+/// How long `stats_top` keeps a bucket: the tops are of 24 hours at most.
+pub const TOP_KEPT: chrono::Duration = chrono::Duration::days(1);
+/// Jobs of a bucket kept in `stats_top`, by duration and by attempts each.
+const TOP: i32 = 20;
+
+/// The columns of `stats` from the finished jobs: the close and the live tail count the same.
+macro_rules! finished {
+    () => {
+        "count(*) FILTER (WHERE status = 'completed') AS completed,
+        count(*) FILTER (WHERE status = 'failed') AS failed,
+        count(*) FILTER (WHERE status = 'cancelled') AS cancelled,
+        coalesce(sum(extract(epoch FROM at - started_at)), 0)::float8 AS dur_sum,
+        count(started_at) AS dur_count,
+        coalesce(max(extract(epoch FROM at - started_at)), 0)::float8 AS dur_max"
+    };
+}
+
+/// The columns of `stats` from `history`.
+macro_rules! moved {
+    () => {
+        "count(*) FILTER (WHERE kind = 'retried') AS retried,
+        count(*) FILTER (WHERE kind = 'released') AS released"
+    };
+}
+
+/// The end of the last closed bucket; none yet: the last one due, the past before is not counted.
+macro_rules! closed_end {
+    () => {
+        "coalesce((SELECT bucket + span FROM stats ORDER BY bucket DESC LIMIT 1),
+            date_bin($1, now() - $2 - $1, TIMESTAMPTZ '2000-01-01'))"
+    };
+}
+
+const CLOSE_SQL: &str = concat!(
+    "
+    WITH r AS MATERIALIZED (
+        SELECT id, attempt, status, at, started_at, extract(epoch FROM at - started_at)::float8 AS duration
+        FROM processed
+        WHERE status IN ('completed', 'failed', 'cancelled') AND at >= $1 AND at < $1 + $2
+    ), f AS (
+        SELECT ",
+    finished!(),
+    " FROM r
+    ), h AS (
+        SELECT ",
+    moved!(),
+    " FROM history WHERE kind IN ('retried', 'released') AND at >= $1 AND at < $1 + $2
+    ), q AS (
+        INSERT INTO stats (bucket, span, completed, failed, cancelled, retried, released, dur_sum, dur_count, dur_max)
+        SELECT $1, $2, f.completed, f.failed, f.cancelled, h.retried, h.released, f.dur_sum, f.dur_count, f.dur_max
+        FROM f, h
+        ON CONFLICT DO NOTHING
+    )
+    -- two top-N sorts (a heap of $3 rows each), not two sorts of the whole bucket
+    INSERT INTO stats_top (bucket, id, duration, attempt, status)
+    SELECT $1, id, duration, attempt, status FROM (
+        (SELECT id, duration, attempt, status FROM r WHERE duration IS NOT NULL ORDER BY duration DESC, id LIMIT $3)
+        UNION
+        (SELECT id, duration, attempt, status FROM r WHERE duration IS NOT NULL ORDER BY attempt DESC, id LIMIT $3)
+    ) AS top
+    ON CONFLICT DO NOTHING"
+);
+
+/// Closes the next bucket of `stats` and `stats_top` if it ended more than [`MARGIN`] ago: one a
+/// tick, so a catch-up after a pause costs a tick what a bucket costs. One instance at a time, the
+/// others skip. Returns the bucket closed.
+pub async fn close_bucket(conn: &mut PgConnection) -> Result<Option<DateTime<Utc>>, Error> {
+    const SQL_NEXT: &str = concat!(
+        "SELECT f FROM (SELECT ",
+        closed_end!(),
+        " AS f) AS n WHERE f + $1 <= now() - $2"
+    );
+    const SQL_PURGE: &str = "
+    WITH s AS (DELETE FROM stats WHERE bucket < now() - $1)
+    DELETE FROM stats_top WHERE bucket < now() - $2";
+    let mut tx = conn.begin().await?;
+    let locked: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended(current_schema() || '#stats', 0))",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !locked {
+        return Ok(None);
+    }
+    let bucket: Option<DateTime<Utc>> = sqlx::query_scalar(SQL_NEXT)
+        .bind(BUCKET)
+        .bind(MARGIN)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(bucket) = bucket else {
+        return Ok(None);
+    };
+    sqlx::query(CLOSE_SQL)
+        .bind(bucket)
+        .bind(BUCKET)
+        .bind(TOP)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(SQL_PURGE)
+        .bind(STATS_KEPT)
+        .bind(TOP_KEPT)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(bucket))
+}
+
+/// The closed buckets of the whole queue summed by a slot of a chart.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SlotRow {
+    pub slot: DateTime<Utc>,
+    pub completed: i64,
+    pub failed: i64,
+    pub cancelled: i64,
+    pub retried: i64,
+    pub released: i64,
+    pub dur_sum: f64,
+    pub dur_count: i64,
+    pub dur_max: f64,
+}
+
+const SLOTS_SQL: &str = "
+    SELECT date_bin($2, bucket, $1) AS slot, sum(completed)::bigint AS completed,
+        sum(failed)::bigint AS failed, sum(cancelled)::bigint AS cancelled,
+        sum(retried)::bigint AS retried, sum(released)::bigint AS released,
+        sum(dur_sum)::float8 AS dur_sum, sum(dur_count)::bigint AS dur_count,
+        max(dur_max)::float8 AS dur_max
+    FROM stats
+    WHERE bucket >= $1 AND bucket < $3
+    GROUP BY 1 ORDER BY 1";
+
+/// The slots of `step` from `since` to `until`, summed in the database: a month is 30 rows, not
+/// the 43 200 buckets of its minutes. A slot without a closed bucket is not returned.
+pub async fn slots(
+    db: impl PgExecutor<'_>,
+    since: DateTime<Utc>,
+    step: chrono::Duration,
+    until: DateTime<Utc>,
+) -> Result<Vec<SlotRow>, Error> {
+    let step = step
+        .to_std()
+        .map_err(|_| Error::invalid("step", "is negative"))?;
+    Ok(sqlx::query_as(SLOTS_SQL)
+        .bind(since)
+        .bind(step)
+        .bind(until)
+        .fetch_all(db)
+        .await?)
+}
+
+/// The minutes not closed yet, counted on request: from the end of the last closed bucket.
+#[derive(Debug, Clone)]
+pub struct Tail {
+    /// Where the closed buckets end; the closed ones from here on are in `rows`.
+    pub since: DateTime<Utc>,
+    /// By minute.
+    pub rows: Vec<SlotRow>,
+}
+
+/// The tail reads at most this far back: a scheduler stopped for a day leaves a gap, not a day to
+/// count on every refresh.
+const TAIL_MAX: Duration = Duration::from_secs(5 * 60);
+
+// where the closed buckets end, at most `TAIL_MAX` back
+const TAIL_SINCE_SQL: &str = concat!(
+    "SELECT greatest(",
+    closed_end!(),
+    ", date_bin($1, now() - $3, TIMESTAMPTZ '2000-01-01'))"
+);
+
+const TAIL_SQL: &str = concat!(
+    "
+    WITH p AS (
+        SELECT date_bin($1, at, TIMESTAMPTZ '2000-01-01') AS slot, ",
+    finished!(),
+    "
+        FROM processed
+        WHERE status IN ('completed', 'failed', 'cancelled') AND at >= $2
+        GROUP BY 1
+    ), h AS (
+        SELECT date_bin($1, at, TIMESTAMPTZ '2000-01-01') AS slot, ",
+    moved!(),
+    "
+        FROM history
+        WHERE kind IN ('retried', 'released') AND at >= $2
+        GROUP BY 1
+    )
+    SELECT slot, coalesce(p.completed, 0) AS completed, coalesce(p.failed, 0) AS failed,
+        coalesce(p.cancelled, 0) AS cancelled, coalesce(h.retried, 0) AS retried,
+        coalesce(h.released, 0) AS released, coalesce(p.dur_sum, 0) AS dur_sum,
+        coalesce(p.dur_count, 0) AS dur_count, coalesce(p.dur_max, 0) AS dur_max
+    FROM p FULL JOIN h USING (slot)
+    ORDER BY slot"
+);
+
+async fn tail(db: &PgPool) -> Result<Tail, Error> {
+    let mut tx = db.begin().await?;
+    // compiling the plan costs more than running it: 70 ms against 25 at 1000 jobs a second;
+    // a deadline: the requests of the page wait for this one under the lock of the cache
+    sqlx::query(
+        "SELECT set_config('jit', 'off', true), set_config('statement_timeout', '5s', true)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let since: DateTime<Utc> = sqlx::query_scalar(TAIL_SINCE_SQL)
+        .bind(BUCKET)
+        .bind(MARGIN)
+        .bind(TAIL_MAX)
+        .fetch_one(&mut *tx)
+        .await?;
+    let rows = sqlx::query_as(TAIL_SQL)
+        .bind(BUCKET)
+        .bind(since)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Tail { since, rows })
+}
+
+/// How long a counted tail is served again: a page refreshed by many at once costs one count a
+/// second.
+const TAIL_FRESH: Duration = Duration::from_secs(1);
+
+/// The tail of this process, counted at most once a [`TAIL_FRESH`]; the requests that come
+/// while it is counted wait for that count, not run their own.
+#[derive(Debug, Default)]
+pub struct TailCache(tokio::sync::Mutex<Option<(Instant, Tail)>>);
+
+impl TailCache {
+    pub async fn get(&self, db: &PgPool) -> Result<Tail, Error> {
+        let mut cached = self.0.lock().await;
+        if let Some((at, tail)) = cached.as_ref()
+            && at.elapsed() < TAIL_FRESH
+        {
+            return Ok(tail.clone());
+        }
+        let tail = tail(db).await?;
+        *cached = Some((Instant::now(), tail.clone()));
+        Ok(tail)
+    }
+}
+
+/// A job run again is in the buckets of each run: its best run only, then the first 20; only
+/// those 20 are joined with their job.
+fn top_sql(by: TopBy) -> String {
+    let column = by.column();
+    format!(
+        "
+    SELECT t.id, t.duration, t.attempt, t.status, j.meta
+    FROM (
+        SELECT id, duration, attempt, status FROM (
+            SELECT DISTINCT ON (id) id, duration, attempt, status FROM stats_top
+            WHERE bucket >= $1 AND bucket < $2 ORDER BY id, {column} DESC
+        ) AS best
+        ORDER BY {column} DESC, id LIMIT 20
+    ) AS t
+    LEFT JOIN jobs AS j ON j.id = t.id
+    ORDER BY t.{column} DESC, t.id"
+    )
+}
+
+static TOP_BY_DURATION: LazyLock<String> = LazyLock::new(|| top_sql(TopBy::Duration));
+static TOP_BY_ATTEMPT: LazyLock<String> = LazyLock::new(|| top_sql(TopBy::Attempt));
+
+/// What a top of jobs is ranked by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopBy {
+    Duration,
+    Attempt,
+}
+
+impl TopBy {
+    /// Its column of `stats_top`: a fixed name, never a value from a request, in the SQL text.
+    const fn column(self) -> &'static str {
+        match self {
+            TopBy::Duration => "duration",
+            TopBy::Attempt => "attempt",
+        }
+    }
+}
+
+/// A job of a top, with the status of its run; `meta` is gone once the retention deleted the job.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct TopJob {
+    pub id: i64,
+    pub duration: f64,
+    pub attempt: i32,
+    pub status: String,
+    pub meta: Option<Json<JobMeta>>,
+}
+
+/// The 20 jobs of the closed buckets in `[since, until)` that ran longest or most often, each
+/// once: exact, the first 20 of a period are among the first 20 of their buckets.
+pub async fn top_jobs(
+    db: impl PgExecutor<'_>,
+    since: DateTime<Utc>,
+    until: DateTime<Utc>,
+    by: TopBy,
+) -> Result<Vec<TopJob>, Error> {
+    let sql = match by {
+        TopBy::Duration => TOP_BY_DURATION.as_str(),
+        TopBy::Attempt => TOP_BY_ATTEMPT.as_str(),
+    };
+    Ok(sqlx::query_as(sql)
+        .bind(since)
+        .bind(until)
+        .fetch_all(db)
+        .await?)
+}
+
+/// A schedule whose last run failed.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct FailedSchedule {
+    pub schedule_id: String,
+    pub id: i64,
+    pub at: DateTime<Utc>,
+}
+
+/// The active schedules whose last finished run failed, the latest first: a paused one may keep an
+/// old failure longer than its later success. Each reads its last 10 runs by `ix_jobs_schedule_runs`.
+pub async fn failed_schedules(db: impl PgExecutor<'_>) -> Result<Vec<FailedSchedule>, Error> {
+    const SQL: &str = "
+    SELECT s.schedule_id, l.id, l.at
+    FROM schedule_runs AS s
+    CROSS JOIN LATERAL (
+        SELECT p.id, p.at, p.status
+        FROM (
+            SELECT j.id FROM jobs AS j WHERE j.schedule_id = s.schedule_id ORDER BY j.id DESC LIMIT 10
+        ) AS r
+        INNER JOIN processed AS p ON p.id = r.id
+        WHERE p.status <> 'cancelled'
+        ORDER BY r.id DESC LIMIT 1
+    ) AS l
+    WHERE l.status = 'failed' AND NOT s.paused AND s.next_at IS NOT NULL
+    ORDER BY l.at DESC, s.schedule_id LIMIT 50";
+    Ok(sqlx::query_as(SQL).fetch_all(db).await?)
 }

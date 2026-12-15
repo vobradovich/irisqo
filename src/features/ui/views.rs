@@ -48,6 +48,17 @@ pub fn relative(delta_secs: i64) -> String {
     }
 }
 
+/// A duration short enough for a list: `340 ms`, `4.2 s`, `12 min`, `3.5 h`.
+pub fn elapsed(secs: f64) -> String {
+    match secs {
+        s if s < 1.0 => format!("{:.0} ms", s * 1000.0),
+        s if s < 10.0 => format!("{s:.1} s"),
+        s if s < 60.0 => format!("{s:.0} s"),
+        s if s < 3600.0 => format!("{:.0} min", s / 60.0),
+        s => format!("{:.1} h", s / 3600.0),
+    }
+}
+
 pub fn utc(at: DateTime<Utc>) -> String {
     at.format("%Y-%m-%d %H:%M:%S UTC").to_string()
 }
@@ -109,6 +120,8 @@ pub struct JobRowView {
     /// `in 4 min`, `waiting 3 s`, `started 2 s ago`...
     pub due: String,
     pub due_title: String,
+    /// How long the attempt that finished ran.
+    pub took: Option<String>,
     pub instance_id: Option<String>,
     pub key: Option<String>,
     pub schedule_id: Option<String>,
@@ -162,6 +175,10 @@ impl JobRowView {
             attempt,
             due,
             due_title,
+            took: job
+                .processed_at
+                .zip(job.started_at)
+                .map(|(end, start)| elapsed((end - start).as_seconds_f64().max(0.0))),
             instance_id: job.instance_id.clone(),
             key: job.key.clone(),
             schedule_id: job.schedule_id.clone(),
@@ -488,6 +505,15 @@ pub mod filters {
 }
 
 #[test]
+fn elapsed_reads_in_the_unit_of_its_size() {
+    assert_eq!(elapsed(0.34), "340 ms");
+    assert_eq!(elapsed(4.24), "4.2 s");
+    assert_eq!(elapsed(42.0), "42 s");
+    assert_eq!(elapsed(720.0), "12 min");
+    assert_eq!(elapsed(12_600.0), "3.5 h");
+}
+
+#[test]
 fn relative_times() {
     assert_eq!(relative(0), "now");
     assert_eq!(relative(42), "in 42 s");
@@ -527,6 +553,7 @@ fn a_waiting_job_reads_how_long_it_waits() {
             claimed_at: None,
             instance_id: None,
             processed_at: None,
+            started_at: None,
             rule_at: None,
         };
         JobRowView::new(&job, now).due

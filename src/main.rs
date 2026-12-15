@@ -7,7 +7,7 @@ use irisqo::{
     cli::Command,
     db::{self, setup},
     handlers::openapi,
-    models::{DbOptions, Options, Role},
+    models::{DbOptions, Options, Role, new_instance_id},
     otel::{self, Telemetry},
     services,
 };
@@ -35,7 +35,7 @@ async fn main() {
                 .expect("the description is JSON")
         ),
         Command::MigrationsRun { options, recreate } => {
-            let telemetry = Telemetry::init(options.environment);
+            let telemetry = Telemetry::init(options.environment, None);
             migrate(&options.db, recreate).await;
             telemetry.shutdown();
         }
@@ -56,9 +56,10 @@ async fn migrate(db: &DbOptions, recreate: bool) {
 }
 
 async fn serve(options: Options) {
-    let telemetry = Telemetry::init(options.environment);
+    let instance_id = new_instance_id();
+    let telemetry = Telemetry::init(options.environment, Some(&instance_id));
 
-    let state = AppState::new(options).await;
+    let state = AppState::new_as(options, instance_id).await;
     let roles = state.options.effective_roles();
     tracing::info!(instance_id = %state.instance_id, environment = %state.options.environment, %roles, "starting");
     if roles.serves_clients()

@@ -1122,6 +1122,10 @@ async fn the_migration_copies_the_declaration_and_ends_a_schedule_whose_last_run
         .await?;
 
     sqlx::raw_sql(latest.sql.as_str()).execute(&pool).await?;
+    // the later migrations, for the code that runs the jobs below
+    for later in MIGRATOR.migrations.iter().filter(|m| m.version > 3) {
+        sqlx::raw_sql(later.sql.as_str()).execute(&pool).await?;
+    }
 
     let ids: Vec<String> = sqlx::query_scalar("SELECT schedule_id FROM schedules ORDER BY 1")
         .fetch_all(&pool)

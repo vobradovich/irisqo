@@ -341,7 +341,7 @@ behind a proxy). A page of another site cannot make a user's browser post to it 
 </table>
 
 - **Jobs** (the screenshot at the top): the queue stats and the jobs by state (scheduled, retrying, waiting, enqueued,
-  processing, completed, failed, cancelled), searchable by id, key or URL; a row opens its history in place.
+  processing, completed, failed, cancelled), searchable by id, key or URL; a finished job shows the duration of its last attempt; a row opens its history in place.
   The Live badge in the header refreshes the lists every 2 s (5 s on Instances) and pauses them.
 - **Job**: the request, the result, the history, the time of its schedule's rule; retry, clone, cancel, delete; copy buttons for the key,
   flow, trace and bodies. With `--trace-url` (e.g. `http://localhost:5080/web/traces?trace_id={trace_id}`)
@@ -349,6 +349,11 @@ behind a proxy). A page of another site cannot make a user's browser post to it 
 - **New job**: the form; its preview is the same request with the API.
 - **Schedules**: rule, state, next and last run; pause, resume, run now, edit, delete. The page of a schedule: its declaration (request, headers, body, retry, flow) and its runs, newest first, each with the time of its rule or "run now".
 - **Flows**: declared flows with their limits, waiting and running jobs; create, edit, pause, delete.
+- **Stats**: the finished jobs over an hour by the minute, 6 hours by 5 minutes, 24 hours by the hour, 7 days by 6 hours,
+  30 days by the day (a bar opens its period), retried and released jobs, the average and longest duration; for 24
+  hours at most the slowest jobs and those with the most attempts; the schedules whose last run failed. From 1-minute
+  buckets closed 30 seconds after their end, the latest minutes counted live (once a second at most) ([docs/sql.md](docs/sql.md#stats)); a `--retention` of a few minutes or less
+  deletes jobs before their minute is counted.
 - **Instances**: the irisqo processes on this queue: roles, state, last heartbeat, start, the jobs
   each holds and its results of the last 24 hours.
 - **Settings**: the options of this instance, read-only; secrets are never shown.
@@ -411,7 +416,7 @@ parts can be scaled apart:
 | `api` | `/to/*` and `/api/v1/*`: queues the jobs and manages them (`/echo` and `/error` in development) |
 | `ui` | the pages under `/ui`; they read the database themselves, so `ui` needs no `api` |
 | `worker` | runs the jobs: calls the targets, writes the results, retries, sends the callbacks |
-| `scheduler` | moves due delayed jobs to the queue, promotes waiting jobs of flows with a free place, releases stuck locks and the jobs of dead instances, records the queue metrics (`irisqo.queue.*`) |
+| `scheduler` | moves due delayed jobs to the queue, promotes waiting jobs of flows with a free place, releases stuck locks and the jobs of dead instances, records the queue metrics (`irisqo.queue.*`), closes the buckets of the statistics |
 | `retention` | deletes the jobs older than `--retention` (`--retention-failed` for the failed ones), for up to 30 s a minute; with every period `0` it does not run |
 
 Every process, whatever its roles, serves `/live`, `/ready` and `/metrics` on `--port` and registers
@@ -441,7 +446,8 @@ does not work there. `irisqo migrations sql` prints them as one script for Flywa
 (`--no-create-schema`), the poolers that work and their settings, `--recreate` for development, and the errors.
 
 ### Telemetry
-Traces, metrics and logs go out over OTLP (HTTP/protobuf), configured by the standard env vars:
+Traces, metrics and logs go out over OTLP (HTTP/protobuf), configured by the standard env vars. Their resource
+has `service.name`, `deployment.environment.name` and `service.instance.id`, the instance id (`host:ulid`).
 
 | Env var | |
 |---|---|
@@ -477,6 +483,7 @@ Jobs continue the trace of the request that created them (W3C `traceparent`/`tra
 | `irisqo.jobs.created` | counter | `job.type` (`immediate`, `delayed`, `scheduled`): jobs created by requests, not the ones that create none |
 | `irisqo.job.attempt.duration` | histogram, s | `job.outcome` (`completed`, `failed`, `retry`) |
 | `irisqo.job.queue.duration` | histogram, s | `job.flow` (`none`, `declared`, `undeclared`): from due (a job of a flow: promoted) to claimed |
+| `irisqo.schedule.lateness` | histogram, s | how late the first attempt of a schedule run is claimed after the time of its rule (a run now has none) |
 | `irisqo.jobs.in_flight` | up-down counter | attempts running on the instance |
 | `irisqo.queue.depth` | gauge | `state` (`scheduled`, `waiting`, `enqueued`, `processing`), the whole queue, every 15 s |
 | `irisqo.queue.lag` | gauge, s | how long the oldest job ready for a worker has waited (`waiting` is no lag) |

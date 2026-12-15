@@ -213,6 +213,8 @@ pub struct JobView {
     pub claimed_at: Option<DateTime<Utc>>,
     pub instance_id: Option<String>,
     pub processed_at: Option<DateTime<Utc>>,
+    /// The start of the attempt that finished: its duration is `processed_at - started_at`.
+    pub started_at: Option<DateTime<Utc>>,
     /// The time of the rule this schedule run is for; `None` for a run now.
     pub rule_at: Option<DateTime<Utc>>,
 }
@@ -229,7 +231,7 @@ const VIEW: &str = "
         END AS status,
         coalesce(s.attempt, e.attempt, w.attempt, c.attempt, p.attempt, 0) AS attempt,
         s.at AS scheduled_at, coalesce(e.at, w.at) AS enqueued_at, c.at AS claimed_at,
-        c.instance_id::text AS instance_id, p.at AS processed_at, j.scheduled_at AS rule_at
+        c.instance_id::text AS instance_id, p.at AS processed_at, p.started_at, j.scheduled_at AS rule_at
     FROM jobs AS j
     LEFT JOIN scheduled AS s ON s.id = j.id
     LEFT JOIN enqueued AS e ON e.id = j.id
@@ -368,15 +370,16 @@ pub struct RecentStats {
     pub instances: i64,
 }
 
+/// The 24 hours are the closed buckets of `stats`: a few minutes behind, and a refresh of the page
+/// reads 1440 rows, not the jobs of a day.
 pub async fn recent_stats(pool: &Pool<Postgres>) -> Result<RecentStats, Error> {
-    // all the statuses: lets the index (status, at) serve `at`
     const SQL: &str = "
     SELECT
-        count(*) FILTER (WHERE status = 'failed') AS failed_24h,
-        count(*) AS processed_24h,
+        coalesce(sum(failed), 0)::bigint AS failed_24h,
+        coalesce(sum(completed + failed + cancelled), 0)::bigint AS processed_24h,
         (SELECT count(*) FROM instances WHERE stopped_at IS NULL) AS instances
-    FROM processed
-    WHERE status IN ('completed', 'failed', 'cancelled') AND at > now() - interval '24 hours'";
+    FROM stats
+    WHERE bucket > now() - interval '24 hours'";
     let stats = sqlx::query_as::<_, RecentStats>(SQL)
         .fetch_one(pool)
         .await?;

@@ -390,6 +390,7 @@ pub const CLAIM_SQL: &str = "
     )
     SELECT j.id, j.meta, j.headers, j.body, j.schedule_id, j.key, j.scheduled_at, b.attempt,
            extract(epoch FROM now() - b.at)::float8 AS waited,
+           CASE WHEN b.attempt = 0 THEN extract(epoch FROM now() - j.scheduled_at)::float8 END AS late,
            CASE WHEN b.flow_key IS NULL THEN NULL
                 ELSE EXISTS (SELECT 1 FROM flows AS f WHERE f.flow_id = b.flow_key) END AS flow_declared
     FROM b
@@ -425,6 +426,10 @@ pub async fn fetch_job_with_attempt(
             metrics()
                 .job_queue_duration
                 .record(waited, &[KeyValue::new("job.flow", class)]);
+        }
+        // a schedule run, its first attempt: a run now and a retry have no time of a rule
+        if let Ok(Some(late)) = row.try_get::<Option<f64>, _>("late") {
+            metrics().schedule_lateness.record(late.max(0.0), &[]);
         }
         match JobWithAttempt::from_row(&row) {
             Ok(job) => jobs.push(job),
