@@ -1080,3 +1080,36 @@ small { font-size: 0.8125rem; }
 
 /* a heading with a copy button at its end (the body of the request, of the result) */
 h3.with-copy { display: flex; align-items: center; gap: 0.25rem; }
+
+/* Stats: the bars of the chart, stacked completed, failed, cancelled */
+.chart { margin: 1rem 0 2rem; }
+.chart-area { position: relative; }
+.chart svg { display: block; width: 100%; height: 10rem; }
+.chart figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem; color: var(--muted); font-size: 0.8125rem; margin-top: 0.375rem; }
+/* a color swatch: in the legend and in the tooltips */
+.chart i { display: inline-block; width: 0.625rem; height: 0.625rem; border-radius: 2px; }
+.chart .legend i { margin-left: 0.5rem; }
+/* a column over each bar: its hover, its focus and its tooltip */
+.bar-tips { position: absolute; inset: 0; margin: 0; padding: 0; list-style: none; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
+.bar-tips li { position: relative; margin: 0; border-radius: 2px; }
+/* the link to the period of the bar, or a focusable span for a minute: the whole column */
+.bar-tips li > * { display: block; height: 100%; color: inherit; text-decoration: none; outline: none; border-radius: 2px; }
+.bar-tips li:is(:hover, :focus-within) { background: var(--hover); }
+.bar-tips li > a { cursor: zoom-in; }
+.bar-tips li > :focus-visible { box-shadow: inset 0 0 0 2px var(--accent-ring); }
+.bar-tips .tip {
+  position: absolute; bottom: calc(100% + 0.375rem); left: 0; z-index: 2;
+  display: grid; gap: 0.125rem; padding: 0.5rem 0.625rem; white-space: nowrap;
+  font-size: 0.8125rem; color: var(--text); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 0.5rem; box-shadow: 0 6px 20px var(--shadow);
+  opacity: 0; pointer-events: none; transition: opacity 0.1s;
+}
+.bar-tips li.end .tip { left: auto; right: 0; }
+/* shown: the pointer can move onto it and keep it open */
+.bar-tips li:is(:hover, :focus-within) .tip { opacity: 1; pointer-events: auto; }
+.bar-tips .tip i { margin-right: 0.375rem; }
+.bar-completed { fill: var(--success); background: var(--success); }
+.bar-failed { fill: var(--danger); background: var(--danger); }
+.bar-cancelled { fill: var(--st-cancelled-fg); background: var(--st-cancelled-fg); }
+/* minutes not closed yet: counted live, they may still grow */
+.chart rect.open { opacity: 0.55; }

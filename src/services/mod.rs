@@ -47,8 +47,8 @@ where
 }
 
 /// Runs the background roles of this instance (`Worker`, `Scheduler`, `Retention`) until shutdown;
-/// what is not among its roles does not start. The queue metrics go with the scheduler: they
-/// count the whole cluster, one instance is enough.
+/// what is not among its roles does not start. The queue metrics and the statistics go with the
+/// scheduler: they count the whole cluster, one instance is enough.
 pub async fn run(state: &Arc<AppState>) {
     let roles = state.options.effective_roles();
     // every role is spelled out: a new one cannot be forgotten here

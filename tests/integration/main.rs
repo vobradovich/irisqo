@@ -19,6 +19,7 @@ mod roles;
 mod schedules;
 mod security;
 mod smoke;
+mod stats;
 mod telemetry;
 mod tls;
 mod ui;

@@ -11,6 +11,7 @@ mod jobs;
 mod login;
 mod schedules;
 mod settings;
+mod stats;
 pub mod views;
 
 use crate::{
@@ -132,6 +133,7 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/ui/jobs/{id}/clone", get(job_clone))
         .route("/ui/schedules", get(schedules::schedules_page))
         .route("/ui/settings", get(settings::settings_page))
+        .route("/ui/stats", get(stats::stats_page))
         .route("/ui/flows", get(flows::flows_page).post(flows::flow_create))
         .route("/ui/flows/new", get(flows::flow_new))
         .route(

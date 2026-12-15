@@ -1,0 +1,93 @@
+{% extends "ui/layout.html" %}
+{% block title %}Stats{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Stats</h1>
+</div>
+<p class="muted">Finished jobs by minute, each minute kept 30 seconds after its end; the latest minutes are counted live (lighter bars) and may still grow. Durations are of the last attempt.</p>
+<div class="filters" hx-boost:inherited="true" hx-target:inherited="main" hx-select:inherited="main" hx-swap:inherited="outerMorph show:none">
+  <nav class="segmented" aria-label="Period">
+    <ul>
+      {% for p in periods %}
+      <li><a href="{{ p.href }}"{% if p.current %} aria-current="page"{% endif %}>{{ p.label }}</a></li>
+      {% endfor %}
+    </ul>
+  </nav>
+</div>
+
+{% if let Some(latest) = latest %}<p><a href="{{ latest }}">← Latest {{ period }}</a></p>{% endif %}
+
+<section class="stats" aria-label="{{ range }}">
+  <article class="stat"><span class="stat-label">Completed</span><strong>{{ totals.completed }}</strong><small>{{ range }}</small></article>
+  <article class="stat"><span class="stat-label">Failed</span><strong>{{ totals.failed }}</strong><small>{{ range }}</small></article>
+  <article class="stat"><span class="stat-label">Cancelled</span><strong>{{ totals.cancelled }}</strong><small>{{ range }}</small></article>
+  <article class="stat"><span class="stat-label">Retried</span><strong>{{ totals.retried }}</strong><small>released on shutdown {{ totals.released }}</small></article>
+  <article class="stat"><span class="stat-label">Duration</span><strong>{{ totals.avg() }}</strong><small>average · max {{ totals.max() }}</small></article>
+</section>
+
+<figure class="chart">
+  <div class="chart-area">
+    <svg viewBox="0 0 {{ width }} 100" preserveAspectRatio="none" role="img" aria-label="Finished jobs, {{ range }}">
+      {% for bar in bars %}
+      {% for part in bar.parts %}<rect class="bar-{{ part.outcome.as_str() }}{% if bar.open %} open{% endif %}" x="{{ bar.x }}" y="{{ part.y }}" width="9" height="{{ part.height }}"></rect>{% endfor %}
+      {% endfor %}
+    </svg>
+    {#- a column over each bar holds its tooltip: HTML, so the text is not stretched with the chart; a link opens its period #}
+    <ol class="bar-tips" aria-label="Bars" hx-boost:inherited="true" hx-target:inherited="main" hx-select:inherited="main" hx-swap:inherited="outerMorph show:none">
+      {% for bar in bars %}
+      {% let tip %}
+        <div class="tip" id="bar-tip-{{ loop.index }}" role="tooltip">
+          <strong>{{ bar.when }}{% if bar.open %} · live{% endif %}</strong>
+          <span><i class="bar-completed"></i>{{ bar.totals.completed }} completed</span>
+          <span><i class="bar-failed"></i>{{ bar.totals.failed }} failed</span>
+          <span><i class="bar-cancelled"></i>{{ bar.totals.cancelled }} cancelled</span>
+          <span class="muted">retried {{ bar.totals.retried }} · released {{ bar.totals.released }}</span>
+          <span class="muted">average {{ bar.totals.avg() }} · max {{ bar.totals.max() }}</span>
+        </div>
+      {% endlet %}
+      <li{% if loop.index0 * 2 >= bars.len() %} class="end"{% endif %}>
+        {%- if let Some(href) = bar.href -%}
+        <a href="{{ href }}" aria-describedby="bar-tip-{{ loop.index }}" aria-label="{{ bar.when }}">{{ tip|safe }}</a>
+        {%- else -%}
+        <span tabindex="0" aria-describedby="bar-tip-{{ loop.index }}">{{ tip|safe }}</span>
+        {%- endif -%}
+      </li>
+      {% endfor %}
+    </ol>
+  </div>
+  <figcaption><span>{{ first }} UTC</span><span class="legend"><i class="bar-completed"></i> completed <i class="bar-failed"></i> failed <i class="bar-cancelled"></i> cancelled</span><span>{{ last }} UTC</span></figcaption>
+</figure>
+
+{% if let Some(tops) = tops %}
+<h2>Slowest jobs <small class="muted">{{ range }}</small></h2>
+{% let jobs = tops.slowest %}{% let empty = "No finished jobs." %}
+{% include "ui/partials/stats_jobs.html" %}
+
+<h2>Most attempts <small class="muted">{{ range }}</small></h2>
+{% let jobs = tops.retried %}{% let empty = "No job needed a second attempt." %}
+{% include "ui/partials/stats_jobs.html" %}
+{% else %}
+<p class="muted">The slowest jobs and those with the most attempts are kept for a day: pick 24 hours or less within it.</p>
+{% endif %}
+
+<h2>Failing schedules</h2>
+<p class="muted">The schedules whose last finished run failed, now.</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Failing schedules">
+  {% if failed_schedules.is_empty() %}
+  <p class="empty">No schedule's last run failed.</p>
+  {% else %}
+  <table>
+    <thead><tr><th scope="col">Schedule</th><th scope="col">Last run</th><th scope="col">Failed at</th></tr></thead>
+    <tbody>
+      {% for s in failed_schedules %}
+      <tr>
+        <td class="mono"><a href="{{ s.schedule_id|schedule_href }}">{{ s.schedule_id }}</a></td>
+        <td><a href="/ui/jobs/{{ s.id }}" class="mono">{{ s.id }}</a></td>
+        <td class="mono">{{ s.at.format("%b %d %H:%M UTC") }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+{% endblock %}

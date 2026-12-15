@@ -1,0 +1,20 @@
+<div class="table-wrap" tabindex="0" role="region" aria-label="Jobs">
+  {% if jobs.is_empty() %}
+  <p class="empty">{{ empty }}</p>
+  {% else %}
+  <table>
+    <thead><tr><th scope="col">Job</th><th scope="col">Status</th><th scope="col">Request</th><th scope="col" class="num">Attempt</th><th scope="col" class="num">Duration</th></tr></thead>
+    <tbody>
+      {% for job in jobs %}
+      <tr>
+        <td><a href="/ui/jobs/{{ job.id }}" class="mono">{{ job.id }}</a></td>
+        <td><span class="status {{ job.status }}"><span>{{ job.status }}</span></span></td>
+        <td class="request"><span class="method mono">{{ job.method }}</span> <span class="url mono">{{ job.url }}</span></td>
+        <td class="num mono">{{ job.attempt }}</td>
+        <td class="num mono">{{ job.took }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>

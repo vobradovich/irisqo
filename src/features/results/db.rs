@@ -64,13 +64,13 @@ where
         DELETE FROM claimed AS c
         WHERE c.id = ANY($1::bigint[]) AND c.instance_id = $7
           AND c.attempt = ANY(ARRAY(SELECT ($2::int[])[p] FROM unnest(array_positions($1::bigint[], c.id)) AS p))
-        RETURNING c.id, c.attempt
+        RETURNING c.id, c.attempt, c.at
     ), hist AS (
         INSERT INTO history(id, attempt, kind, instance_id, message)
         SELECT i.id, i.attempt, i.status, $7, i.message FROM input AS i INNER JOIN a USING (id, attempt)
     ), p AS (
-        INSERT INTO processed(id, attempt, instance_id, status, outcome, headers, body)
-        SELECT i.id, i.attempt, $7, i.status, i.meta, i.headers, i.body
+        INSERT INTO processed(id, attempt, instance_id, status, outcome, headers, body, started_at)
+        SELECT i.id, i.attempt, $7, i.status, i.meta, i.headers, i.body, a.at
         FROM input AS i INNER JOIN a USING (id, attempt)
         RETURNING id
     ), cb AS (

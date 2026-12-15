@@ -123,7 +123,7 @@ impl Options {
             .map(|role| match role {
                 // claim, completer, and a large result written on its own
                 Role::Worker => 2 + u32::from(self.worker.max_response_size > LARGE_RESPONSE),
-                Role::Scheduler => 2, // scheduler, queuestats
+                Role::Scheduler => 2, // scheduler, queuestats (with the stats buckets)
                 Role::Retention => 1,
                 Role::Api | Role::Ui => 0,
             })

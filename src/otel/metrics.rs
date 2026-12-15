@@ -38,6 +38,8 @@ pub struct Metrics {
     pub job_attempt_duration: Histogram<f64>,
     /// `irisqo.job.queue.duration` {job.flow: none | declared | undeclared}: from due to claimed
     pub job_queue_duration: Histogram<f64>,
+    /// `irisqo.schedule.lateness`: from the time of its rule to the claim of a run's first attempt
+    pub schedule_lateness: Histogram<f64>,
     /// `irisqo.jobs.in_flight`: attempts running on this instance
     pub jobs_in_flight: UpDownCounter<i64>,
     /// `irisqo.locks.expired`: jobs released by the lock reaper
@@ -92,6 +94,14 @@ pub fn metrics() -> &'static Metrics {
                 .with_unit("s")
                 .with_description(
                     "How long a job waited from due (enqueued) to claimed, by the class of its flow",
+                )
+                .with_boundaries(WAIT_BUCKETS.to_vec())
+                .build(),
+            schedule_lateness: meter
+                .f64_histogram("irisqo.schedule.lateness")
+                .with_unit("s")
+                .with_description(
+                    "How late the first attempt of a schedule run was claimed after the time of its rule",
                 )
                 .with_boundaries(WAIT_BUCKETS.to_vec())
                 .build(),

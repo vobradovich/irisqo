@@ -116,17 +116,21 @@ impl Telemetry {
     ///
     /// OTLP is HTTP/protobuf, configured by the `OTEL_EXPORTER_OTLP_*` vars;
     /// `OTEL_SERVICE_NAME` overrides the service name, `OTEL_METRIC_EXPORT_INTERVAL` the
-    /// metrics export interval (ms).
-    pub fn init(environment: Environment) -> Telemetry {
+    /// metrics export interval (ms). `instance_id` is `service.instance.id`: the instances of one
+    /// service are told apart in OTLP, as by the `instance` label of a Prometheus scrape.
+    pub fn init(environment: Environment, instance_id: Option<&str>) -> Telemetry {
         let service_name =
             std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| env!("CARGO_PKG_NAME").into());
-        let resource = Resource::builder()
+        let mut resource = Resource::builder()
             .with_service_name(service_name)
             .with_attribute(KeyValue::new(
                 "deployment.environment.name",
                 environment.as_str(),
-            ))
-            .build();
+            ));
+        if let Some(id) = instance_id {
+            resource = resource.with_attribute(KeyValue::new("service.instance.id", id.to_owned()));
+        }
+        let resource = resource.build();
 
         let mut traces = SdkTracerProvider::builder().with_resource(resource.clone());
         match exporter_kind("TRACES").as_str() {

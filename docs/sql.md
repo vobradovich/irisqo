@@ -283,6 +283,7 @@ as long as it is held. The renewal skips a locked row (`SKIP LOCKED`), a later b
 ### 5. processed: finished
 
 With the response of the target: `outcome`, `headers` and `body`, the body up to `--max-response-size`.
+The duration of the attempt that finished is `at - started_at`; a row from before `0005` has no `started_at`.
 
 ```sql
 CREATE TABLE processed (
@@ -295,7 +296,8 @@ CREATE TABLE processed (
                 CHECK (status IN ('completed', 'failed', 'cancelled')),
     outcome     jsonb NULL,  -- HTTP status | timeout | error, trace ids; NULL: cancelled
     headers     jsonb NULL,
-    body        bytea NULL
+    body        bytea NULL,
+    started_at  timestamptz NULL  -- claimed.at of the attempt that finished; NULL: cancelled from the queue
 );
 CREATE INDEX ix_processed_status_at ON processed (status, at);       -- retention per class
 CREATE INDEX ix_processed_status_id ON processed (status, id DESC);  -- UI tabs
@@ -350,9 +352,44 @@ old table is then dropped whole once its rows are past the retention.
 
 ### Stats
 
-Counters of the UI and the queue metrics, counted by the service on request (`db::stats::queue_stats`): rows per state,
-`lag_seconds` (age of the oldest due job), `processed_24h`, `failed_24h`, `instances`. A table of precomputed counters
-will come in a migration of its own.
+The finished jobs of the whole queue by minute, for the Stats page. A bucket is closed once, 30 seconds after its end,
+and is not changed after.
+
+```sql
+CREATE TABLE stats (                    -- 30 days
+    bucket    timestamptz PRIMARY KEY,
+    span      interval NOT NULL,        -- the width of the row: 1 minute
+    completed int NOT NULL,
+    failed    int NOT NULL,
+    cancelled int NOT NULL,
+    retried   int NOT NULL,             -- from history
+    released  int NOT NULL,             -- from history
+    dur_sum   float8 NOT NULL,          -- seconds; the average is dur_sum / dur_count
+    dur_count int NOT NULL,             -- the jobs with a started_at
+    dur_max   float8 NOT NULL
+);
+CREATE TABLE stats_top (                -- 1 day: the 20 longest and the 20 with the most attempts of a bucket
+    bucket   timestamptz NOT NULL,
+    id       bigint NOT NULL,           -- no foreign key: the retention deletes the job, not its row here
+    duration float8 NOT NULL,
+    attempt  int NOT NULL,
+    status   text NOT NULL,             -- of this run
+    PRIMARY KEY (bucket, id)
+);
+CREATE INDEX ix_history_retried ON history (at) WHERE kind IN ('retried', 'released');
+```
+
+`db::stats::close_bucket`, every 15 s on an instance with the role `scheduler`, under `pg_try_advisory_xact_lock`:
+closes the bucket after `bucket + span` of the last one (none: the last one due) and deletes what is past its period.
+
+`db::stats::TailCache`: the minutes after the last closed bucket (5 at most), counted on request from `processed` and
+`history`, at most once a second per instance, with a 5 s `statement_timeout`.
+
+`db::stats::failed_schedules`: the active schedules whose newest finished run of their last 10 failed.
+
+The counters of the queue are counted on request (`db::stats::queue_stats`): rows per state, `lag_seconds` (age of the
+oldest due job), `instances`; `processed_24h` and `failed_24h` are the sums of the buckets of `stats` of the last
+24 hours, a few minutes behind.
 `waiting` and `enqueued` count the rows of their tables. `lag_seconds` is the age of the oldest row of `enqueued` or
 due row of `scheduled`; `waiting` is left out. The same numbers go to `irisqo.queue.depth{state}` and
 `irisqo.queue.lag`.
@@ -443,7 +480,9 @@ Its plan is cached, and stale until the next `ANALYZE` ([Postgres settings](#pos
 Then it writes `history`, inserts into `claimed` for
 the instance `$2` with `until = clock_timestamp() + $3`, and returns the jobs with the columns of `jobs` a worker needs.
 `waited`: seconds from `enqueued.at` to the claim. `flow_declared`: `true` declared, `false` undeclared, `NULL` without
-a flow. The service records both as `irisqo.job.queue.duration{job.flow}`.
+a flow. The service records both as `irisqo.job.queue.duration{job.flow}`. `late`: on a first attempt (`attempt = 0`),
+seconds from `jobs.scheduled_at` (the time of the schedule's rule; `NULL` for the other jobs and a run now) to the
+claim, recorded as `irisqo.schedule.lateness`.
 
 It reads `jobs` in the same statement: a second statement would use another snapshot, and a job enqueued meanwhile
 could be claimed without its row, stay in `claimed` and wait for the reaper.
