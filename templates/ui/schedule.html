@@ -34,7 +34,7 @@
   </div>
 
   <dl class="facts">
-    <div class="wide"><dt>Rule</dt><dd><span class="mono">{{ s.row.rule }}</span> <small class="muted">{{ s.row.rule_hint }}</small></dd></div>
+    <div><dt>Rule</dt><dd><span class="mono">{{ s.row.rule }}</span><small class="muted under">{{ s.row.rule_hint }}</small></dd></div>
     <div><dt>Next run</dt><dd title="{{ s.row.next_title }}">{{ s.row.next }}</dd></div>
     <div><dt>Retry policy</dt><dd>{{ s.request.retry_policy }}</dd></div>
     <div><dt>Timeout</dt><dd>{{ s.request.timeout }}</dd></div>

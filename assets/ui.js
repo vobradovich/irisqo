@@ -11,6 +11,24 @@
     if (details instanceof HTMLDetailsElement) details.open = !details.open;
   });
 
+  // hx-confirm asks in the dialog of the page, in the look of the UI, instead of window.confirm.
+  // Its button says what the submit button of the form says, red for a destructive one (.danger);
+  // Escape or Back drops the request.
+  document.addEventListener("htmx:confirm", (event) => {
+    const dialog = document.getElementById("confirm");
+    if (!(dialog instanceof HTMLDialogElement)) return;
+    event.preventDefault();
+    const { ctx, issueRequest, dropRequest } = event.detail;
+    dialog.querySelector("#confirm-text").textContent = ctx.confirm;
+    const asked = ctx.sourceElement?.querySelector?.('[type="submit"]') ?? ctx.sourceElement;
+    const ok = dialog.querySelector('button[value="ok"]');
+    ok.textContent = asked?.textContent?.trim() || "Confirm";
+    ok.classList.toggle("danger", asked?.classList?.contains("danger") ?? false);
+    dialog.returnValue = "";
+    dialog.addEventListener("close", () => (dialog.returnValue === "ok" ? issueRequest() : dropRequest()), { once: true });
+    dialog.showModal();
+  });
+
   // Polling (hx-trigger="every …") skips its turns while the tab is hidden: no queries for a page
   // nobody sees. The next turn after the tab shows again brings it up to date.
   document.addEventListener("htmx:before:request", (event) => {

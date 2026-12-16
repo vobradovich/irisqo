@@ -10,9 +10,8 @@
   <link rel="icon" href="/ui/assets/logo.svg" type="image/svg+xml">
   <link rel="icon" href="/ui/assets/favicon-32.png" sizes="32x32" type="image/png">
   <link rel="apple-touch-icon" href="/ui/assets/apple-touch-icon.png">
-  <link rel="stylesheet" href="/ui/assets/pico-2.1.1.classless.min.css">
   <link rel="stylesheet" href="/ui/assets/app.css">
-  <script src="/ui/assets/htmx-4.0.1.min.js" defer></script>
+  <script src="/ui/assets/htmx-4.0.2.min.js" defer></script>
   <script src="/ui/assets/tz.js" defer></script>
   <script src="/ui/assets/copy.js" defer></script>
   <script src="/ui/assets/ui.js" defer></script>
@@ -41,7 +40,7 @@
           {% if live.on %}
           <span class="live"><span class="dot" aria-hidden="true"></span><span class="live-text">Live · {{ live.every }} s</span><a href="{{ live.pause_href }}" class="live-toggle" title="Pause updates" aria-label="Pause updates"><svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><rect x="3" y="2" width="3.5" height="12" rx="1"/><rect x="9.5" y="2" width="3.5" height="12" rx="1"/></svg></a></span>
           {% else %}
-          <span class="live paused"><span class="dot" aria-hidden="true"></span><span class="live-text">Updates paused</span><a href="{{ live.resume_href }}" class="live-toggle" title="Resume updates" aria-label="Resume updates"><svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M4 2.5v11a.5.5 0 0 0 .77.42l8.5-5.5a.5.5 0 0 0 0-.84l-8.5-5.5A.5.5 0 0 0 4 2.5z"/></svg></a></span>
+          <span class="live paused"><span class="dot" aria-hidden="true"></span><span class="live-text">Paused</span><a href="{{ live.resume_href }}" class="live-toggle" title="Resume updates" aria-label="Resume updates"><svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M4 2.5v11a.5.5 0 0 0 .77.42l8.5-5.5a.5.5 0 0 0 0-.84l-8.5-5.5A.5.5 0 0 0 4 2.5z"/></svg></a></span>
           {% endif %}
         </li>
         {% endif %}
@@ -73,5 +72,14 @@
   <main>
     {% block content %}{% endblock %}
   </main>
+  <dialog id="confirm" class="confirm" aria-labelledby="confirm-text">
+    <form method="dialog">
+      <p id="confirm-text"></p>
+      <div class="actions">
+        <button value="cancel" class="secondary" autofocus>Back</button>
+        <button value="ok">Confirm</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>
