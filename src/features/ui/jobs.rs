@@ -20,13 +20,18 @@ use crate::{
     db::{
         self,
         jobqueue::ActionOutcome,
-        jobview::{JobQuery, JobStatus, SourceFilter, StatusFilter},
+        jobview::{JobList, JobQuery, JobRows, JobStatus, SourceFilter, StatusFilter, is_number},
     },
     features::{history, results},
     models::{AppState, Error},
 };
 
 const PAGE_SIZE: i32 = 50;
+/// Seconds between the refreshes of the list; of a search by URL, which reads its window each time.
+const EVERY: u32 = 2;
+const EVERY_SEARCH: u32 = 5;
+/// The shortest search but a number (an id).
+const SEARCH_MIN_CHARS: usize = 3;
 
 pub struct StatCard {
     pub label: &'static str,
@@ -40,6 +45,39 @@ pub struct FilterLink {
     pub current: bool,
 }
 
+/// What an empty page of the list says.
+#[derive(Debug, Clone, Copy)]
+pub enum Empty {
+    /// No job at all with these filters: it offers to queue one.
+    NoJobs,
+    /// A search found none, and nothing older is left to search.
+    NoMatch,
+    /// A search by URL found none in its window, from this id on.
+    NoMatchFrom(i64),
+    PastDeadline,
+}
+
+impl Empty {
+    pub fn text(self) -> String {
+        match self {
+            Empty::NoJobs => "No jobs here.".to_owned(),
+            Empty::NoMatch => "No match.".to_owned(),
+            Empty::NoMatchFrom(from) => format!("No match among the jobs from #{from} on."),
+            Empty::PastDeadline => {
+                "The search took too long: narrow it by the status or the source.".to_owned()
+            }
+        }
+    }
+
+    /// An empty list without a search offers to queue a job.
+    pub const fn queues(self) -> bool {
+        match self {
+            Empty::NoJobs => true,
+            Empty::NoMatch | Empty::NoMatchFrom(_) | Empty::PastDeadline => false,
+        }
+    }
+}
+
 /// The list as the request asks for it, and the links to change it.
 pub struct JobsList {
     pub status: &'static str,
@@ -50,6 +88,14 @@ pub struct JobsList {
     pub resume_href: String,
     pub newest_href: Option<String>,
     pub older_href: Option<String>,
+    /// A search by URL with fewer matches than a page in its window: the next window.
+    pub further_href: Option<String>,
+    /// Beside that link, when the page shows some: `Searched the jobs from #2512 on.`
+    pub searched_note: Option<String>,
+    /// What an empty page says.
+    pub empty: Empty,
+    /// Seconds between the refreshes: longer while a search by URL reads its window each time.
+    pub every: u32,
     pub filters: Vec<FilterLink>,
     pub stats: Vec<StatCard>,
     pub rows: Vec<JobRowView>,
@@ -93,6 +139,13 @@ impl ListParams {
             }
         }
         params
+    }
+
+    /// The search, once it is one: a number (an id) or 3 characters at least. Less matches nearly
+    /// every URL: the whole list, while the live search waits for more.
+    fn search(&self) -> Option<&str> {
+        let q = self.q.as_str();
+        (is_number(q) || q.chars().count() >= SEARCH_MIN_CHARS).then_some(q)
     }
 
     fn query(&self, status: StatusFilter, before: Option<i64>, live: bool) -> String {
@@ -142,10 +195,11 @@ pub struct JobDetailPartial {
 }
 
 async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Error> {
+    let search = params.search();
     let query = JobQuery {
         status: params.status,
         source: params.source,
-        search: (!params.q.is_empty()).then(|| params.q.clone()),
+        search: search.map(str::to_owned),
         before: params.before,
         limit: PAGE_SIZE,
     };
@@ -155,18 +209,44 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
         db::jobview::recent_stats(&state.pool),
     )?;
     let now = Utc::now();
-    let rows: Vec<JobRowView> = jobs.iter().map(|job| JobRowView::new(job, now)).collect();
+    let (page, past_deadline) = match jobs {
+        JobList::Page(page) => (page, false),
+        JobList::PastDeadline => (
+            JobRows {
+                jobs: Vec::new(),
+                searched_from: None,
+            },
+            true,
+        ),
+    };
+    let rows: Vec<JobRowView> = page
+        .jobs
+        .iter()
+        .map(|job| JobRowView::new(job, now))
+        .collect();
     // live updates only on the first page
     let live = params.live && params.before.is_none();
-    let older_href = (rows.len() == usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX))
-        .then(|| rows.last().map(|last| last.id))
-        .flatten()
-        .map(|id| {
-            format!(
-                "/ui/jobs?{}",
-                params.query(params.status, Some(id), params.live)
-            )
-        });
+    let full = rows.len() == usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
+    let page_from = |before: i64| {
+        format!(
+            "/ui/jobs?{}",
+            params.query(params.status, Some(before), params.live)
+        )
+    };
+    let older_href = full
+        .then(|| rows.last().map(|last| page_from(last.id)))
+        .flatten();
+    let further = page.searched_from.filter(|_| !full);
+    let further_href = further.map(page_from);
+    let searched_note = further
+        .filter(|_| !rows.is_empty())
+        .map(|from| format!("Searched the jobs from #{from} on."));
+    let empty = match (past_deadline, page.searched_from, search) {
+        (true, _, _) => Empty::PastDeadline,
+        (false, Some(from), _) => Empty::NoMatchFrom(from),
+        (false, None, Some(_)) => Empty::NoMatch,
+        (false, None, None) => Empty::NoJobs,
+    };
     let filters = StatusFilter::ALL
         .into_iter()
         .map(|filter| FilterLink {
@@ -229,6 +309,14 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
             )
         }),
         older_href,
+        further_href,
+        searched_note,
+        every: if search.is_some_and(|q| !is_number(q)) {
+            EVERY_SEARCH
+        } else {
+            EVERY
+        },
+        empty,
         filters,
         stats,
         summary: format!("{} {status_word}jobs shown", rows.len()),
@@ -242,7 +330,7 @@ pub async fn jobs_page(State(state): State<Arc<AppState>>, RawQuery(query): RawQ
         Ok(list) => JobsPage {
             nav: Nav::new(&state, "jobs").with_live(Live::new(
                 list.live,
-                2,
+                list.every,
                 &list.pause_href,
                 &list.resume_href,
             )),

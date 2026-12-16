@@ -30,10 +30,18 @@ fn query(status: StatusFilter) -> JobQuery {
     }
 }
 
+/// A page of the list: these tests never reach its deadline.
+async fn page(pool: &PgPool, q: &JobQuery) -> jobview::JobRows {
+    match jobview::list(pool, q).await.expect("list") {
+        jobview::JobList::Page(page) => page,
+        jobview::JobList::PastDeadline => panic!("past the deadline"),
+    }
+}
+
 async fn statuses(pool: &PgPool, q: &JobQuery) -> Vec<(i64, JobStatus)> {
-    jobview::list(pool, q)
+    page(pool, q)
         .await
-        .expect("list")
+        .jobs
         .into_iter()
         .map(|j| (j.id, j.status))
         .collect()
@@ -128,6 +136,79 @@ async fn list_shows_every_state(pool: PgPool) -> anyhow::Result<()> {
         ..query(StatusFilter::All)
     };
     assert!(statuses(&pool, &q).await.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_search_by_url_reads_a_window_of_ids_and_links_the_next(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let echo = format!("http://{addr}/echo");
+    let old = job_id(&state, addr, &format!("{echo}?rare=partner")).await;
+    // a window and a half of ids later
+    sqlx::query("SELECT setval(pg_get_serial_sequence('jobs', 'id'), $1)")
+        .bind(old + jobview::SEARCH_WINDOW * 3 / 2)
+        .execute(&pool)
+        .await?;
+    let new = job_id(&state, addr, &format!("{echo}?n=1")).await;
+
+    let search = |text: &str, before| JobQuery {
+        search: Some(text.to_owned()),
+        before,
+        ..query(StatusFilter::All)
+    };
+    let first = page(&pool, &search("rare=partner", None)).await;
+    assert!(first.jobs.is_empty(), "the old job is past the window");
+    let from = first.searched_from.expect("a window");
+    assert_eq!(from, new + 1 - jobview::SEARCH_WINDOW);
+    let next = page(&pool, &search("rare=partner", Some(from))).await;
+    assert_eq!(next.jobs.iter().map(|j| j.id).collect::<Vec<_>>(), [old]);
+    assert_eq!(
+        next.searched_from, None,
+        "the next window reaches the oldest job"
+    );
+    // the pending jobs are few: a search of them reads them all, with no window
+    let pending = JobQuery {
+        status: StatusFilter::Active,
+        ..search("rare=partner", None)
+    };
+    let pending = page(&pool, &pending).await;
+    assert_eq!(pending.jobs.iter().map(|j| j.id).collect::<Vec<_>>(), [old]);
+    assert_eq!(pending.searched_from, None);
+
+    // two characters are no search yet: the whole list
+    let (_, _, short) = send(
+        &state,
+        Method::GET,
+        &format!("http://{addr}/ui/jobs?status=all&q=ra"),
+        false,
+    )
+    .await;
+    assert!(
+        short.contains(&format!(r#"href="/ui/jobs/{new}""#)),
+        "{short}"
+    );
+    let (_, _, html) = send(
+        &state,
+        Method::GET,
+        &format!("http://{addr}/ui/jobs?status=all&q=rare%3Dpartner"),
+        false,
+    )
+    .await;
+    assert!(
+        html.contains(&format!("No match among the jobs from #{from} on.")),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"hx-trigger="every 5s""#),
+        "a search by URL refreshes slower"
+    );
+    assert!(
+        html.contains(&format!(r#"href="/ui/jobs?status=all&#38;q=rare%3Dpartner&#38;before={from}" role="button" class="secondary">Search older jobs"#)),
+        "{html}"
+    );
     Ok(())
 }
 

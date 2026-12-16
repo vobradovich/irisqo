@@ -181,6 +181,12 @@ impl SourceFilter {
     }
 }
 
+/// A search by a part of the URL reads this many job ids back from where the page starts: a
+/// match nowhere costs a window, not the whole of `jobs`. The next window is a page away.
+pub const SEARCH_WINDOW: i64 = 200_000;
+/// The deadline of a search by a part of the URL: a scan of its window, never cut short.
+const SEARCH_DEADLINE: &str = "3s";
+
 #[derive(Debug, Clone, Default)]
 pub struct JobQuery {
     pub status: StatusFilter,
@@ -239,6 +245,11 @@ const VIEW: &str = "
     LEFT JOIN claimed AS c ON c.id = j.id
     LEFT JOIN processed AS p ON p.id = j.id";
 
+/// A search by a number is one by the id (or the key): never a part of a URL.
+pub fn is_number(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// `%` and `_` of a search term match themselves in `ILIKE`.
 fn like_pattern(term: &str) -> String {
     let escaped = term
@@ -249,6 +260,25 @@ fn like_pattern(term: &str) -> String {
 }
 
 impl StatusFilter {
+    /// The list reads the finished jobs too, millions of rows: a search by URL reads a window of
+    /// them. The other filters read a state table of the pending ones, searched whole.
+    const fn reads_finished(self) -> bool {
+        match self {
+            StatusFilter::All | StatusFilter::Only(JobStatus::Unknown) => true,
+            StatusFilter::Only(JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled) => {
+                true
+            }
+            StatusFilter::Active
+            | StatusFilter::Only(
+                JobStatus::Scheduled
+                | JobStatus::Retrying
+                | JobStatus::Waiting
+                | JobStatus::Enqueued
+                | JobStatus::Processing,
+            ) => false,
+        }
+    }
+
     /// The ids that can have this status, read from the state table(s) of it: a filter must not
     /// scan `jobs` (millions of finished rows) to find a few waiting ones. `None`: every job.
     const fn candidates(self) -> Option<&'static str> {
@@ -277,8 +307,24 @@ impl StatusFilter {
     }
 }
 
+/// A page of the list.
+#[derive(Debug)]
+pub struct JobRows {
+    pub jobs: Vec<JobView>,
+    /// A search by URL read the ids from this one up: the older jobs are not searched yet.
+    pub searched_from: Option<i64>,
+}
+
+/// What the list read: a page, or nothing by its deadline (a search by URL took too long).
+#[derive(Debug)]
+#[must_use = "a search past its deadline shows no page: say so"]
+pub enum JobList {
+    Page(JobRows),
+    PastDeadline,
+}
+
 /// Newest first, `query.limit` at most.
-pub async fn list(pool: &Pool<Postgres>, query: &JobQuery) -> Result<Vec<JobView>, Error> {
+pub async fn list(pool: &Pool<Postgres>, query: &JobQuery) -> Result<JobList, Error> {
     // start from the rows of the status asked for, then the same view as `get`
     let view = match query.status.candidates() {
         Some(ids) => VIEW.replacen(
@@ -292,6 +338,7 @@ pub async fn list(pool: &Pool<Postgres>, query: &JobQuery) -> Result<Vec<JobView
         "WITH v AS ({view}
             WHERE ($1::bigint IS NULL OR j.id < $1)
               AND ($2::text IS NULL OR j.id::text = $2 OR j.key = $2 OR ($3::text IS NOT NULL AND j.meta->>'url' ILIKE $3))
+              AND ($7::bigint IS NULL OR j.id >= $7)
               AND ($4 = 'any'
                    OR ($4 = 'schedule' AND j.schedule_id IS NOT NULL)
                    OR ($4 = 'callbacks' AND j.parent_id IS NOT NULL)
@@ -309,21 +356,42 @@ pub async fn list(pool: &Pool<Postgres>, query: &JobQuery) -> Result<Vec<JobView
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let rows = sqlx::query_as::<_, JobView>(sqlx::AssertSqlSafe(sql))
-        .bind(query.before)
-        .bind(search)
-        // a number is a job id (or a key), not a part of every URL with a port
-        .bind(
-            search
-                .filter(|s| !s.bytes().all(|b| b.is_ascii_digit()))
-                .map(like_pattern),
-        )
-        .bind(query.source.as_str())
-        .bind(query.status.as_str())
-        .bind(query.limit)
-        .fetch_all(pool)
-        .await?;
-    Ok(rows)
+    // a number is a job id (or a key), not a part of every URL with a port
+    let pattern = search.filter(|s| !is_number(s)).map(like_pattern);
+    let page = |window_from: Option<i64>| {
+        sqlx::query_as::<_, JobView>(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(query.before)
+            .bind(search)
+            .bind(pattern.clone())
+            .bind(query.source.as_str())
+            .bind(query.status.as_str())
+            .bind(query.limit)
+            .bind(window_from)
+    };
+    // a page without a search by URL, or of the pending jobs only, reads what it shows: one
+    // statement, as the poll repeats it
+    if pattern.is_none() || !query.status.reads_finished() {
+        return Ok(JobList::Page(JobRows {
+            jobs: page(None).fetch_all(pool).await?,
+            searched_from: None,
+        }));
+    }
+    let mut tx = super::begin_read(pool, SEARCH_DEADLINE).await?;
+    // two lookups of the primary key: where the window starts, and the oldest job retention left
+    let (newest, oldest): (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT max(id) + 1, min(id) FROM jobs")
+            .fetch_one(&mut *tx)
+            .await?;
+    let window_from = query.before.or(newest).unwrap_or(1) - SEARCH_WINDOW;
+    match page(Some(window_from)).fetch_all(&mut *tx).await {
+        Ok(jobs) => Ok(JobList::Page(JobRows {
+            jobs,
+            // a window reaching the oldest job searched them all
+            searched_from: Some(window_from).filter(|&from| from > oldest.unwrap_or(1)),
+        })),
+        Err(err) if super::is_past_deadline(&err) => Ok(JobList::PastDeadline),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// The runs of a schedule (`j`, `$1`) whose time is from `$2` to `$3` (none: no end): the time of

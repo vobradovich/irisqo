@@ -244,14 +244,9 @@ const TAIL_SQL: &str = concat!(
 );
 
 async fn tail(db: &PgPool) -> Result<Tail, Error> {
-    let mut tx = db.begin().await?;
-    // compiling the plan costs more than running it: 70 ms against 25 at 1000 jobs a second;
-    // a deadline: the requests of the page wait for this one under the lock of the cache
-    sqlx::query(
-        "SELECT set_config('jit', 'off', true), set_config('statement_timeout', '5s', true)",
-    )
-    .execute(&mut *tx)
-    .await?;
+    // no JIT: 70 ms against 25 at 1000 jobs a second; a deadline: the requests of the page wait
+    // for this one under the lock of the cache
+    let mut tx = super::begin_read(db, "5s").await?;
     let since: DateTime<Utc> = sqlx::query_scalar(TAIL_SINCE_SQL)
         .bind(BUCKET)
         .bind(MARGIN)
@@ -430,13 +425,7 @@ pub async fn run_slots(
     let step = step
         .to_std()
         .map_err(|_| Error::invalid("step", "is negative"))?;
-    let mut tx = db.begin().await?;
-    // as the tail: no plan compiled for a count, and a deadline
-    sqlx::query(
-        "SELECT set_config('jit', 'off', true), set_config('statement_timeout', '5s', true)",
-    )
-    .execute(&mut *tx)
-    .await?;
+    let mut tx = super::begin_read(db, "5s").await?;
     let rows = sqlx::query_as(sqlx::AssertSqlSafe(RUN_SLOTS_SQL.as_str()))
         .bind(schedule_id)
         .bind(since)

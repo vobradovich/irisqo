@@ -1,5 +1,5 @@
 {% import "ui/partials/copy.html" as c -%}
-<div id="jobs-live"{% if list.live %} hx-get="{{ list.resume_href }}" hx-select="#jobs-live" hx-trigger="every 2s" hx-sync="drop" hx-swap="outerMorph"{% endif %}>
+<div id="jobs-live"{% if list.live %} hx-get="{{ list.resume_href }}" hx-select="#jobs-live" hx-trigger="every {{ list.every }}s" hx-sync="drop" hx-swap="outerMorph"{% endif %}>
   <p class="sr-only" role="status">{{ list.summary }}</p>
   <section id="stats" class="stats" aria-label="Queue">
     {% for s in list.stats %}
@@ -40,12 +40,14 @@
       {% endfor %}
     </ol>
     {% if list.rows.is_empty() %}
-    <p class="empty">No jobs here. <a href="/ui/jobs/new">Queue one</a></p>
+    <p class="empty">{{ list.empty.text() }}{% if list.empty.queues() %} <a href="/ui/jobs/new">Queue one</a>{% endif %}</p>
     {% endif %}
   </section>
 
   <nav class="pager" aria-label="Pages" hx-boost:inherited="true" hx-target:inherited="main" hx-select:inherited="main" hx-select-oob:inherited="#header-live" hx-swap:inherited="outerMorph show:top" hx-sync:inherited="#jobs-live:replace">
     {% if let Some(href) = list.newest_href %}<a href="{{ href }}" role="button" class="secondary">Newest</a>{% endif %}
     {% if let Some(href) = list.older_href %}<a href="{{ href }}" role="button" class="secondary">Older</a>{% endif %}
+    {% if let Some(note) = list.searched_note %}<small class="muted">{{ note }}</small>{% endif %}
+    {% if let Some(href) = list.further_href %}<a href="{{ href }}" role="button" class="secondary">Search older jobs</a>{% endif %}
   </nav>
 </div>
