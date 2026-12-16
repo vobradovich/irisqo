@@ -1,12 +1,12 @@
 {% import "ui/partials/copy.html" as c -%}
 <div id="flows"{% if list.live %} hx-get="{{ list.resume_href }}" hx-trigger="every 2s" hx-sync="drop" hx-swap="outerMorph"{% endif %} hx-target:inherited="this" hx-select:inherited="#flows" hx-swap:inherited="outerMorph">
-  <div class="table-wrap" tabindex="0" role="region" aria-label="Flows">
+  <div class="table-wrap flows-wrap" tabindex="0" role="region" aria-label="Flows">
     {% if list.rows.is_empty() %}
     <p class="empty">{{ list.empty }}</p>
     {% else %}
     <table>
       <thead>
-        <tr><th scope="col">Flow</th><th scope="col">State</th><th scope="col">Limits</th><th scope="col" class="num" title="Waiting for a place or for a worker">Queued</th><th scope="col" class="num">Processing</th><th scope="col"><span class="sr-only">Actions</span></th></tr>
+        <tr><th scope="col">Flow</th><th scope="col">State</th><th scope="col">Limits</th><th scope="col">Running</th><th scope="col" class="num" title="Waiting for a place or for a worker">Waiting</th><th scope="col"><span class="sr-only">Actions</span></th></tr>
       </thead>
       <tbody>
         {% for r in list.rows %}
@@ -14,8 +14,8 @@
           <td class="mono"><span class="cell-copy"><span class="trunc" title="{{ r.id }}">{{ r.id }}</span>{{ c::copy(r.id, "flow key") }}</span></td>
           <td><span class="status {{ r.state }}"><span>{{ r.state_label }}</span></span>{% if let Some(until) = r.limited_until %}<br><span class="status limited"><span>Rate limited until {{ until }}</span></span>{% endif %}</td>
           <td>{{ r.concurrency }} at once{% if !r.rate.is_empty() %}<br><small class="muted">{{ r.rate }}</small>{% endif %}</td>
-          <td class="num mono">{{ r.waiting }}</td>
-          <td class="num mono">{{ r.processing }}</td>
+          <td><span class="slots">{% if let Some(slots) = r.slots() %}<span class="slots-bar{% if !r.active %} paused{% endif %}" aria-hidden="true">{% for busy in slots %}<i{% if busy %} class="busy"{% endif %}></i>{% endfor %}</span>{% else %}<progress class="slots-bar{% if !r.active %} paused{% endif %}" value="{{ r.processing }}" max="{{ r.concurrency }}" aria-hidden="true"></progress>{% endif %}<span class="slots-n mono">{{ r.processing }} / {{ r.concurrency }}<span class="card-only"> running</span></span></span></td>
+          <td class="num mono">{{ r.waiting }}<span class="card-only"> waiting</span></td>
           <td><div class="actions">
             {% if r.declared %}
             <a href="/ui/flows/{{ r.id|urlencode }}/edit" role="button" class="secondary">Edit</a>

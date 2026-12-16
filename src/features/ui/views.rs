@@ -108,6 +108,58 @@ pub fn retry_policy(retry: Option<JobRetry>) -> String {
     }
 }
 
+/// One of the six segments of the attempts bar of a job in a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Segment {
+    /// An attempt that failed and was retried.
+    Retried,
+    /// The attempt the job is at: drawn in the color of its status.
+    Now,
+    /// An attempt the retry policy still allows.
+    Future,
+    /// Past the last attempt the job may get: no segment.
+    None,
+}
+
+impl Segment {
+    pub const fn class(self) -> &'static str {
+        match self {
+            Self::Retried => "retried",
+            Self::Now => "now",
+            Self::Future => "future",
+            Self::None => "none",
+        }
+    }
+}
+
+/// The attempt a job is at (`attempt` counts from 0) out of `max` (from [`max_attempts`]):
+/// `2 / 4`, and its bar. Past `max` (retried by hand), or with `max` unknown (the job is gone),
+/// the attempt alone, `5`, and no attempt to come.
+pub fn attempts(attempt: i32, max: Option<u32>) -> (String, [Segment; 6]) {
+    let attempt = u32::try_from(attempt).unwrap_or(0) + 1;
+    match max {
+        Some(max) if attempt <= max => (format!("{attempt} / {max}"), segments(attempt, max)),
+        _ => (attempt.to_string(), segments(attempt, attempt)),
+    }
+}
+
+/// Six segments, one per attempt: from the first, or past six the six up to the current one.
+pub fn segments(attempt: u32, max: u32) -> [Segment; 6] {
+    let first = attempt.saturating_sub(5).max(1);
+    let last = attempt.max(max);
+    std::array::from_fn(|i| {
+        let n = first + u32::try_from(i).unwrap_or(0);
+        if n > last {
+            return Segment::None;
+        }
+        match n.cmp(&attempt) {
+            std::cmp::Ordering::Less => Segment::Retried,
+            std::cmp::Ordering::Equal => Segment::Now,
+            std::cmp::Ordering::Greater => Segment::Future,
+        }
+    })
+}
+
 /// A job in a list.
 #[derive(Debug, Clone)]
 pub struct JobRowView {
@@ -117,6 +169,8 @@ pub struct JobRowView {
     pub url: String,
     /// `2 / 4`
     pub attempt: String,
+    /// The bar of the attempts beside it.
+    pub segments: [Segment; 6],
     /// `in 4 min`, `waiting 3 s`, `started 2 s ago`...
     pub due: String,
     pub due_title: String,
@@ -159,20 +213,14 @@ impl JobRowView {
                 .processed_at
                 .map_or_else(Default::default, |at| (since(at), utc(at))),
         };
-        let attempt = u32::try_from(job.attempt).unwrap_or(0) + 1;
-        let max = max_attempts(job.meta.retry);
-        // manual retries go past the policy
-        let attempt = if attempt > max {
-            attempt.to_string()
-        } else {
-            format!("{attempt} / {max}")
-        };
+        let (attempt, segments) = attempts(job.attempt, Some(max_attempts(job.meta.retry)));
         JobRowView {
             id: job.id,
             status: job.status,
             method,
             url,
             attempt,
+            segments,
             due,
             due_title,
             took: job
@@ -502,6 +550,29 @@ pub mod filters {
     pub fn or_empty(value: impl Text, _: &dyn Values) -> Result<String> {
         Ok(value.text().unwrap_or_default().to_owned())
     }
+}
+
+#[test]
+fn the_attempts_bar_shows_six_attempts_up_to_the_current_one() {
+    use Segment::{Future, None, Now, Retried};
+    assert_eq!(attempts(1, Some(4)).0, "2 / 4");
+    // a job gone has no policy left: its attempt alone, nothing to come
+    assert_eq!(
+        attempts(1, Option::None),
+        ("2".into(), [Retried, Now, None, None, None, None])
+    );
+    assert_eq!(segments(1, 1), [Now, None, None, None, None, None]);
+    assert_eq!(
+        segments(3, 6),
+        [Retried, Retried, Now, Future, Future, Future]
+    );
+    assert_eq!(segments(4, 4), [Retried, Retried, Retried, Now, None, None]);
+    assert_eq!(
+        segments(37, 101),
+        [Retried, Retried, Retried, Retried, Retried, Now]
+    );
+    // a manual retry goes past the policy
+    assert_eq!(segments(3, 1), [Retried, Retried, Now, None, None, None]);
 }
 
 #[test]

@@ -16,7 +16,7 @@ use super::{
     Live, Nav, back, is_htmx,
     jobs::FilterLink,
     not_found, redirect, server_error,
-    stats::{Chart, ChartOf, Period, Totals, fill, when},
+    stats::{Chart, ChartOf, Period, Step, Totals, fill, steps, when},
     views::{
         BODY_MAX, JobRowView, RequestView, filters, method_url, relative, rule_time, schedule_path,
         utc,
@@ -118,6 +118,63 @@ fn rule_hint(rule: &str, tz: &str, until: Option<DateTime<Utc>>) -> String {
         Some(until) => format!("{base}, until {}", until.format("%Y-%m-%d %H:%M")),
         None => base,
     }
+}
+
+/// The clock of a schedule's runs: its zone and the day of `now` there.
+struct RunClock<'a> {
+    tz: &'a jiff::tz::TimeZone,
+    zone: &'a str,
+    today: Option<jiff::civil::Date>,
+    now: DateTime<Utc>,
+}
+
+impl<'a> RunClock<'a> {
+    fn new(tz: &'a jiff::tz::TimeZone, now: DateTime<Utc>) -> Self {
+        RunClock {
+            tz,
+            zone: JobSchedule::zone_name(tz),
+            today: on_clock(now, tz).map(|now| now.date()),
+            now,
+        }
+    }
+
+    /// The time of the rule of a run on this clock: `17:45:00` today, `Dec 15 17:45` on another
+    /// day; the full time and how far it is in the title.
+    fn rule_at(&self, at: Option<DateTime<Utc>>) -> (String, String) {
+        let Some((at, ts)) =
+            at.and_then(|at| Some((at, jiff::Timestamp::from_second(at.timestamp()).ok()?)))
+        else {
+            return rule_time(at, self.now);
+        };
+        let local = self.tz.to_datetime(ts);
+        let text = if Some(local.date()) == self.today {
+            local.strftime("%H:%M:%S").to_string()
+        } else {
+            local.strftime("%b %-d %H:%M").to_string()
+        };
+        // the offset tells apart the hour a clock turned back shows twice
+        let title = format!(
+            "{} {} ({}) · {}",
+            local.strftime("%Y-%m-%d %H:%M:%S"),
+            self.zone,
+            utc_offset(self.tz.to_offset(ts).seconds()),
+            relative((at - self.now).num_seconds())
+        );
+        (text, title)
+    }
+}
+
+/// `+02:00`, `-03:30`: an offset from UTC as ISO 8601 writes it.
+fn utc_offset(seconds: i32) -> String {
+    let sign = if seconds < 0 { '-' } else { '+' };
+    let minutes = seconds.unsigned_abs() / 60;
+    format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+fn on_clock(at: DateTime<Utc>, tz: &jiff::tz::TimeZone) -> Option<jiff::civil::DateTime> {
+    jiff::Timestamp::from_second(at.timestamp())
+        .ok()
+        .map(|ts| tz.to_datetime(ts))
 }
 
 impl ScheduleRowView {
@@ -226,6 +283,8 @@ pub struct ScheduleDetailView {
     pub priority: i32,
     pub history: HistoryView,
     pub runs: Vec<RunView>,
+    /// The zone the rule times of the runs are in: the schedule's.
+    pub zone: String,
     /// The first page of the latest period refreshes itself, unless paused.
     pub live: bool,
     /// This page, with its period: what it refreshes from.
@@ -335,11 +394,8 @@ pub struct HistoryView {
     pub range: String,
     pub totals: Totals,
     pub chart: Chart,
-    /// The period before, none past what is kept.
-    pub earlier: Option<String>,
-    /// The period after and the latest, for a past one.
-    pub later: Option<String>,
-    pub latest: Option<String>,
+    /// Earlier (none past what is kept), later and the latest beside the periods.
+    pub steps: [Step; 3],
 }
 
 impl HistoryView {
@@ -360,7 +416,6 @@ impl HistoryView {
         } else {
             format!("last {}", period.label())
         };
-        let later = since + span;
         HistoryView {
             periods: Period::SCHEDULE
                 .into_iter()
@@ -381,13 +436,9 @@ impl HistoryView {
                 |p, at| params.range(id, p, Some(at)),
             ),
             range,
-            earlier: (since - span >= now - HISTORY_KEPT)
-                .then(|| params.range(id, period, Some(since - span))),
-            later: past.then(|| {
-                let at = (later < period.latest(now)).then_some(later);
+            steps: steps(period, since, now, HISTORY_KEPT, |at| {
                 params.range(id, period, at)
             }),
-            latest: past.then(|| params.range(id, period, None)),
         }
     }
 }
@@ -404,11 +455,14 @@ impl ScheduleDetailView {
         let id = view.schedule_id.as_str();
         let page = usize::from(RUNS_PAGE);
         let more = runs.len() > page;
+        let tz = JobSchedule::from_row(&view.rule, &view.tz, view.until)
+            .map_or(jiff::tz::TimeZone::UTC, |schedule| schedule.tz);
+        let clock = RunClock::new(&tz, now);
         let runs: Vec<RunView> = runs
             .iter()
             .take(page)
             .map(|job| {
-                let (rule_at, rule_title) = rule_time(job.rule_at, now);
+                let (rule_at, rule_title) = clock.rule_at(job.rule_at);
                 RunView {
                     row: JobRowView::new(job, now),
                     rule_at,
@@ -428,6 +482,7 @@ impl ScheduleDetailView {
             .href(id)
         });
         ScheduleDetailView {
+            zone: clock.zone.to_owned(),
             row: ScheduleRowView::new(view, now),
             request: RequestView::new(
                 &view.meta,
@@ -569,33 +624,66 @@ mod tests {
     }
 
     #[test]
+    fn a_run_reads_its_rule_time_on_the_clock_of_its_schedule() {
+        let now = at("2026-12-16T13:11:00Z");
+        let berlin = jiff::tz::TimeZone::get("Europe/Berlin").expect("zone");
+        let clock = RunClock::new(&berlin, now);
+        let (text, title) = clock.rule_at(Some(at("2026-12-16T13:00:00Z")));
+        assert_eq!(text, "14:00:00");
+        assert_eq!(
+            title,
+            "2026-12-16 14:00:00 Europe/Berlin (+01:00) · 11 min ago"
+        );
+        // midnight in Berlin is the day after, though UTC is still on the 16th
+        let (text, _) = clock.rule_at(Some(at("2026-12-16T23:30:00Z")));
+        assert_eq!(text, "Dec 17 00:30");
+        assert_eq!(clock.rule_at(None).0, "run now");
+        // the night the clock turns back, 02:30 comes twice: the offset tells which
+        let (first, second) = (
+            clock.rule_at(Some(at("2026-10-25T00:30:00Z"))).1,
+            clock.rule_at(Some(at("2026-10-25T01:30:00Z"))).1,
+        );
+        assert!(
+            first.starts_with("2026-10-25 02:30:00 Europe/Berlin (+02:00)"),
+            "{first}"
+        );
+        assert!(
+            second.starts_with("2026-10-25 02:30:00 Europe/Berlin (+01:00)"),
+            "{second}"
+        );
+    }
+
+    #[test]
     fn history_steps_through_periods_back_to_what_is_kept() {
         let now = at("2026-12-16T13:11:00Z");
         let latest = PageParams::parse(None);
         let since = latest.period.since(now, None);
         let h = HistoryView::new("s", &[], &latest, since, now);
+        let hrefs = |h: &HistoryView| h.steps.each_ref().map(|s| s.href.clone());
+        let [earlier, later, newest] = hrefs(&h);
         assert_eq!(
-            h.earlier.as_deref(),
+            earlier.as_deref(),
             Some("/ui/schedules/s?at=2026-12-14T14:00:00Z")
         );
-        assert_eq!((h.later, h.latest), (None, None), "the latest has no later");
+        assert_eq!((later, newest), (None, None), "the latest has no later");
         assert_eq!(h.range, "last 24 hours");
 
         let past = PageParams::parse(Some("period=1h&at=2026-12-16T11:00:00Z&before=7"));
         let since = past.period.since(now, past.at);
         let h = HistoryView::new("s", &[], &past, since, now);
+        let [_, later, newest] = hrefs(&h);
         assert_eq!(
-            h.later.as_deref(),
+            later.as_deref(),
             Some("/ui/schedules/s?period=1h&at=2026-12-16T12:00:00Z"),
             "a step drops the page of runs"
         );
-        assert_eq!(h.latest.as_deref(), Some("/ui/schedules/s?period=1h"));
+        assert_eq!(newest.as_deref(), Some("/ui/schedules/s?period=1h"));
         assert_eq!(h.range, "Dec 16 11:00 – 12:00 UTC");
 
         let oldest = PageParams::parse(Some("period=24h&at=2026-11-16T14:00:00Z"));
         let since = oldest.period.since(now, oldest.at);
         let h = HistoryView::new("s", &[], &oldest, since, now);
-        assert_eq!(h.earlier, None, "nothing is kept before 30 days");
+        assert_eq!(hrefs(&h)[0], None, "nothing is kept before 30 days");
     }
 
     #[test]

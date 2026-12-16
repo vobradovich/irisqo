@@ -22,7 +22,7 @@
           <span><span class="sr-only">Job </span><a href="/ui/jobs/{{ job.id }}" class="mono">{{ job.id }}</a></span>
           <span><span class="status {{ job.status }}"><span>{{ job.status.label() }}</span></span></span>
           <span class="request"><span class="method mono">{{ job.method }}</span><span class="url mono">{{ job.url }}</span></span>
-          <span class="mono"><span class="sr-only">Attempt </span>{{ job.attempt }}</span>
+          {% let status = job.status %}{% let segments = job.segments %}{% let attempt = job.attempt %}{% include "ui/partials/attempts.html" %}
           <span class="muted" title="{{ job.due_title }}"><span class="sr-only">When </span>{{ job.due }}{% if let Some(took) = job.took %} · <span title="Duration of the last attempt">{{ took }}</span>{% endif %}</span>
           <span class="cell-copy"><span class="sr-only">Key </span><span class="mono muted key" title="{{ job.key|or_empty }}">{{ job.key|or_empty }}</span>{% if let Some(k) = job.key %}{{ c::copy(k, "key") }}{% endif %}</span>
           {%- if let Some(parent) = job.parent_id %}
