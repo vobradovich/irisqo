@@ -79,8 +79,7 @@ async fn pages_use_only_embedded_assets(pool: PgPool) -> anyhow::Result<()> {
     );
     assert!(!html.contains("style=\""), "no inline styles");
     for asset in [
-        "/ui/assets/htmx-4.0.1.min.js",
-        "/ui/assets/pico-2.1.1.classless.min.css",
+        "/ui/assets/htmx-4.0.2.min.js",
         "/ui/assets/app.css",
         "/ui/assets/theme.js",
         "/ui/assets/ui.js",

@@ -16,15 +16,9 @@ struct Asset {
 
 const ASSETS: &[Asset] = &[
     Asset {
-        name: "htmx-4.0.1.min.js",
+        name: "htmx-4.0.2.min.js",
         content_type: "text/javascript; charset=utf-8",
-        bytes: include_bytes!("../../../assets/vendor/htmx-4.0.1.min.js"),
-        immutable: true,
-    },
-    Asset {
-        name: "pico-2.1.1.classless.min.css",
-        content_type: "text/css; charset=utf-8",
-        bytes: include_bytes!("../../../assets/vendor/pico-2.1.1.classless.min.css"),
+        bytes: include_bytes!("../../../assets/vendor/htmx-4.0.2.min.js"),
         immutable: true,
     },
     Asset {

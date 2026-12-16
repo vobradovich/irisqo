@@ -311,7 +311,7 @@ followed.
 
 ## UI
 `/ui` serves a server-rendered UI (`/` sends a browser there): Askama templates, [htmx](https://htmx.org) for the partial updates and
-[Pico CSS](https://picocss.com) for the base styles. Both are compiled into the binary (`assets/`), so
+a stylesheet of its own (`assets/app.css`, in cascade layers). Both are compiled into the binary (`assets/`), so
 there is nothing to fetch from a CDN, and the pages carry a strict `Content-Security-Policy`
 (no inline scripts or styles). The New job form builds the same `/to/` request as the API and goes
 through the same validation; its preview shows that request. The form goes only in POST bodies, its

@@ -9,7 +9,7 @@
       <tr>
         <td><a href="/ui/jobs/{{ job.id }}" class="mono">{{ job.id }}</a></td>
         <td><span class="status {{ job.status }}"><span>{{ job.status }}</span></span></td>
-        <td class="request"><span class="method mono">{{ job.method }}</span> <span class="url mono">{{ job.url }}</span></td>
+        <td><div class="request"><span class="method mono">{{ job.method }}</span> <span class="url mono">{{ job.url }}</span></div></td>
         <td class="num mono">{{ job.attempt }}</td>
         <td class="num mono">{{ job.took }}</td>
       </tr>
