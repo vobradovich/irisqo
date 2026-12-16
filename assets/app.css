@@ -365,6 +365,7 @@
   .live,
   nav.segmented ul,
   .period-nav,
+  .row-actions,
   button.secondary,
   a[role="button"].secondary {
     background: var(--glass);
@@ -822,6 +823,7 @@
      steps through a schedule's history) in one glass frame, a quarter rem inside it */
   nav.segmented ul,
   .period-nav,
+  .row-actions,
   .live {
     display: flex;
     flex-wrap: wrap;
@@ -836,7 +838,7 @@
     font-weight: 600;
   }
   .live-toggle,
-  .period-nav a[role="button"].secondary {
+  :is(.period-nav, .row-actions) :is(a[role="button"], button).secondary {
     display: inline-grid;
     place-items: center;
     flex: none;
@@ -852,7 +854,11 @@
     line-height: 0;
     transition: background-color 0.2s, color 0.2s;
   }
-  :is(.live-toggle, .period-nav a[role="button"].secondary):hover { background: var(--hover); color: var(--text); }
+  :is(.live-toggle, :is(.period-nav, .row-actions) :is(a[role="button"], button).secondary):hover { background: var(--hover); color: var(--text); }
+  /* the actions of a row of a table: round icon buttons in one pill, a destructive one last */
+  .row-actions { display: inline-flex; flex-wrap: nowrap; }
+  .row-actions form { margin: 0; }
+  td:has(> .row-actions) { text-align: right; }
   nav.segmented li { padding: 0; }
   nav.segmented a {
     display: block;
