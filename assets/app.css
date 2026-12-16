@@ -894,6 +894,27 @@
   }
   .filters select { min-width: 10rem; }
   .filters button { width: auto; padding-block: 0; padding-inline: 1.25rem; }
+  /* what only a page without scripts needs (ui.js marks the page .js): a Filter button */
+  .js .no-js-only { display: none; }
+  .pager > small { align-self: center; margin-right: auto; }
+  /* while the search runs (hx-indicator) a spinner stands in for its magnifier, at the left:
+     the right end keeps the clear button of the field */
+  .search-field { position: relative; display: block; }
+  .search-field:has(.htmx-request) input { background-image: none; }
+  .spinner {
+    position: absolute;
+    top: 50%;
+    left: 1.125rem;
+    width: 1rem;
+    height: 1rem;
+    margin-top: -0.5rem;
+    border: 2px solid var(--line);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 0.7s linear infinite;
+    pointer-events: none;
+  }
+  @keyframes spin { to { transform: rotate(1turn); } }
 
   /* Jobs: the stats and the list are one block that the page polls (#jobs-live), and the
      filters stay outside it so that typing in the search is never interrupted. The block

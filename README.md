@@ -341,7 +341,7 @@ behind a proxy). A page of another site cannot make a user's browser post to it 
 </table>
 
 - **Jobs** (the screenshot at the top): the queue stats and the jobs by state (scheduled, retrying, waiting, enqueued,
-  processing, completed, failed, cancelled), searchable by id, key or URL; a finished job shows the duration of its last attempt; a row opens its history in place.
+  processing, completed, failed, cancelled), searchable by id, key or URL as one types (a part of a URL from 3 characters; with the finished jobs in the list, through the newest 200 000 job ids, then the next ones on request, with a 3 s deadline and a refresh every 5 s); a finished job shows the duration of its last attempt; a row opens its history in place.
   The Live badge in the header refreshes the lists every 2 s (5 s on Instances) and pauses them.
 - **Job**: the request, the result, the history, the time of its schedule's rule; retry, clone, cancel, delete; copy buttons for the key,
   flow, trace and bodies. With `--trace-url` (e.g. `http://localhost:5080/web/traces?trace_id={trace_id}`)

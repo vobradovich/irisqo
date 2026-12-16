@@ -29,6 +29,9 @@
     dialog.showModal();
   });
 
+  // The page runs scripts: what only a page without them needs is hidden (.no-js-only)
+  document.documentElement.classList.add("js");
+
   // Polling (hx-trigger="every …") skips its turns while the tab is hidden: no queries for a page
   // nobody sees. The next turn after the tab shows again brings it up to date.
   document.addEventListener("htmx:before:request", (event) => {
