@@ -4,8 +4,8 @@
 
 <h1>irisqo: a self-hosted HTTP job queue on Postgres</h1>
 
-<p>A job is an <strong>HTTP request</strong>. Retries, delays, cron and concurrency live in irisqo,
-not in an in-process job SDK. Like QStash or Zeplo, but on <strong>your</strong> Postgres,
+<p>A job is an <strong>HTTP request</strong>. irisqo stores it in Postgres and handles delivery,
+retries, scheduling and concurrency. Like QStash or Zeplo, but on <strong>your</strong> Postgres,
 calling <strong>your</strong> services.</p>
 
 <p align="center">
@@ -32,13 +32,8 @@ calling <strong>your</strong> services.</p>
 
 ---
 
-```http
-POST https://irisqo/to/https://orders.internal/api/sync
-Authorization: Bearer …
-Irisqo-Forward-Authorization: Bearer …
-```
-
-**Status:** early product (usable PoC). Core delivery works; items under Planned are in progress.  
+**Status:** beta: delivery, retries, schedules, the API and the outbox are stable and change only by adding;
+flows may still change their design.  
 **License:** MIT.
 
 ## Quick start
@@ -57,14 +52,22 @@ curl -i -X POST 'http://localhost:8102/to/https://postman-echo.com/post' \
 # location: /api/v1/jobs/1
 ```
 
-The job is sent in a moment; its result is at `http://localhost:8102/api/v1/jobs/1/result`, and the UI is at
-<http://localhost:8102/ui>. The API and the UI are open until you set `--api-token`
-(see [Authentication](#authentication)), so the port is bound to `127.0.0.1`: set `IRISQO_API_TOKEN` in
-`docker-compose.yml` before publishing it to other hosts.
+The target gets only the `Irisqo-Forward-*` headers, without the prefix: the caller's own
+`Authorization` stays with irisqo ([Headers](#headers)).
 
-With your own Postgres, take the single binary of your platform from a
-[release](https://github.com/vobradovich/irisqo/releases): Linux amd64 and arm64 (static, any distribution),
-macOS arm64 and amd64, Windows amd64; `checksums.txt` has their SHA-256.
+```http
+POST http://localhost:8102/to/https://orders.internal/api/sync
+Authorization: Bearer …
+Irisqo-Forward-Authorization: Bearer …
+```
+
+Append `/result` to the returned `Location` to read the result. Open <http://localhost:8102/ui> to follow the job.
+Compose binds to `127.0.0.1`. The API and UI are open by default. Set
+[`IRISQO_API_TOKEN`](#authentication) in `docker-compose.yml` before exposing the port to other hosts.
+
+To use your own Postgres, download a [release](https://github.com/vobradovich/irisqo/releases).
+The archives cover Linux (static) and macOS on amd64 and arm64, and Windows on amd64.
+`checksums.txt` lists the SHA-256 hashes.
 
 ```bash
 curl -LO https://github.com/vobradovich/irisqo/releases/latest/download/irisqo-linux-amd64.zip
@@ -84,8 +87,8 @@ The first start creates the schema. On a small builder (a 2 GiB VM) add `--build
 
 ### Outbox (embedded mode)
 
-irisqo in the service's own database is a ready transactional outbox for HTTP: the transaction that changes
-the order also queues the request, and irisqo delivers it, at least once.
+Run irisqo in your service's database. Queue the HTTP request in the same transaction as the order.
+If the transaction commits, irisqo delivers the request at least once.
 
 ```sql
 BEGIN;
@@ -94,41 +97,32 @@ SELECT irisqo.enqueue_v1('{"url": "https://billing.internal/orders/42", "key": "
 COMMIT;  -- a ROLLBACK takes the job with it
 ```
 
-What it gives and what it does not (order), the rights, sidecar or deployment: [docs/outbox.md](docs/outbox.md).
-Runnable with `docker compose up`: [examples/outbox](examples/outbox/docker-compose.yml).
+See [Outbox](docs/outbox.md) for permissions and deployment. Run `docker compose up` in
+[examples/outbox](examples/outbox/docker-compose.yml) to try it.
 
 ### Design
 
-- Postgres Backend: 14–18
-- Claim with `FOR UPDATE SKIP LOCKED`
-- KISS
-- DRY: outbox in Postgres, not reimplemented in every service
+Postgres 14–18 stores the queue. Workers claim jobs with `FOR UPDATE SKIP LOCKED`.
+Multiple instances can share a queue. Heartbeats renew leases and the scheduler recovers abandoned jobs.
+Delivery is [at least once](#delivery-guarantees). Jobs can run out of order.
 
 ### Features
 
 #### Working now
 
-- [x] Persistent queue on Postgres
-- [x] Multi-instance scaling (heartbeats, lock reaping, graceful shutdown)
-- [x] Retries with backoff, delays, timeouts
-- [x] Schedules: interval and cron, time zones, `until`; declared by `PUT /api/v1/schedules/{id}`, or by a job with `cron` or `interval` (`POST /api/v1/jobs`, `/to/`), whose `key` is the id
-- [x] Proxy enqueue via `/to/{url}`, idempotency with `_key`
-- [x] Jobs and schedules API (cancel, retry); a job as JSON (`POST /api/v1/jobs`), described by OpenAPI (`/api/v1/openapi.json`)
-- [x] A transactional outbox (embedded mode): `enqueue_v1(job jsonb)` in the service transaction, irisqo in the service database ([docs/outbox.md](docs/outbox.md))
-- [x] Flow keys (beta: the design may change): per-key concurrency, rate, pause; undeclared keys default to 1; no order guarantee; `PUT /api/v1/flows/{id}`, Flows UI
-- [x] Server-rendered UI (htmx, Pico CSS, no CDN)
-- [x] OpenTelemetry (traces, metrics, logs over OTLP), Prometheus `/metrics`
-- [x] SSRF protections, bearer auth, `problem+json` errors
-- [x] Signed deliveries: `Irisqo-Signature` on every delivery, with the keys of `--signing-key` ([docs/callbacks.md](docs/callbacks.md#signature))
-- [x] Callbacks of jobs: `webhook` (Standard Webhooks, signed) and `relay` (the response on to the next service, signed as any delivery) ([docs/callbacks.md](docs/callbacks.md))
-- [x] Roles: `--roles api,ui,worker,scheduler,retention` scale the parts apart; Docker image
-- [x] Migrations by the built-in migrator, or as a deploy step (`irisqo migrations run`)
-- [x] Retention per class: `--retention` for the completed and cancelled jobs, `--retention-failed` for the dead letters
+- Queue requests by URL, JSON or SQL. Use a key to prevent duplicate jobs.
+- Set delays, timeouts and retry policies. Schedule recurring jobs by interval or cron, with a time zone and end time.
+- Limit concurrency and rate per [flow](docs/flow-control-v1.md) or pause a flow (beta).
+  Undeclared flow keys allow one job at a time.
+- [Send callbacks](docs/callbacks.md) as Standard Webhooks or relay the response to another service.
+  Optionally sign deliveries and callbacks.
+- Manage jobs, schedules and flows through the [API](#api) or [UI](#ui).
+- Restrict [targets](#targets) and require [authentication](#authentication).
+- Run [roles](#roles) separately, configure [migrations](#migrations) and keep failed jobs longer.
+- Export [telemetry](#telemetry) over OTLP or expose Prometheus metrics.
 
 #### Planned
 
-- [ ] Per-host limit of the targets
-- [ ] Schedules: run now
 - [ ] Batches (`POST /api/v1/jobs/batch`: an array in one transaction)
 - [ ] Bulk actions (cancel, retry, delete by a filter)
 - [ ] Helm chart
@@ -138,29 +132,28 @@ Runnable with `docker compose up`: [examples/outbox](examples/outbox/docker-comp
 
 - [JSON v1](docs/json-v1.md): the job, its retry, callback and schedule
 - [SQL](docs/sql.md): the schema, transactional enqueue (`enqueue_v1`) and the Postgres settings
-- [Outbox](docs/outbox.md): a transactional outbox in the service database (embedded mode); what it gives, order, rights, sidecar or deployment
+- [Outbox](docs/outbox.md): ordering, permissions and deployment
 - [Callbacks](docs/callbacks.md): `webhook` and `relay`, signatures, delivery
 - [Flow control v1](docs/flow-control-v1.md): flows, concurrency and rate (beta)
 - [Migrations](docs/migrations.md): runs, privileges, poolers
 - [Problems](docs/problems.md): the errors of the API
-- [.NET example](examples/irisqo-dotnet): an ASP.NET Core service whose activities are its own endpoints: `enqueue_v1` in an EF Core transaction, the client, signed deliveries without repeats
+- [.NET example](examples/irisqo-dotnet): EF Core transactions, signed deliveries and deduplication in ASP.NET Core
 
 
 ## API
 
 ### Queue
-To queue a request, simply prefix a request with {{host}}/to/ and we’ll queue and forward the request with the exact same method/body/query.
-```
+Prefix the target URL with `/to/`. irisqo keeps the method and body, reads
+[queue parameters](docs/json-v1.md#to) such as `_key` and `_retry`, and forwards the remaining query parameters.
+
+```http
 @host=http://localhost:8102
 
-###
 GET {{host}}/to/https://postman-echo.com/get
 ```
 
-Response Headers
-- `irisqo-job-id` - this is the ID of the request job
-- `irisqo-schedule-id` - ID of the new schedule
-- `irisqo-job-key` - the key of the job, as a delivery names it: `_key` as given, or `{schedule-id}-{ulid}` for a schedule run (with `_key`, the schedule id is `_key`).
+The response includes `irisqo-job-id` and, when available, `irisqo-schedule-id` and `irisqo-job-key`.
+For a schedule, `_key` sets the schedule ID. Each run gets a new key, `{schedule-id}-{ULID}`.
 
 ### Headers
 The target gets only the body headers (`Content-Type`, `Content-Encoding`, `Content-Language`) and the
@@ -173,49 +166,42 @@ Irisqo-Forward-Authorization: Bearer token-for-the-target
 Content-Type: application/json
 ```
 
-The forwarded headers are stored for the target and never given back: the API
-(`GET /api/v1/jobs/{id}`) and the UI show their names, and the values of the open ones only
-(`Content-Type`, `Content-Encoding`, `Content-Language`, `Accept`, `Accept-Encoding`,
-`Accept-Language`, `User-Agent`, `Cache-Control`); any other value reads `••••`.
+The API and UI show header names but mask values with `••••` except for `Content-Type`,
+`Content-Encoding`, `Content-Language`, `Accept`, `Accept-Encoding`, `Accept-Language`,
+`User-Agent` and `Cache-Control`.
 
-Every delivery also carries:
-- `Irisqo-Job-Id` - the job, the same on every attempt and signed: delivery is at least once, use it to drop repeats of a delivery;
-- `Irisqo-Attempt` - the attempt, from 0; a job released at a shutdown keeps its attempt, so a delivery the shutdown cut off is repeated with the same one;
-- `Irisqo-Job-Key` - the `key` of the job, when it has one in ASCII (a schedule run: `{schedule}-{ULID}`): the service's own, use it to drop repeats of the work (the same work queued again); not signed;
-- `Irisqo-Schedule-Id` - the schedule of a schedule run (every run is a new job);
-- `Irisqo-Scheduled-At` - unix seconds, the time of a schedule run by its rule, the same on every attempt (a run late
-  after downtime has the time of the rule, not of its start); a run started by hand (`…/run`) has none; not signed;
-- `Irisqo-Timestamp` - unix seconds, taken on every attempt: two attempts in one second can have the same time and signature, so drop repeats by `Irisqo-Job-Id`;
-- `Irisqo-Signature` - with `--signing-key`, `v1,<base64>`: HMAC-SHA256 of `{Irisqo-Job-Id}.{Irisqo-Timestamp}.{body}`, so the target checks that irisqo sent it ([Signature](docs/callbacks.md#signature));
-- `traceparent`/`tracestate` - the trace context (see Telemetry).
+Use `Irisqo-Job-Id` to deduplicate deliveries. Two attempts within a second can share a timestamp and signature.
+
+| Delivery header | Meaning |
+|---|---|
+| `Irisqo-Job-Id` | Stable across attempts |
+| `Irisqo-Attempt` | Starts at 0. Shutdown can cause the same attempt to run again |
+| `Irisqo-Job-Key` | ASCII job key, if present. Use it to identify repeated work. Unsigned |
+| `Irisqo-Schedule-Id` | Schedule that created the job, if any |
+| `Irisqo-Scheduled-At` | Scheduled time in Unix seconds, even after downtime. Absent for manual runs. Unsigned |
+| `Irisqo-Timestamp` | Unix seconds at delivery |
+| `Irisqo-Signature` | With `--signing-key`, a [signature](docs/callbacks.md#signature) per key, formatted as `v1,<base64>`. HMAC-SHA256 covers `{Irisqo-Job-Id}.{Irisqo-Timestamp}.{body}` |
+| `traceparent`, `tracestate` | [Trace context](#traces) |
+
+[Webhook callbacks](docs/callbacks.md) use Standard Webhooks headers.
 
 ### Retries
-Automatically retry requests that fail by adding the `_retry` query parameter.
-```
-GET {{host}}/to/https://postman-echo.com/get?_retry=3
-```
+Set `_retry` to the number of retries (up to 9999). By default a job has none.
 
-Retry Backoff: `N|fixed|S` waits `S` seconds before every retry (`N` alone retries at once),
-`N|fibonacci|S` waits `S` × 1, 1, 2, 3, 5, … and `N|exponential|S` waits `S` × 1, 2, 4, 8, …;
-an optional fourth part caps the backoff delay (`N|exponential|S|M`, seconds)
-```
-GET {{host}}/to/https://postman-echo.com/get?_retry=3|fixed|5
+| Example | Wait before each retry |
+|---|---|
+| `_retry=3` | Retry immediately |
+| `_retry=3\|fixed\|5` | 5 seconds |
+| `_retry=3\|fibonacci\|5` | 5, 5, 10 seconds |
+| `_retry=8\|exponential\|2\|300` | Start at 2 seconds and double, capped at 300 seconds |
 
-GET {{host}}/to/https://postman-echo.com/get?_retry=3|fibonacci|5
+For JSON and `enqueue_v1`, use `{"policy":"exponential","count":8,"delay":2,"max_delay":300}`.
+Delays are in seconds, up to 604800 (7 days). Only Fibonacci and exponential policies accept
+`max_delay`. The API also accepts the text forms above. Use `"none"` to disable a callback's default retries.
 
-GET {{host}}/to/https://postman-echo.com/get?_retry=8|exponential|2|300
-```
-
-In JSON (`POST /api/v1/jobs`, `PUT /api/v1/schedules/{id}`, `enqueue_v1`): `retry` is an object,
-`{"policy": "exponential", "count": 8, "delay": 2, "max_delay": 300}` (`policy`: `fixed`, `fibonacci`,
-`exponential`; `max_delay` for the last two; `count` up to 9999, delays up to 604800 seconds (7 days)).
-The API also takes the same text as `_retry`: `"8|exponential|2|300"`, and `"none"`, no retries said
-out loud (`{"policy": "fixed", "count": 0}`): for a callback, whose absent policy is a default of
-its own.
-
-Retried: network errors, timeouts, `408`, `425`, `429` and `5xx`. Any other `4xx` fails the job at once.
-Delays get ±20 % jitter, never come sooner than the response `Retry-After` (seconds or HTTP-date),
-and are capped at 24 hours unless the policy sets them (`delay` of `fixed`, `max_delay`).
+irisqo retries network errors, timeouts, HTTP 408, 425, 429 and 5xx. Other 4xx responses fail immediately.
+Delays vary by up to 20%. The default cap is 24 hours. A fixed delay can be longer.
+`Retry-After` (seconds or HTTP date) sets a minimum wait up to the policy cap.
 
 ### Timeout
 `_timeout` sets the request timeout in milliseconds (default `--timeout`, 3000), capped by `--max-timeout` (default 300000).
@@ -227,25 +213,31 @@ GET {{host}}/to/https://postman-echo.com/get?_delay=5
 ```
 
 ### Jobs and schedules
-```
-POST   {{host}}/api/v1/jobs                       a job as JSON: url (http, https; noop://… is the noop sink), method (POST), retry, timeout, delay | at, flow_key, priority, headers, body | body_base64, key, callback; cron | interval, tz, until
-GET    {{host}}/api/v1/jobs/{id}                  the job
-GET    {{host}}/api/v1/jobs/{id}/result           its result
-GET    {{host}}/api/v1/jobs/{id}/history          its history
-POST   {{host}}/api/v1/jobs/{id}/cancel           a pending job ends as cancelled (409 when running or done)
-POST   {{host}}/api/v1/jobs/{id}/retry            a processed job runs once more (409 when pending or running)
-DELETE {{host}}/api/v1/jobs/{id}
-POST   {{host}}/api/v1/schedules/{id}/pause       pause, and cancel the pending run
-POST   {{host}}/api/v1/schedules/{id}/resume      resume a paused or stopped schedule
-POST   {{host}}/api/v1/schedules/{id}/run         run now: a new job of the declaration; the next run keeps its time
-PUT    {{host}}/api/v1/schedules/{id}             create or update a schedule: the fields of a job and cron | interval, tz, until
-DELETE {{host}}/api/v1/schedules/{id}
-```
-A new job or schedule returns `201 Created`, an existing one `200 OK`: a repeated job key returns that job while the
-job is kept (`--retention`, `--retention-failed` for a failed one); once it is deleted, the same key creates a new
-job. An unchanged schedule declaration changes nothing, so a service can declare its schedules at every start
-without replacing a pending run or lifting a pause. A changed one replaces the pending run, unless the schedule is paused; a
-run that has started (running, or waiting for a retry) finishes with its own request, and the next run is the new one. See [JSON v1](docs/json-v1.md#schedules).
+All paths below start with `/api/v1`. See [JSON v1](docs/json-v1.md) for fields and examples.
+
+| Request | Action |
+|---|---|
+| `GET /jobs`, `GET /jobs/{id}` | List jobs or read one |
+| `POST /jobs` | Submit a JSON job. The method defaults to POST. Use HTTP, HTTPS or `noop://…` for a job that completes without a request |
+| `GET /jobs/{id}/result`, `GET /jobs/{id}/result/raw` | Read the result or raw response body |
+| `GET /jobs/{id}/history` | Read job history |
+| `POST /jobs/{id}/cancel` | Cancel a pending job, otherwise return 409 |
+| `POST /jobs/{id}/retry` | Run a processed job again, otherwise return 409 |
+| `DELETE /jobs/{id}` | Delete a job |
+| `GET /schedules`, `GET /schedules/{id}` | List schedules or read one |
+| `PUT /schedules/{id}` | Create or update a schedule |
+| `POST /schedules/{id}/pause` | Pause and cancel the pending run |
+| `POST /schedules/{id}/resume` | Resume a paused or stopped schedule |
+| `POST /schedules/{id}/run` | Run now without moving the next run |
+| `DELETE /schedules/{id}` | Delete a schedule |
+
+A new job or schedule returns `201 Created`. An existing one returns `200 OK`.
+Reusing a job key returns the same job until retention or deletion removes it.
+
+Use `cron` or `interval` to [declare a schedule](docs/json-v1.md#schedules) with PUT, a JSON job or
+`/to/` (`_cron` or `_interval`). For job submissions, the key becomes the schedule ID.
+Repeating a declaration preserves the pending run and any pause. Changing it replaces the pending run
+unless paused. Running jobs and retries finish with their original request.
 
 `cron` has 5 fields (`minute hour day month weekday`) or 6 with seconds first; weekdays are
 `0`–`7` from Sunday (`0` and `7`) or names (`MON`). It runs by the clock of `tz` (an IANA name,
@@ -253,9 +245,11 @@ default UTC), as cron does when the clock changes: a fixed time that is there tw
 the first; one that is not there runs when the clock jumps over it; a frequent rule (`*/15 * * * *`,
 `0 * * * *`) runs at the times the clock shows.
 
-All endpoints, with their fields and responses, are in the OpenAPI description: `GET {{host}}/api/v1/openapi.json`.
-The same description is checked in as [docs/openapi.yaml](docs/openapi.yaml), the contract the SDKs are generated from (`UPDATE_SPEC=1 cargo test` refreshes it); `irisqo openapi` prints it as JSON.
-For the generators that do not read OpenAPI 3.1 or its unions (NSwag, Refitter, Kiota), [docs/openapi-3.0.yaml](docs/openapi-3.0.yaml) is the same API in 3.0, stricter: `retry` is only the object, `at` and `until` only a time, a tagged union (`JobRetry`, the `sink` of `JobMeta`, the `result` of `JobResultMeta`) is one object with the tag as an enum.
+The API also lists instances and undeclared flows, and lets you list, read, create, update, pause,
+resume and delete flows. See [OpenAPI 3.1](docs/openapi.yaml), `GET /api/v1/openapi.json` or
+`irisqo openapi`. Run `UPDATE_SPEC=1 cargo test` to refresh the specs.
+[OpenAPI 3.0](docs/openapi-3.0.yaml) simplifies unions for code generators. It uses objects for
+`retry`, timestamps for `at` and `until`, and enum tags for variants.
 
 ### Errors
 Errors are `application/problem+json` ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)).
@@ -273,34 +267,26 @@ Invalid job parameters are rejected with `400` and every problem at once:
   "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"
 }
 ```
-A missing job, result or schedule is a `404` with a `detail` (a `GET` of a job not processed yet has
-no result either; a `DELETE` of a missing one stays `204`). Other errors carry only their status,
-with `trace_id`: see [docs/problems.md](docs/problems.md).
+A missing resource or unavailable result returns `404` with a reason in `detail`.
+Deleting a missing job or schedule returns `204`. See [Problems](docs/problems.md).
 
 ### Authentication
-With `--api-token` (better `IRISQO_API_TOKEN`: a flag shows in `ps`) the API (`/to/*`, `/api/v1/*`)
-asks for `Authorization: Bearer <token>`; without it or with a wrong one the answer is a `401`
-problem with `WWW-Authenticate: Bearer`. Several tokens, comma separated, let a new one roll out
-before the old one goes; each needs at least 16 characters (`openssl rand -hex 32`).
 
-```http
-POST {{host}}/to/https://postman-echo.com/post
-Authorization: Bearer {{token}}
-```
+Outside development, irisqo logs a warning if authentication is disabled.
+Set `IRISQO_API_TOKEN` to require `Authorization: Bearer <token>` on `/to/*` and `/api/v1/*`.
+Missing or invalid credentials return `401` with `WWW-Authenticate: Bearer`.
+Each token needs at least 16 characters. Generate one with `openssl rand -hex 32`.
+For rotation, list both tokens separated by a comma, then remove the old one.
+`/live`, `/ready` and `/metrics` require no token.
 
-The caller's `Authorization` stays here: only `Irisqo-Forward-*` headers reach the target.
-`/live`, `/ready` and `/metrics` need no token. Without a token the API and the UI are open, and an instance
-outside development says so in its log at start.
-
-The UI asks for the same token at `/ui/login` and keeps a pass in an `HttpOnly` cookie: the token's
-HMAC of an expiry a week ahead, not the token itself, `SameSite=Lax`, and `Secure` behind an HTTPS
-proxy (`X-Forwarded-Proto: https`). A pass lasts until it expires or its token is removed from
-`--api-token`; the button in the header logs out.
+Sign in at `/ui/login` with the same token. The `HttpOnly`, `SameSite=Lax` cookie holds an expiry
+signed with the token. It expires after a week or becomes invalid when you remove the token.
+Behind an HTTPS proxy, set `X-Forwarded-Proto: https` for a `Secure` cookie. Log out from the header.
 
 ### Targets
 Outside development a job cannot call a non-public address: loopback, the private networks
 (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), link-local (`169.254/16` with the cloud metadata
-service, `fe80::/10`), CGNAT, multicast and the other reserved ranges. An IP address or `localhost`
+service, `fe80::/10`), CGNAT, multicast and the other reserved ranges. A blocked IP address or `localhost`
 in the URL is refused when the job is created (`400`, `url`: `is a private address`). A host name is
 checked when it is resolved, and the connection goes only to the addresses that pass: a job whose
 name resolves only to private addresses fails without retries (`Blocked target`). Redirects are not
@@ -310,106 +296,100 @@ followed.
 `--env development` allows every address.
 
 ## UI
-`/ui` serves a server-rendered UI (`/` sends a browser there): Askama templates, [htmx](https://htmx.org) for the partial updates and
-a stylesheet of its own (`assets/app.css`, in cascade layers). Both are compiled into the binary (`assets/`), so
-there is nothing to fetch from a CDN, and the pages carry a strict `Content-Security-Policy`
-(no inline scripts or styles). The New job form builds the same `/to/` request as the API and goes
-through the same validation; its preview shows that request. The form goes only in POST bodies, its
-preview too: a header value typed in it stays out of URLs and their logs. Clone fills it with the request of a job,
-Edit of a schedule with its declaration, in the zone of the schedule:
-a hidden header value shows as `••••` and stays as it is while the URL keeps its origin (another
-origin needs it typed again), and the callback, which the form has no fields for, is kept. A schedule
-changed since its form was opened is not overwritten: the form asks to open it again.
-The theme follows the system setting; the switch in the header picks light or dark instead, kept in
-the browser (`assets/theme.js`; with `assets/copy.js`, the copy buttons, the only scripts besides htmx).
-A request of the UI that changes something (a form, cancel, delete, pause) must come from the UI
-itself: the browser's `Sec-Fetch-Site`, or else its `Origin` against the host (`X-Forwarded-Host`
-behind a proxy). A page of another site cannot make a user's browser post to it (`403`).
+Open `/ui` or follow the redirect from `/`. Askama renders the pages and [htmx](https://htmx.org)
+updates them in place. The binary includes all scripts and the layered stylesheet (`assets/app.css`).
+The content security policy blocks inline scripts and styles.
 
-<table>
-  <tr>
-    <td width="50%"><a href="docs/screenshots/job.png"><img src="docs/screenshots/job.png" alt="Job: the request, the result and the history"></a><br><sub>Job</sub></td>
-    <td width="50%"><a href="docs/screenshots/new-job.png"><img src="docs/screenshots/new-job.png" alt="New job: the form and the same request with the API"></a><br><sub>New job</sub></td>
-  </tr>
-  <tr>
-    <td width="50%"><a href="docs/screenshots/schedules.png"><img src="docs/screenshots/schedules.png" alt="Schedules: rule, next and last run"></a><br><sub>Schedules</sub></td>
-    <td width="50%"><a href="docs/screenshots/flows.png"><img src="docs/screenshots/flows.png" alt="Flows: limits, waiting and running jobs"></a><br><sub>Flows</sub></td>
-  </tr>
-  <tr>
-    <td colspan="2"><a href="docs/screenshots/instances.png"><img src="docs/screenshots/instances.png" alt="Instances: the processes on the queue"></a><br><sub>Instances</sub></td>
-  </tr>
-</table>
+Lists switch to cards on narrow screens. Rows have icon buttons and confirmations open in a
+`<dialog>` on the page. The theme follows the system until you choose light or dark in the header.
+The browser saves your choice. **Live** pauses or resumes automatic updates. Lists refresh every
+2 seconds by default, or every 5 seconds for Instances and searches that scan job ID windows.
 
-- **Jobs** (the screenshot at the top): the queue stats and the jobs by state (scheduled, retrying, waiting, enqueued,
-  processing, completed, failed, cancelled), searchable by id, key or URL as one types (a part of a URL from 3 characters; with the finished jobs in the list, through the newest 200 000 job ids, then the next ones on request, with a 3 s deadline and a refresh every 5 s); a finished job shows the duration of its last attempt; a row opens its history in place.
-  The Live badge in the header refreshes the lists every 2 s (5 s on Instances) and pauses them.
-- **Job**: the request, the result, the history, the time of its schedule's rule; retry, clone, cancel, delete; copy buttons for the key,
-  flow, trace and bodies. With `--trace-url` (e.g. `http://localhost:5080/web/traces?trace_id={trace_id}`)
-  the trace links to it.
-- **New job**: the form; its preview is the same request with the API.
-- **Schedules**: rule, state, next and last run; pause, resume, run now, edit, delete. The page of a schedule: its declaration (request, headers, body, retry, flow) and its runs, newest first, each with the time of its rule or "run now".
-- **Flows**: declared flows with their limits, waiting and running jobs; create, edit, pause, delete.
-- **Stats**: the finished jobs over an hour by the minute, 6 hours by 5 minutes, 24 hours by the hour, 7 days by 6 hours,
-  30 days by the day (a bar opens its period), retried and released jobs, the average and longest duration; for 24
-  hours at most the slowest jobs and those with the most attempts; the schedules whose last run failed. From 1-minute
-  buckets closed 30 seconds after their end, the latest minutes counted live (once a second at most) ([docs/sql.md](docs/sql.md#stats)); a `--retention` of a few minutes or less
-  deletes jobs before their minute is counted.
-- **Instances**: the irisqo processes on this queue: roles, state, last heartbeat, start, the jobs
-  each holds and its results of the last 24 hours.
-- **Settings**: the options of this instance, read-only; secrets are never shown.
+The UI checks `Sec-Fetch-Site` on writes and falls back to comparing `Origin` with the host
+(`X-Forwarded-Host` behind a proxy). Cross-site writes return `403`.
+
+<p align="center"><img src="docs/screenshots/tour.webp" alt="The pages of the UI in turn: jobs, a job, schedules, a schedule, flows, stats, instances, a new job and the jobs on a phone" width="900"></p>
+<p align="center"><sub>Full size: <a href="docs/screenshots/jobs.png">Jobs</a> · <a href="docs/screenshots/job.png">Job</a> · <a href="docs/screenshots/schedules.png">Schedules</a> · <a href="docs/screenshots/schedule.png">Schedule</a> · <a href="docs/screenshots/flows.png">Flows</a> · <a href="docs/screenshots/stats.png">Stats</a> · <a href="docs/screenshots/instances.png">Instances</a> · <a href="docs/screenshots/new-job.png">New job</a> · <a href="docs/screenshots/phone.png">Jobs on a phone</a></sub></p>
+
+- **Jobs** shows queue totals and filters by state and source. Expand a row for its history.
+  A six-segment bar shows attempts. Finished jobs show the last attempt's duration.
+  Search updates as you type. Numbers match IDs or keys. Other searches need at least three
+  characters and match keys or parts of URLs. When results can include finished jobs, URL search
+  scans the newest 200,000 job IDs with a 3-second deadline. Choose **Search older jobs** for the next window.
+- **Job** shows the request, result, history and scheduled time. Retry, clone, cancel or delete the job.
+  Copy keys, trace IDs and bodies. Set `--trace-url` to link to a trace viewer.
+- **New job** previews the equivalent `/to/` request and uses the same validation. Both preview and
+  submission use POST bodies to keep headers out of URLs. Clone and schedule edits preserve callbacks
+  and masked headers. Re-enter masked values if the target origin changes. Reopen the form if another
+  edit changed the schedule.
+- **Schedules** shows each rule, state, next run and last run. Run now, pause, resume, edit or delete.
+  Open a schedule for its declaration, history chart and runs, newest first. Runs show the scheduled
+  time in the schedule's time zone or “run now”. Choose 1 hour, 6 hours, 24 hours or 7 days.
+- **Flows** shows limits and waiting jobs. Up to 12 slots appear as segments. Larger limits use a progress bar. Create, edit, pause, resume or delete a flow.
+- **Stats** charts finished jobs over 1 hour, 6 hours, 24 hours, 7 days or 30 days.
+  Bars span 1 minute, 5 minutes, 1 hour, 6 hours or 1 day respectively.
+  Both charts have arrows to move between periods. Select a bar to drill down where available.
+  Stats also shows retries, releases, average and longest durations, and schedules whose last run failed.
+  For periods up to 24 hours it lists the slowest jobs and those with the most attempts.
+  [Minute totals](docs/sql.md#stats) close 30 seconds after each minute ends. Recent counts update
+  at most once a second. Very short retention can delete jobs before they count.
+- **Instances** shows roles, state, start time, last heartbeat, held jobs and results from the past 24 hours.
+- **Settings** shows this instance's options read-only and hides secrets.
 
 ## Running
 
 ```bash
-IRISQO_DB_URL=postgres://user:pass@localhost/irisqo cargo run --release -- --help
+cargo run --release -- --help
 ```
 
-| Option | Default | |
+Set `IRISQO_DB_URL` to your Postgres URL. Use environment variables or a `.env` file for secrets
+because command-line arguments can appear in `ps`. Options that take values accept an `IRISQO_`
+variable, for example `IRISQO_MAX_TIMEOUT` or `IRISQO_ENV`. Command-line values take precedence.
+`--no-wake`, `--no-migrate` and `--no-create-schema` are command-line flags only.
+
+| Option | Default | Purpose |
 |---|---|---|
-| `--port` | 8102 | API port |
-| `--workers` | 16 | worker tasks; each holds and runs up to `--prefetch` jobs at once |
-| `--db-url` | — | Postgres URL, `postgres://user:pass@host/db`; better `IRISQO_DB_URL`: a flag shows in `ps`. Required |
-| `--db-connections` | 32 | connections per instance, keep the sum over instances below Postgres `max_connections`. The background services take 2 + worker 2 (3 with `--max-response-size` above 1 MiB) + scheduler 2 + retention 1 of them, + 1 for the promoter with `worker`, `api` or `ui` (8 with every role, 9 with `--max-response-size` above 1 MiB), API and UI the rest |
-| `--db-schema` | irisqo | Postgres schema of the tables and functions, created when missing; `IRISQO_DB_SCHEMA` |
-| `--db-statement-timeout` | — | ms, at most 10000: `statement_timeout` of the background services' connections, so the server ends a statement they gave up on (they wait 10 s at most for any call). Not through PgBouncer, which refuses it; with or without it, set `idle_in_transaction_session_timeout` on the server, see [Connection poolers](docs/migrations.md#connection-poolers); `IRISQO_DB_STATEMENT_TIMEOUT` |
+| `--port` | 8102 | HTTP port |
+| `--workers` | 16 | Worker tasks per instance |
+| `--db-url` | — | Required Postgres URL, e.g. `postgres://user:pass@host/db` |
+| `--db-connections` | 32 | Connections per instance. Keep the total below Postgres `max_connections`. See pool sizing below |
+| `--db-schema` | irisqo | Schema for tables and functions |
+| `--db-statement-timeout` | — | Background connection `statement_timeout` in ms, up to 10000. Omit with PgBouncer. Set `idle_in_transaction_session_timeout` on the server in either case. See [Connection poolers](docs/migrations.md#connection-poolers) |
 | `--interval` | 200 | ms before the first re-poll of an empty queue; the pause doubles with each empty poll and starts over when a claim finds jobs |
 | `--max-interval` | 1000 | ms, longest pause between polls of an empty queue |
 | `--no-wake` | — | a job queued by the API, the UI or the scheduler of this process does not wake its worker: it waits for the next poll (fewer, larger claims, a delay up to `--max-interval`) |
-| `--prefetch` | 4 | jobs a worker holds and runs at once; in flight in all: `workers x prefetch` (64 by default), one fetch takes that many |
+| `--prefetch` | 4 | Concurrent jobs per worker. The instance can run `workers × prefetch` jobs (64 by default) |
 | `--timeout` / `--max-timeout` | 3000 / 300000 | default and max request timeout, ms; `--max-timeout` at most 999999999 (the longest `timeout` of `enqueue_v1`) |
-| `--retention` | 7d | how long a completed or cancelled job is kept (and a stopped instance listed): `7d`, `2d10h`, `12h`; `0` keeps them; a schedule goes only when it is finished, not paused and has no jobs left |
-| `--retention-failed` | 30d | how long a failed job (a dead letter) is kept, `0` keeps them |
+| `--retention` | 7d | Keep completed and cancelled jobs and stopped instances for e.g. `7d`, `2d10h` or `12h`. Use `0` to keep indefinitely. Only finished, unpaused schedules with no jobs left are removed |
+| `--retention-failed` | 30d | Keep failed jobs (dead letters). Use `0` to keep indefinitely |
 | `--trace-url` | — | UI link to a trace, `{trace_id}` is replaced |
-| `--public-url` | — | the address the receivers of the callbacks reach irisqo at: a webhook links the result of its job with it (`data.result.url`), else with the path, see [Callbacks](docs/callbacks.md) |
-| `--shutdown-timeout` | 20 | s the running jobs get to finish on shutdown; keep it under the orchestrator grace period (30 s in Kubernetes) |
-| `--api-token` | — | bearer tokens of the API, comma separated, see [Authentication](#authentication) |
-| `--allow-targets` | — | private addresses and networks a job may call anyway, see [Targets](#targets) |
-| `--ca-file` | — | PEM file of CA certificates the calls to the targets trust besides the system store; the default `rustls` build only, another refuses to start. For Postgres: `?sslmode=verify-full&sslrootcert=/path` in the URL |
-| `--signing-key` | — | keys that sign the deliveries and the callbacks, comma separated (several: a rotation), each `whsec_` and the base64 of 24 to 64 bytes; better `IRISQO_SIGNING_KEY`: a flag shows in `ps`. See [Signature](docs/callbacks.md#signature) |
-| `--env` | production | `development`, `staging` or `production`: development serves `/echo` and `/error`; also `deployment.environment.name` in the telemetry |
-| `--no-migrate` | — | do not create the schema or run the migrations: apply them first with `irisqo migrations run`, see [Migrations](docs/migrations.md) |
-| `--no-create-schema` | — | the schema exists, do not create it: for a role without `CREATE` on the database, which `CREATE SCHEMA IF NOT EXISTS` needs even for an existing schema, see [Privileges](docs/migrations.md#privileges) |
-| `--roles` | all | what this process does: `api`, `ui`, `worker`, `scheduler`, `retention`, comma separated; see [Roles](#roles) |
+| `--public-url` | — | Base URL for webhook result links (`data.result.url`). Defaults to a relative path |
+| `--shutdown-timeout` | 20 | Seconds to finish running jobs. Keep below the orchestrator's grace period |
+| `--api-token` | — | Comma-separated [bearer tokens](#authentication) |
+| `--allow-targets` | — | Extra [target addresses and networks](#targets) |
+| `--ca-file` | — | Additional PEM CA certificates for targets. Requires the default rustls backend. For Postgres use `?sslmode=verify-full&sslrootcert=/path` in the database URL |
+| `--signing-key` | — | Set `IRISQO_SIGNING_KEY` to comma-separated [signing keys](docs/callbacks.md#signature) for rotation. Each starts with `whsec_` followed by 24–64 random bytes encoded as base64 |
+| `--env` | production | `development`, `staging` or `production`. Sets `deployment.environment.name`. Development enables `/echo`, `/error` and private targets |
+| `--no-migrate` | off | Skip schema creation and migrations. Run `irisqo migrations run` first |
+| `--no-create-schema` | off | Use an existing schema when the database role lacks [CREATE privileges](docs/migrations.md#privileges) |
+| `--roles` | all | Comma-separated [roles](#roles) |
+| `--max-body-size` | 65536 | Submission size in bytes, including metadata, headers and payload for JSON jobs |
+| `--max-response-size` | 65536 | Response body size in bytes as sent, before decompression |
 
-Each option can also be set by an `IRISQO_` variable, in the environment or a `.env` file:
-`--max-timeout` is `IRISQO_MAX_TIMEOUT`, `--env` is `IRISQO_ENV`. The command line wins.
+**Pool sizing.** Reserve 2 background connections per instance. Add 2 for workers, 2 for the
+scheduler, 1 for retention and 1 for flow promotion if any of `worker`, `api` or `ui` runs.
+Workers need one extra connection when `--max-response-size` exceeds 1 MiB.
+With all roles, background tasks use 8 or 9 connections. The API and UI share the rest.
 
-`--max-body-size` (`IRISQO_MAX_BODY_SIZE`) limits the full HTTP request body when submitting a job.
-The default is 65536 bytes (64 KiB). For JSON jobs this includes the metadata, target headers and payload.
-`--max-response-size` (`IRISQO_MAX_RESPONSE_SIZE`) limits the target's response body, in the bytes it
-sends (a compressed body counts compressed). The default is 65536 bytes (64 KiB). A longer response fails
-the job with `Response Too Large`, and it is not retried: the target has already got the request. Each response
-is held in memory until its result is written, so a raised limit needs memory of several times the limit ×
-`--workers` × `--prefetch` per instance. A response above 1 MiB is written by its worker on its own, one at a
-time, and that worker takes no new job until then: smaller ones are written in batches of 16 MiB at most. With a
-10 MiB limit and 9 MB responses, about 40 in flight took up to 0.9 GB per instance.
-
-The database URL is required: set `IRISQO_DB_URL` (better than `--db-url`: a flag shows the password in `ps`).
+**Response memory.** Oversized responses fail with `Response Too Large` without retrying.
+Workers keep responses in memory until written. Budget several times `--max-response-size` ×
+`--workers` × `--prefetch` per instance. Workers write responses above 1 MiB individually
+and take no new work until the write finishes. Smaller results go in batches up to 16 MiB.
+With a 10 MiB limit and 9 MB responses, about 40 in flight took up to 0.9 GB per instance.
 
 ### Roles
 
-One process does everything by default. `--roles` (`IRISQO_ROLES`) says what a process does, so that the
-parts can be scaled apart:
+By default one instance runs all roles. Use `--roles` or `IRISQO_ROLES` to scale them separately.
 
 | Role | What it does |
 |---|---|
@@ -419,7 +399,7 @@ parts can be scaled apart:
 | `scheduler` | moves due delayed jobs to the queue, promotes waiting jobs of flows with a free place, releases stuck locks and the jobs of dead instances, records the queue metrics (`irisqo.queue.*`), closes the buckets of the statistics |
 | `retention` | deletes the jobs older than `--retention` (`--retention-failed` for the failed ones), for up to 30 s a minute; with every period `0` it does not run |
 
-Every process, whatever its roles, serves `/live`, `/ready` and `/metrics` on `--port` and registers
+Every process, whatever its roles, serves `/live`, `/ready` and optionally [`/metrics`](#metrics) on `--port` and registers
 itself (the Instances page shows the roles it really runs). `/ready` is 503 while the database is
 read-only, unmigrated or silent for 2 s.
 
@@ -431,19 +411,19 @@ irisqo --roles worker,ui                 # workers with the UI of the queue
 irisqo --roles scheduler,retention       # background, one or two replicas
 ```
 
-At least one process of the cluster needs `scheduler`: without it delayed jobs never start, the jobs of a flow written by SQL (`enqueue_v1`) are promoted only when a job of their flow ends, stuck locks are
-not released and the jobs of a dead instance stay with it. Several are safe. An empty or unknown role, or
-only `retention` with both `--retention` and `--retention-failed` at `0`, is an error.
+Run at least one scheduler. Multiple schedulers are safe. Without one, delayed jobs stall,
+expired leases and dead instances go unreaped, and SQL flow jobs may wait until another job
+in that flow finishes. Empty or unknown roles are invalid. The retention role alone requires
+at least one nonzero retention period.
 
 ### Migrations
 
-By default every instance creates the schema and runs the migrations at the start. To do it as a separate
-deploy step, run `irisqo migrations run` and start the servers with `--no-migrate`; do so when the servers
-connect through a `transaction` pooler (PgBouncer, PgDog, Odyssey, Supavisor): the lock of the migrations
-does not work there. `irisqo migrations sql` prints them as one script for Flyway, Liquibase, EF or `psql`.
+Each instance creates the schema and applies migrations on startup by default.
+For a separate deployment step, run `irisqo migrations run` and start instances with `--no-migrate`.
+Use a direct or session connection for migrations. Transaction poolers cannot hold the migration lock.
+`irisqo migrations sql` prints a single script for Flyway, Liquibase, EF or `psql`.
 
-[docs/migrations.md](docs/migrations.md) covers how a run works, versions and rollback, the privileges
-(`--no-create-schema`), the poolers that work and their settings, `--recreate` for development, and the errors.
+See [Migrations](docs/migrations.md) for privileges, poolers, rollback, errors and development resets with `--recreate`.
 
 ### Telemetry
 Traces, metrics and logs go out over OTLP (HTTP/protobuf), configured by the standard env vars. Their resource
@@ -491,8 +471,7 @@ Jobs continue the trace of the request that created them (W3C `traceparent`/`tra
 | `irisqo.instances.expired` | counter | instances declared dead |
 | `irisqo.retention.deleted` | counter | `kind` (`completed`, `cancelled`, `failed`, `schedules`, `instances`) |
 
-`irisqo.queue.*` describe the whole queue: every instance reports the same values, aggregate them
-with `max`, not `sum`.
+Each scheduler reports `irisqo.queue.*` for the whole queue. Aggregate across schedulers with `max` to avoid double counting.
 
 With `OTEL_METRICS_EXPORTER=prometheus` (or `otlp,prometheus`) every instance serves the same
 metrics at `GET /metrics` in the Prometheus text format; otherwise `/metrics` is a 404. Names follow
@@ -509,15 +488,15 @@ Logs go to stdout and to OTel, both filtered by `RUST_LOG`; a log written inside
 its `trace_id`/`span_id`. Exported spans do not depend on `RUST_LOG`.
 
 ### Delivery guarantees
-At least once. Every instance sends a heartbeat; jobs of an instance silent for 30 s are released. Each claimed job has
-a 30 s lease that the heartbeat renews while the worker holds it, however long the job runs or waits: a job no longer
-held (a failed result write, a lost claim) is released when its lease ends.
-A late result of such an attempt is rejected: a job is completed only by its current attempt.
-A background service waits for a database call 10 s at most, the wait for a connection included: a call past it closes
-its connection (a frozen server, a connection dead without a reset) and is repeated, its answer counted as lost.
-On `SIGINT`/`SIGTERM` the instance stops taking jobs, finishes the ones in
-flight (up to `--shutdown-timeout`), writes their results and releases the rest: an abandoned
-attempt runs again elsewhere.
+Delivery is **at least once**. A heartbeat renews each claimed job's 30-second lease.
+The scheduler releases jobs when their leases expire or their instance goes silent for 30 seconds.
+Only the current attempt can finish a job. Late results are discarded.
+
+Background database calls have a 10-second deadline including connection acquisition.
+A timeout closes the connection and the service treats the answer as lost.
+
+On `SIGINT` or `SIGTERM`, the instance stops claiming jobs. It waits up to `--shutdown-timeout`
+for running jobs, writes results and releases unfinished jobs for another attempt.
 
 ## Development
 

@@ -22,7 +22,8 @@
     dialog.querySelector("#confirm-text").textContent = ctx.confirm;
     const asked = ctx.sourceElement?.querySelector?.('[type="submit"]') ?? ctx.sourceElement;
     const ok = dialog.querySelector('button[value="ok"]');
-    ok.textContent = asked?.textContent?.trim() || "Confirm";
+    // an icon button names its action in its title
+    ok.textContent = asked?.textContent?.trim() || asked?.title || "Confirm";
     ok.classList.toggle("danger", asked?.classList?.contains("danger") ?? false);
     dialog.returnValue = "";
     dialog.addEventListener("close", () => (dialog.returnValue === "ok" ? issueRequest() : dropRequest()), { once: true });

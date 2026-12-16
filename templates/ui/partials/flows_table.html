@@ -1,4 +1,5 @@
 {% import "ui/partials/copy.html" as c -%}
+{% import "ui/partials/icons.html" as i -%}
 <div id="flows"{% if list.live %} hx-get="{{ list.resume_href }}" hx-trigger="every 2s" hx-sync="drop" hx-swap="outerMorph"{% endif %} hx-target:inherited="this" hx-select:inherited="#flows" hx-swap:inherited="outerMorph">
   <div class="table-wrap flows-wrap" tabindex="0" role="region" aria-label="Flows">
     {% if list.rows.is_empty() %}
@@ -16,21 +17,17 @@
           <td>{{ r.concurrency }} at once{% if !r.rate.is_empty() %}<br><small class="muted">{{ r.rate }}</small>{% endif %}</td>
           <td><span class="slots">{% if let Some(slots) = r.slots() %}<span class="slots-bar{% if !r.active %} paused{% endif %}" aria-hidden="true">{% for busy in slots %}<i{% if busy %} class="busy"{% endif %}></i>{% endfor %}</span>{% else %}<progress class="slots-bar{% if !r.active %} paused{% endif %}" value="{{ r.processing }}" max="{{ r.concurrency }}" aria-hidden="true"></progress>{% endif %}<span class="slots-n mono">{{ r.processing }} / {{ r.concurrency }}<span class="card-only"> running</span></span></span></td>
           <td class="num mono">{{ r.waiting }}<span class="card-only"> waiting</span></td>
-          <td><div class="actions">
-            {% if r.declared %}
-            <a href="/ui/flows/{{ r.id|urlencode }}/edit" role="button" class="secondary">Edit</a>
+          <td>{% if r.declared %}<div class="row-actions">
             {% if r.active %}
-            <form method="post" action="/ui/flows/{{ r.id|urlencode }}/pause" hx-post="/ui/flows/{{ r.id|urlencode }}/pause"><button type="submit" class="secondary">Pause</button></form>
+            <form method="post" action="/ui/flows/{{ r.id|urlencode }}/pause" hx-post="/ui/flows/{{ r.id|urlencode }}/pause"><button type="submit" class="secondary" title="Pause" aria-label="Pause flow {{ r.id }}">{{ i::icon("pause") }}</button></form>
             {% else %}
-            <form method="post" action="/ui/flows/{{ r.id|urlencode }}/resume" hx-post="/ui/flows/{{ r.id|urlencode }}/resume"><button type="submit" class="secondary">Resume</button></form>
+            <form method="post" action="/ui/flows/{{ r.id|urlencode }}/resume" hx-post="/ui/flows/{{ r.id|urlencode }}/resume"><button type="submit" class="secondary" title="Resume" aria-label="Resume flow {{ r.id }}">{{ i::icon("resume") }}</button></form>
             {% endif %}
+            <a href="/ui/flows/{{ r.id|urlencode }}/edit" role="button" class="secondary" title="Edit" aria-label="Edit flow {{ r.id }}">{{ i::icon("edit") }}</a>
             <form method="post" action="/ui/flows/{{ r.id|urlencode }}/delete" hx-post="/ui/flows/{{ r.id|urlencode }}/delete" hx-confirm="Delete flow {{ r.id }}? Its jobs stay and run one at a time.">
-              <button type="submit" class="secondary danger" aria-label="Delete flow {{ r.id }}">Delete</button>
+              <button type="submit" class="secondary danger" title="Delete" aria-label="Delete flow {{ r.id }}">{{ i::icon("delete") }}</button>
             </form>
-            {% else %}
-            <a href="/ui/flows/new?flow_key={{ r.id|urlencode }}" role="button" class="secondary">Declare</a>
-            {% endif %}
-          </div></td>
+          </div>{% else %}<div class="actions"><a href="/ui/flows/new?flow_key={{ r.id|urlencode }}" role="button" class="secondary">Declare</a></div>{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>

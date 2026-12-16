@@ -10,14 +10,14 @@
     <h1>Schedule <span class="mono">{{ s.row.id }}</span>{{ c::copy(s.row.id, "schedule id") }}</h1>
     <span class="{{ s.row.state.class() }}">{{ s.row.state.label() }}</span>
     <div class="actions push">
+      <form method="post" action="{{ href }}/run" hx-post="{{ href }}/run" hx-confirm="Run schedule {{ s.row.id|short_id }} now? Its next run keeps its time.">
+        <button type="submit">Run now</button>
+      </form>
       {% if s.row.state.can_pause() %}
       <form method="post" action="{{ href }}/pause" hx-post="{{ href }}/pause"><button type="submit" class="secondary">Pause</button></form>
       {% else if s.row.state.can_resume() %}
       <form method="post" action="{{ href }}/resume" hx-post="{{ href }}/resume"><button type="submit" class="secondary">Resume</button></form>
       {% endif %}
-      <form method="post" action="{{ href }}/run" hx-post="{{ href }}/run" hx-confirm="Run schedule {{ s.row.id|short_id }} now? Its next run keeps its time.">
-        <button type="submit">Run now</button>
-      </form>
       <a href="{{ href }}/edit" role="button" class="secondary">Edit</a>
       <form method="post" action="{{ href }}/delete" hx-post="{{ href }}/delete" hx-confirm="Delete schedule {{ s.row.id|short_id }} and its pending run?">
         <button type="submit" class="secondary danger">Delete</button>
