@@ -1,0 +1,2 @@
+{#- The attempts of a job (`status`, `segments`, `attempt`): the bar in the hue of its status, `2 / 4` beside it #}
+<span class="attempts"><span class="attempts-bar {{ status }}" aria-hidden="true">{% for seg in segments %}<i class="{{ seg.class() }}"></i>{% endfor %}</span><span class="attempts-n mono"><span class="sr-only">Attempt </span>{{ attempt }}</span></span>

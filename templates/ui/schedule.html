@@ -1,14 +1,6 @@
 {% extends "ui/layout.html" %}
 {% import "ui/partials/copy.html" as c %}
 {% block title %}Schedule {{ s.row.id }}{% endblock %}
-{% macro step(href, label, path) %}
-{%- let icon %}<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="{{ path }}"></path></svg>{% endlet -%}
-{%- if let Some(href) = href -%}
-<a href="{{ href }}" role="button" class="secondary" aria-label="{{ label }}" title="{{ label }}">{{ icon|safe }}</a>
-{%- else -%}
-<a role="button" class="secondary" aria-disabled="true" aria-label="{{ label }}" title="{{ label }}">{{ icon|safe }}</a>
-{%- endif -%}
-{% endmacro %}
 {% block content %}
 {% let href = s.row.href -%}
 <div id="schedule" class="job-page" hx-target:inherited="this" hx-select:inherited="#schedule" hx-swap:inherited="outerHTML"{% if s.live %} hx-get="{{ s.page_href }}" hx-trigger="every 2s" hx-sync="drop" hx-swap="outerMorph"{% endif %}>
@@ -58,12 +50,7 @@
           {% endfor %}
         </ul>
       </nav>
-      <nav class="period-nav" aria-label="Periods around">
-        {{ step(h.earlier, "Earlier", "M19 12H5M11 6l-6 6 6 6") }}
-        <span class="muted">{{ h.range }}</span>
-        {{ step(h.later, "Later", "M5 12h14M13 6l6 6-6 6") }}
-        {{ step(h.latest, "Latest", "M4 12h12M11 6l6 6-6 6M20 5v14") }}
-      </nav>
+      {% let steps = h.steps %}{% let range = h.range %}{% include "ui/partials/period_nav.html" %}
     </div>
 
     <section class="stats" aria-label="{{ h.range }}">
@@ -83,18 +70,18 @@
     {% if s.runs.is_empty() %}
     <p class="empty">No runs{% if s.newest_href.is_some() %} before these{% endif %} in {{ h.range }}.</p>
     {% else %}
-    <div class="table-wrap" tabindex="0" role="region" aria-label="Runs">
+    <div class="table-wrap runs" tabindex="0" role="region" aria-label="Runs">
       <table>
         <thead>
-          <tr><th scope="col">Job</th><th scope="col">Status</th><th scope="col">Run of</th><th scope="col">Attempt</th><th scope="col" class="num">Duration</th><th scope="col">When</th></tr>
+          <tr><th scope="col">Job</th><th scope="col">Status</th><th scope="col">Rule time <span class="zone">({{ s.zone }})</span></th><th scope="col">Attempt</th><th scope="col" class="num">Duration</th><th scope="col">When</th></tr>
         </thead>
         <tbody>
           {% for r in s.runs %}
           <tr>
             <td><a href="/ui/jobs/{{ r.row.id }}" class="mono">{{ r.row.id }}</a></td>
             <td><span class="status {{ r.row.status }}"><span>{{ r.row.status.label() }}</span></span></td>
-            <td title="{{ r.rule_title }}">{{ r.rule_at }}</td>
-            <td class="mono">{{ r.row.attempt }}</td>
+            <td class="muted" title="{{ r.rule_title }}">{{ r.rule_at }}</td>
+            <td>{% let status = r.row.status %}{% let segments = r.row.segments %}{% let attempt = r.row.attempt %}{% include "ui/partials/attempts.html" %}</td>
             <td class="num mono">{{ r.row.took|or_empty }}</td>
             <td class="muted" title="{{ r.row.due_title }}">{{ r.row.due }}</td>
           </tr>

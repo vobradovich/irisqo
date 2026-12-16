@@ -1,0 +1,14 @@
+{#- Earlier, the range, later and the latest: round buttons beside the periods (`steps`, `range`) #}
+<nav class="period-nav" aria-label="Periods around">
+  {%- for st in steps %}
+  {%- let icon %}<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="{{ st.path }}"></path></svg>{% endlet %}
+  {%- if let Some(href) = st.href %}
+  <a href="{{ href }}" role="button" class="secondary" aria-label="{{ st.label }}" title="{{ st.label }}">{{ icon|safe }}</a>
+  {%- else %}
+  <a role="button" class="secondary" aria-disabled="true" aria-label="{{ st.label }}" title="{{ st.label }}">{{ icon|safe }}</a>
+  {%- endif %}
+  {%- if loop.first %}
+  <span class="muted">{{ range }}</span>
+  {%- endif %}
+  {%- endfor %}
+</nav>

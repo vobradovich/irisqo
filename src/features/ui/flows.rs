@@ -162,7 +162,20 @@ fn period(secs: i64) -> String {
     }
 }
 
+/// Up to this many places a flow shows one segment each; more, one strip filled in proportion.
+const SLOT_SEGMENTS: i32 = 12;
+
 impl FlowRowView {
+    /// A segment per place of the flow, busy while a job runs in it; `None` past
+    /// [`SLOT_SEGMENTS`] places.
+    pub fn slots(&self) -> Option<Vec<bool>> {
+        (self.concurrency <= SLOT_SEGMENTS).then(|| {
+            (0..self.concurrency)
+                .map(|place| i64::from(place) < self.processing)
+                .collect()
+        })
+    }
+
     fn declared(row: &FlowListRow) -> Self {
         let flow = &row.flow;
         let (state, state_label) = if flow.paused {
@@ -574,4 +587,25 @@ pub async fn flow_delete(
     headers: HeaderMap,
 ) -> Response {
     act(&state, &id, &headers, Action::Delete).await
+}
+
+#[test]
+fn a_flow_shows_a_segment_per_place_up_to_twelve() {
+    let row = |concurrency, processing| FlowRowView {
+        id: "f".into(),
+        declared: true,
+        active: true,
+        state: "running",
+        state_label: "Active",
+        concurrency,
+        rate: String::new(),
+        waiting: waiting(0),
+        processing,
+        limited_until: None,
+    };
+    assert_eq!(row(4, 3).slots(), Some(vec![true, true, true, false]));
+    assert_eq!(row(1, 0).slots(), Some(vec![false]));
+    // a lowered limit with more still running: every place busy
+    assert_eq!(row(2, 5).slots(), Some(vec![true, true]));
+    assert_eq!(row(13, 3).slots(), None);
 }

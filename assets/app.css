@@ -737,13 +737,17 @@
     color: light-dark(oklch(42% var(--c) var(--h)), oklch(82% calc(var(--c) * 0.75) var(--h)));
     background: light-dark(oklch(94% calc(var(--c) * 0.25) var(--h)), oklch(29% calc(var(--c) * 0.35) var(--h)));
   }
-  .status.scheduled { --h: 285; --c: 0.15; }
-  .status.waiting { --h: 80; --c: 0.1; }
-  .status:is(.enqueued, .cancelled, .stopped) { --h: 70; --c: 0.02; }
-  .status:is(.processing, .claimed, .assigned) { --h: 247; --c: 0.11; }
-  .status:is(.retrying, .limited, .retried) { --h: 347; --c: 0.15; }
-  .status:is(.completed, .running) { --h: 155; --c: 0.11; }
-  .status:is(.failed, .stale) { --h: 26; --c: 0.15; }
+  /* the hue of a status: its chip, and the attempts bar of a job, which carries its status too */
+  :is(.status, .attempts-bar).scheduled { --h: 285; --c: 0.15; }
+  :is(.status, .attempts-bar).waiting { --h: 80; --c: 0.1; }
+  :is(.status, .attempts-bar):is(.enqueued, .cancelled, .stopped) { --h: 70; --c: 0.02; }
+  :is(.status, .attempts-bar):is(.processing, .claimed, .assigned) { --h: 247; --c: 0.11; }
+  :is(.status, .attempts-bar):is(.retrying, .limited, .retried) { --h: 347; --c: 0.15; }
+  :is(.status, .attempts-bar):is(.completed, .running) { --h: 155; --c: 0.11; }
+  :is(.status, .attempts-bar):is(.failed, .stale) { --h: 26; --c: 0.15; }
+  /* flows: paused gray as a cancelled job, one never declared a quiet violet */
+  .status.paused { --h: 70; --c: 0.02; }
+  .status.dynamic { --h: 285; --c: 0.06; }
 
   .mono { font-family: var(--font-mono); }
 
@@ -941,7 +945,7 @@
   }
   .job-cols {
     display: grid;
-    grid-template-columns: 5.5rem 8rem minmax(14rem, 1fr) 5rem 9rem 12rem 7rem;
+    grid-template-columns: 5.5rem 8rem minmax(14rem, 1fr) 9rem 9rem 10rem 7rem;
     gap: 0.75rem;
     align-items: center;
     min-width: 64rem;
@@ -981,6 +985,102 @@
   .jobs-list > li:has(> details[open]) > .job-row { background: var(--accent-wash); }
   .jobs-list > li > .job-row:hover { background: var(--hover); }
   .jobs-list .history { position: relative; z-index: 1; cursor: auto; }
+  /* the tops of Stats: the rows of the jobs list, the duration last, no history under them */
+  @container (width >= 40rem) {
+    .tops .job-cols { grid-template-columns: 5.5rem 8rem minmax(14rem, 1fr) 9rem 6rem; min-width: 48rem; }
+    .tops .jobs-list { min-width: 48rem; }
+  }
+  .tops .job-row { cursor: auto; }
+  .tops .job-cols > .num { text-align: right; }
+  /* Segment bars: the attempts of a job, the places of a flow. A segment of a hue (--h, --c) is
+     its middle tone, between the text and the ground of the chip. Gray: not yet, or free. */
+  :is(.attempts, .slots) { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
+  :is(.attempts-bar, .slots-bar) { display: flex; flex: 1; gap: 3px; min-width: 2.5rem; max-width: 7rem; }
+  :is(.attempts-bar, .slots-bar),
+  :is(.attempts-bar, .slots-bar) i {
+    --tone: light-dark(oklch(60% var(--c, 0.02) var(--h, 70)), oklch(78% calc(var(--c, 0.02) * 0.75) var(--h, 70)));
+  }
+  :is(.attempts-bar, .slots-bar) i { flex: 1; height: 4px; border-radius: 2px; background: var(--line); }
+  :is(.attempts-n, .slots-n) { flex: none; font-size: var(--text-xs); }
+  /* attempts: the retried ones a pale pink of Retrying, the current one in the hue of its status,
+     the ones still allowed gray, none past the last */
+  .attempts-bar i.retried { --h: 347; --c: 0.15; background: color-mix(in oklch, var(--tone) 60%, transparent); }
+  .attempts-bar i.now { background: var(--tone); }
+  .attempts-bar i.none { background: transparent; }
+
+  /* The places of a flow: a segment each (up to 12), blue while a job runs in it, gray free; more
+     places, one strip (a <progress>: no inline style) filled in proportion. Paused: dimmed. */
+  .slots-bar { --h: 247; --c: 0.11; max-width: 9rem; }
+  .slots-bar i.busy { background: var(--tone); }
+  /* apart: a list with a pseudo-element one browser lacks is dropped whole in it */
+  progress.slots-bar::-webkit-progress-value { background: var(--tone); }
+  progress.slots-bar::-moz-progress-bar { background: var(--tone); }
+  progress.slots-bar { appearance: none; width: 100%; height: 4px; border: 0; border-radius: 2px; overflow: hidden; background: var(--line); }
+  progress.slots-bar::-webkit-progress-bar { background: var(--line); }
+  .slots-bar.paused { opacity: 0.45; }
+  .flows-wrap td:nth-child(3) { white-space: nowrap; }
+  .card-only { display: none; }
+
+  /* Cards: a list or a table narrower than its columns (a phone) shows each row as a card, its
+     segments across it. Each list maps its cells to the areas of its card. */
+  :is(.jobs, .runs, .flows-wrap) { container-type: inline-size; }
+  @container (width < 40rem) {
+    :is(.jobs-head, .runs thead, .flows-wrap thead) { display: none; }
+    :is(.jobs-list, .job-cols) { min-width: 0; }
+    .table-wrap:is(.runs, .flows-wrap) :is(table, tbody) { display: block; min-width: 0; }
+    :is(.job-row, .runs tr, .flows-wrap tr) { display: grid; align-items: center; gap: 0.625rem 0.75rem; padding: 0.875rem 1rem; }
+    :is(.runs, .flows-wrap) tr { border-bottom: 1px solid var(--line); }
+    :is(.runs, .flows-wrap) td { padding: 0; border: 0; }
+    :is(.attempts, .slots), :is(.runs, .flows-wrap) td:nth-child(4) { display: contents; }
+    :is(.attempts-bar, .slots-bar) { grid-area: bar; max-width: none; }
+    .attempts-n { grid-area: attempt; }
+    .attempts-n::before { content: "attempt "; color: var(--muted); }
+
+    /* a job: its id, status and request; the bar; the attempt and the time. Key and source stay
+       on the job page, the history opens under the card without the indent of the columns */
+    .job-row {
+      grid-template-columns: auto auto minmax(0, 1fr);
+      grid-template-areas: "id status request" "bar bar bar" "attempt attempt when";
+    }
+    .job-row > :nth-child(1) { grid-area: id; font-size: 1rem; }
+    .job-row > :nth-child(2) { grid-area: status; }
+    .job-row > :nth-child(3) { grid-area: request; }
+    .job-row > :nth-child(5) { grid-area: when; justify-self: end; text-align: right; }
+    .job-row > :nth-child(n+6) { display: none; }
+    .jobs-list .history { padding-left: 1rem; }
+
+    /* a run of a schedule: its rule time on top, the duration under the bar; when it ran, close
+       to its rule time, is left out */
+    .runs tr {
+      grid-template-columns: auto auto minmax(0, 1fr);
+      grid-template-areas: "id status rule" "bar bar bar" "attempt attempt took";
+    }
+    .runs td:nth-child(1) { grid-area: id; font-size: 1rem; }
+    .runs td:nth-child(2) { grid-area: status; }
+    .runs td:nth-child(3) { grid-area: rule; justify-self: end; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .runs td:nth-child(5) { grid-area: took; justify-self: end; }
+    .runs td:nth-child(6) { display: none; }
+
+    /* a flow: the name and the state, a rate limit under them, the places, then the running, the
+       limits and the waiting, the actions last */
+    .flows-wrap tr {
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      grid-template-areas: "flow flow state" "limit limit limit" "bar bar bar" "running limits waiting" "actions actions actions";
+    }
+    .flows-wrap td:nth-child(1) { grid-area: flow; min-width: 0; font-size: 1rem; }
+    .flows-wrap td:nth-child(2) { display: contents; }
+    .flows-wrap td:nth-child(2) > .status { grid-area: state; justify-self: end; }
+    .flows-wrap td:nth-child(2) > .status.limited { grid-area: limit; justify-self: start; }
+    .flows-wrap td:nth-child(2) > br { display: none; }
+    .flows-wrap td:nth-child(3) { grid-area: limits; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+    .flows-wrap td:nth-child(3) br { display: none; }
+    .flows-wrap td:nth-child(3) small::before { content: " · "; }
+    .flows-wrap .slots-n { grid-area: running; }
+    .flows-wrap td:nth-child(5) { grid-area: waiting; justify-self: end; }
+    .flows-wrap .card-only { display: inline; color: var(--muted); font-family: var(--font-sans); }
+    .flows-wrap td:nth-child(6) { grid-area: actions; }
+    .flows-wrap td:nth-child(6) .actions { justify-content: flex-start; }
+  }
   .request { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
   .method {
     flex: none;
@@ -1084,6 +1184,8 @@
   /* focusable, so the keyboard scrolls a table wider than the window (the base draws the ring) */
   .table-wrap table { margin: 0; min-width: 62rem; font-size: var(--text-sm); }
   .table-wrap th { white-space: nowrap; }
+  /* a zone in a header keeps its case: Europe/Berlin, not EUROPE/BERLIN */
+  .table-wrap th .zone { text-transform: none; letter-spacing: normal; }
   .table-wrap td.request-cell { max-width: 22rem; }
   .table-wrap .actions { display: flex; flex-wrap: nowrap; gap: 0.5rem; justify-content: flex-end; }
   .table-wrap td:last-child,

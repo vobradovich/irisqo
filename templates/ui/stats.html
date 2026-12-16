@@ -13,9 +13,8 @@
       {% endfor %}
     </ul>
   </nav>
+  {% include "ui/partials/period_nav.html" %}
 </div>
-
-{% if let Some(latest) = latest %}<p><a href="{{ latest }}">← Latest {{ period }}</a></p>{% endif %}
 
 <section class="stats" aria-label="{{ range }}">
   <article class="stat"><span class="stat-label">Completed</span><strong>{{ totals.completed }}</strong><small>{{ range }}</small></article>
@@ -29,11 +28,11 @@
 
 {% if let Some(tops) = tops %}
 <h2>Slowest jobs <small class="muted">{{ range }}</small></h2>
-{% let jobs = tops.slowest %}{% let empty = "No finished jobs." %}
+{% let jobs = tops.slowest %}{% let empty = "No finished jobs." %}{% let label = "Slowest jobs" %}
 {% include "ui/partials/stats_jobs.html" %}
 
 <h2>Most attempts <small class="muted">{{ range }}</small></h2>
-{% let jobs = tops.retried %}{% let empty = "No job needed a second attempt." %}
+{% let jobs = tops.retried %}{% let empty = "No job needed a second attempt." %}{% let label = "Most attempts" %}
 {% include "ui/partials/stats_jobs.html" %}
 {% else %}
 <p class="muted">The slowest jobs and those with the most attempts are kept for a day: pick 24 hours or less within it.</p>

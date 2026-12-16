@@ -16,9 +16,10 @@ use super::{
     Nav,
     jobs::FilterLink,
     server_error,
-    views::{elapsed, filters, method_url},
+    views::{Segment, attempts, elapsed, filters, max_attempts, method_url},
 };
 use crate::{
+    db::jobview::JobStatus,
     db::stats::{self, FailedSchedule, SlotRow, TopBy, TopJob},
     models::{AppState, Error},
 };
@@ -415,12 +416,54 @@ fn href(period: Period, at: Option<DateTime<Utc>>) -> String {
     href
 }
 
+/// A round button beside the periods: to the period before, after, or the latest.
+pub struct Step {
+    /// None: there is none (before what is kept, or already the latest).
+    pub href: Option<String>,
+    pub label: &'static str,
+    /// The arrow, an SVG path.
+    pub path: &'static str,
+}
+
+/// Earlier, later and latest from the period at `since`; none earlier than `kept` back from now.
+pub(super) fn steps(
+    period: Period,
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+    kept: Duration,
+    href: impl Fn(Option<DateTime<Utc>>) -> String,
+) -> [Step; 3] {
+    let (step, n) = period.slots();
+    let span = step * n;
+    let past = since < period.latest(now);
+    let later = since + span;
+    [
+        Step {
+            href: (since - span >= now - kept).then(|| href(Some(since - span))),
+            label: "Earlier",
+            path: "M19 12H5M11 6l-6 6 6 6",
+        },
+        Step {
+            href: past.then(|| href((later < period.latest(now)).then_some(later))),
+            label: "Later",
+            path: "M5 12h14M13 6l6 6-6 6",
+        },
+        Step {
+            href: past.then(|| href(None)),
+            label: "Latest",
+            path: "M4 12h12M11 6l6 6-6 6M20 5v14",
+        },
+    ]
+}
+
 pub struct TopJobView {
     pub id: i64,
     pub took: String,
-    pub attempt: i32,
-    /// `completed`, `failed` or `cancelled`: of the run in the top, not the last one.
-    pub status: String,
+    /// `2 / 4`, and the bar of the attempts beside it.
+    pub attempt: String,
+    pub segments: [Segment; 6],
+    /// Completed, failed or cancelled: of the run in the top, not the last one.
+    pub status: JobStatus,
     pub method: String,
     pub url: String,
 }
@@ -438,11 +481,15 @@ impl TopJobView {
             .as_ref()
             .map(|meta| method_url(&meta.sink))
             .unwrap_or_default();
+        // a job deleted since its run has no retry policy left: its attempt alone
+        let max = meta.as_ref().map(|meta| max_attempts(meta.retry));
+        let (attempt, segments) = attempts(*attempt, max);
         TopJobView {
             id: *id,
             took: elapsed(*duration),
-            attempt: attempt + 1,
-            status: status.clone(),
+            attempt,
+            segments,
+            status: JobStatus::from(status.clone()),
             method,
             url,
         }
@@ -454,11 +501,10 @@ impl TopJobView {
 pub struct StatsPage {
     nav: Nav,
     periods: Vec<FilterLink>,
-    period: &'static str,
     /// `last 24 hours`, or the time of a past period: `Dec 14 UTC`.
     range: String,
-    /// The latest period of the same length, for a past one.
-    latest: Option<String>,
+    /// Earlier, later and the latest beside the periods.
+    steps: [Step; 3],
     totals: Totals,
     chart: Chart,
     /// None: a period longer than a day, or older than `stats_top` keeps.
@@ -539,17 +585,21 @@ async fn load(
             .map(|p| FilterLink {
                 label: p.label(),
                 href: href(p, None),
-                current: p == period,
+                current: p == period && !past,
             })
             .collect(),
-        period: period.label(),
+        steps: steps(period, since, now, kept_stats(), |at| href(period, at)),
         range,
-        latest: past.then(|| href(period, None)),
         chart,
         totals,
         tops,
         failed_schedules,
     })
+}
+
+/// How far back `stats` goes, as the earliest period the arrows reach.
+fn kept_stats() -> Duration {
+    Duration::from_std(stats::STATS_KEPT).unwrap_or(Duration::days(30))
 }
 
 pub async fn stats_page(State(state): State<Arc<AppState>>, RawQuery(query): RawQuery) -> Response {

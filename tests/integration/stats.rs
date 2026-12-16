@@ -302,12 +302,14 @@ async fn stats_page_shows_the_closed_buckets_the_tops_of_a_day_and_the_failing_s
     // 3 hours ago is past whatever the minute: the latest hour starts at most 62 minutes ago
     let past = page(&format!("period=1h&at={}", links[20])).await;
     assert!(
-        past.contains("← Latest 1 hour"),
+        past.contains(
+            r#"href="/ui/stats?period=1h" role="button" class="secondary" aria-label="Latest""#
+        ),
         "a past hour links the latest"
     );
     let latest = page(&format!("period=1h&at={}", links[23])).await;
     assert!(
-        !latest.contains("← Latest"),
+        latest.contains(r#"aria-disabled="true" aria-label="Latest""#),
         "the current hour is the latest"
     );
     // the Jobs page sums the buckets of the last 24 hours: the jobs run above are not closed yet

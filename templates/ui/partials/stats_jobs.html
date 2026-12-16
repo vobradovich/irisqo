@@ -1,20 +1,23 @@
-<div class="table-wrap" tabindex="0" role="region" aria-label="Jobs">
+{#- A top of the jobs (`jobs`, `empty`, `label`): the rows of the jobs list, the duration for the time #}
+<section class="jobs tops" aria-label="{{ label }}">
   {% if jobs.is_empty() %}
   <p class="empty">{{ empty }}</p>
   {% else %}
-  <table>
-    <thead><tr><th scope="col">Job</th><th scope="col">Status</th><th scope="col">Request</th><th scope="col" class="num">Attempt</th><th scope="col" class="num">Duration</th></tr></thead>
-    <tbody>
-      {% for job in jobs %}
-      <tr>
-        <td><a href="/ui/jobs/{{ job.id }}" class="mono">{{ job.id }}</a></td>
-        <td><span class="status {{ job.status }}"><span>{{ job.status }}</span></span></td>
-        <td><div class="request"><span class="method mono">{{ job.method }}</span> <span class="url mono">{{ job.url }}</span></div></td>
-        <td class="num mono">{{ job.attempt }}</td>
-        <td class="num mono">{{ job.took }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="job-cols jobs-head" aria-hidden="true">
+    <span>Job</span><span>Status</span><span>Request</span><span>Attempt</span><span class="num">Duration</span>
+  </div>
+  <ol class="jobs-list">
+    {% for job in jobs %}
+    <li>
+      <div class="job-cols job-row">
+        <span><span class="sr-only">Job </span><a href="/ui/jobs/{{ job.id }}" class="mono">{{ job.id }}</a></span>
+        <span><span class="status {{ job.status }}"><span>{{ job.status.label() }}</span></span></span>
+        <span class="request"><span class="method mono">{{ job.method }}</span><span class="url mono">{{ job.url }}</span></span>
+        {% let status = job.status %}{% let segments = job.segments %}{% let attempt = job.attempt %}{% include "ui/partials/attempts.html" %}
+        <span class="mono num"><span class="sr-only">Duration </span>{{ job.took }}</span>
+      </div>
+    </li>
+    {% endfor %}
+  </ol>
   {% endif %}
-</div>
+</section>
