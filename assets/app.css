@@ -1113,3 +1113,18 @@ h3.with-copy { display: flex; align-items: center; gap: 0.25rem; }
 .bar-cancelled { fill: var(--st-cancelled-fg); background: var(--st-cancelled-fg); }
 /* minutes not closed yet: counted live, they may still grow */
 .chart rect.open { opacity: 0.55; }
+
+/* Schedule: the request folded, its method and URL the title */
+details.request-fold > summary .adv-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 1rem; }
+details.request-fold > summary .url-full { font-weight: 600; }
+/* Schedule: a run now in the chart */
+.bar-manual { fill: var(--accent); background: var(--accent); }
+/* Schedule history: the periods, then earlier, the range, later and the latest on the same row */
+.schedule-history .filters { align-items: center; margin-bottom: 1rem; }
+.period-nav { display: flex; align-items: center; gap: 0.375rem; margin-left: auto; font-size: 0.875rem; }
+.period-nav > span.muted { padding: 0 0.25rem; white-space: nowrap; }
+.period-nav [role="button"] {
+  display: inline-grid; place-items: center; box-sizing: border-box; flex: none;
+  width: 2rem; height: 2rem; min-height: 0; padding: 0; margin: 0; line-height: 0; border-radius: 50%;
+}
+.period-nav [aria-disabled] { opacity: 0.35; pointer-events: none; }

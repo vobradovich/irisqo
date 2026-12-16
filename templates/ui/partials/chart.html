@@ -1,0 +1,34 @@
+{#- the chart of a period, `chart`: a Chart #}
+<figure class="chart">
+  <div class="chart-area">
+    <svg viewBox="0 0 {{ chart.width }} 100" preserveAspectRatio="none" role="img" aria-label="{{ chart.label }}">
+      {% for bar in chart.bars %}
+      {% for part in bar.parts %}<rect class="bar-{{ part.outcome.as_str() }}{% if bar.open %} open{% endif %}" x="{{ bar.x }}" y="{{ part.y }}" width="9" height="{{ part.height }}"></rect>{% endfor %}
+      {% endfor %}
+    </svg>
+    {#- a column over each bar holds its tooltip: HTML, so the text is not stretched with the chart; a link opens its period #}
+    <ol class="bar-tips" aria-label="Bars" hx-boost:inherited="true" hx-target:inherited="main" hx-select:inherited="main" hx-swap:inherited="outerMorph show:none">
+      {% for bar in chart.bars %}
+      {% let tip %}
+        <div class="tip" id="bar-tip-{{ loop.index }}" role="tooltip">
+          <strong>{{ bar.when }}{% if bar.open %} · live{% endif %}</strong>
+          <span><i class="bar-completed"></i>{{ bar.totals.completed }} completed</span>
+          <span><i class="bar-failed"></i>{{ bar.totals.failed }} failed</span>
+          <span><i class="bar-cancelled"></i>{{ bar.totals.cancelled }} cancelled</span>
+          {% if bar.totals.manual > 0 %}<span><i class="bar-manual"></i>{{ bar.totals.manual }} run now</span>{% endif %}
+          <span class="muted">retried {{ bar.totals.retried }}{% if bar.totals.released > 0 %} · released {{ bar.totals.released }}{% endif %}</span>
+          <span class="muted">average {{ bar.totals.avg() }} · max {{ bar.totals.max() }}</span>
+        </div>
+      {% endlet %}
+      <li{% if loop.index0 * 2 >= chart.bars.len() %} class="end"{% endif %}>
+        {%- if let Some(href) = bar.href -%}
+        <a href="{{ href }}" aria-describedby="bar-tip-{{ loop.index }}" aria-label="{{ bar.when }}">{{ tip|safe }}</a>
+        {%- else -%}
+        <span tabindex="0" aria-describedby="bar-tip-{{ loop.index }}">{{ tip|safe }}</span>
+        {%- endif -%}
+      </li>
+      {% endfor %}
+    </ol>
+  </div>
+  <figcaption><span>{{ chart.first }} UTC</span><span class="legend"><i class="bar-completed"></i> completed <i class="bar-failed"></i> failed <i class="bar-cancelled"></i> cancelled{% if chart.manual %} <i class="bar-manual"></i> run now{% endif %}</span><span>{{ chart.last }} UTC</span></figcaption>
+</figure>

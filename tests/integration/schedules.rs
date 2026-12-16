@@ -1393,7 +1393,8 @@ async fn the_schedule_page_shows_its_declaration_and_its_runs_newest_first(
             .expect("the first run"),
     );
     assert!(newest < older, "newest first");
-    assert_eq!(html.matches("run now<").count(), 1, "{html}");
+    // the run of the table; the chart names a run now in its legend and tooltips too
+    assert_eq!(html.matches("run now</td>").count(), 1, "{html}");
     assert!(html.contains(&format!("action=\"{path}/pause\"")), "{html}");
     assert!(!html.contains(">Older<"), "{html}");
     assert!(html.contains(&format!("hx-get=\"{path}\"")), "{html}");
@@ -1668,5 +1669,107 @@ async fn the_ui_changes_a_schedule_in_its_form_by_its_id_its_values_change_nothi
     let html = send("0+11+*+*+*").await;
     assert!(html.contains("the schedule changed since"), "{html}");
     assert_eq!(declared().await.0, "0 10 * * *");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn the_schedule_page_shows_the_runs_of_the_period_it_charts(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let run = api.declare("h", &interval("")).await.id;
+    // the run of three hours ago, made a minute before, finished an hour later at its second attempt:
+    // it is of the hour of its rule
+    let at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "WITH d AS (DELETE FROM scheduled WHERE id = $1),
+        j AS (
+            UPDATE jobs SET scheduled_at = now() - interval '3 hours',
+                created_at = now() - interval '3 hours 1 minute'
+            WHERE id = $1 RETURNING scheduled_at
+        ), p AS (
+            INSERT INTO processed (id, attempt, instance_id, at, status, started_at)
+            VALUES ($1, 1, 'test', now() - interval '2 hours', 'completed', now() - interval '2 hours 2 seconds')
+        )
+        SELECT scheduled_at FROM j",
+    )
+    .bind(run)
+    .fetch_one(&pool)
+    .await?;
+    let hour = at.format("%Y-%m-%dT%H:00:00Z");
+    let page = async |query: &str| {
+        let uri = format!("http://{}/ui/schedules/h{query}", api.addr);
+        let (status, _, html) = crate::ui::send(&api.state, Method::GET, &uri, false, "").await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        html
+    };
+    let link = format!("/ui/jobs/{run}\"");
+
+    let day = page("").await;
+    assert!(day.contains(&link), "{day}");
+    for tile in ["Completed</span><strong>1<", "Retried</span><strong>1<"] {
+        assert!(day.contains(tile), "{tile}: {day}");
+    }
+    assert!(
+        day.contains(&format!("href=\"/ui/schedules/h?period=1h&#38;at={hour}\"")),
+        "its bar opens its hour: {day}"
+    );
+    let its_hour = page(&format!("?period=1h&at={hour}")).await;
+    assert!(its_hour.contains(&link), "{its_hour}");
+    assert!(
+        !its_hour.contains("hx-trigger=\"every 2s\""),
+        "a past hour is not live"
+    );
+    let last_hour = page("?period=1h").await;
+    assert!(!last_hour.contains(&link), "{last_hour}");
+    assert!(
+        last_hour.contains("Completed</span><strong>0<"),
+        "{last_hour}"
+    );
+    assert!(
+        last_hour.contains("hx-get=\"/ui/schedules/h?period=1h\""),
+        "it refreshes its own period: {last_hour}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_run_now_made_while_the_next_run_waits_leaves_that_run_in_its_period(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    let run = api.declare("w", &interval("")).await.id;
+    let manual = api.run_now("w").await;
+    // the run of the last hour was made an hour before its time, the run now half an hour before it
+    let hour: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "WITH h AS (SELECT date_trunc('hour', now()) - interval '1 hour' AS at),
+        d AS (DELETE FROM scheduled WHERE id = $1),
+        r AS (
+            UPDATE jobs SET scheduled_at = h.at, created_at = h.at - interval '1 hour'
+            FROM h WHERE id = $1
+        ), m AS (
+            UPDATE jobs SET created_at = h.at - interval '30 minutes' FROM h WHERE id = $2
+        ), p AS (
+            INSERT INTO processed (id, attempt, instance_id, at, status, started_at)
+            SELECT $1, 0, 'test', h.at + interval '2 seconds', 'completed', h.at + interval '1 second' FROM h
+        )
+        SELECT at FROM h",
+    )
+    .bind(run)
+    .bind(manual)
+    .fetch_one(&pool)
+    .await?;
+    let uri = format!(
+        "http://{}/ui/schedules/w?period=1h&at={}",
+        api.addr,
+        hour.format("%Y-%m-%dT%H:%M:%SZ")
+    );
+    let (status, _, html) = crate::ui::send(&api.state, Method::GET, &uri, false, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(&format!("/ui/jobs/{run}\"")), "{html}");
+    assert!(html.contains("Completed</span><strong>1<"), "{html}");
+    assert!(
+        !html.contains(&format!("/ui/jobs/{manual}\"")),
+        "of the hour before: {html}"
+    );
     Ok(())
 }

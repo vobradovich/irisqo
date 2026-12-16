@@ -387,6 +387,17 @@ closes the bucket after `bucket + span` of the last one (none: the last one due)
 
 `db::stats::failed_schedules`: the active schedules whose newest finished run of their last 10 failed.
 
+`db::stats::run_slots`: the history of a schedule page, not from `stats` (it has no schedule): its runs by the time
+of their rule (a run now, `scheduled_at` `NULL`: by `created_at`, and counted apart), counted on request with `jit`
+off and a 5 s `statement_timeout`; `retried` counts the runs with `attempt > 0`. The runs of the rule are created in
+the order of their times, the next one ahead of its time, and a run now of the period after the last of them before
+it: `ix_jobs_schedule_runs` is read back from the newest to that one, not through every run
+(`db::jobview::RUNS_IN`, also of the list of runs). A run now is not the bound: one made while the next run waits
+has the greater id. Each
+is looked up in `processed` by its key (`OFFSET 0`): a join reads every job of the queue finished in the period.
+Measured with one run a second (600 000 in 7 days) on a queue of 1000 jobs a second: the last hour 3–7 ms, 24 hours
+65–75 ms, 7 days 0.5 s, an hour 6 days ago 55 ms. Only what the retention keeps: completed runs 7 days, failed 30.
+
 The counters of the queue are counted on request (`db::stats::queue_stats`): rows per state, `lag_seconds` (age of the
 oldest due job), `instances`; `processed_24h` and `failed_24h` are the sums of the buckets of `stats` of the last
 24 hours, a few minutes behind.

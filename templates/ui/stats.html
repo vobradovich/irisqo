@@ -25,38 +25,7 @@
   <article class="stat"><span class="stat-label">Duration</span><strong>{{ totals.avg() }}</strong><small>average · max {{ totals.max() }}</small></article>
 </section>
 
-<figure class="chart">
-  <div class="chart-area">
-    <svg viewBox="0 0 {{ width }} 100" preserveAspectRatio="none" role="img" aria-label="Finished jobs, {{ range }}">
-      {% for bar in bars %}
-      {% for part in bar.parts %}<rect class="bar-{{ part.outcome.as_str() }}{% if bar.open %} open{% endif %}" x="{{ bar.x }}" y="{{ part.y }}" width="9" height="{{ part.height }}"></rect>{% endfor %}
-      {% endfor %}
-    </svg>
-    {#- a column over each bar holds its tooltip: HTML, so the text is not stretched with the chart; a link opens its period #}
-    <ol class="bar-tips" aria-label="Bars" hx-boost:inherited="true" hx-target:inherited="main" hx-select:inherited="main" hx-swap:inherited="outerMorph show:none">
-      {% for bar in bars %}
-      {% let tip %}
-        <div class="tip" id="bar-tip-{{ loop.index }}" role="tooltip">
-          <strong>{{ bar.when }}{% if bar.open %} · live{% endif %}</strong>
-          <span><i class="bar-completed"></i>{{ bar.totals.completed }} completed</span>
-          <span><i class="bar-failed"></i>{{ bar.totals.failed }} failed</span>
-          <span><i class="bar-cancelled"></i>{{ bar.totals.cancelled }} cancelled</span>
-          <span class="muted">retried {{ bar.totals.retried }} · released {{ bar.totals.released }}</span>
-          <span class="muted">average {{ bar.totals.avg() }} · max {{ bar.totals.max() }}</span>
-        </div>
-      {% endlet %}
-      <li{% if loop.index0 * 2 >= bars.len() %} class="end"{% endif %}>
-        {%- if let Some(href) = bar.href -%}
-        <a href="{{ href }}" aria-describedby="bar-tip-{{ loop.index }}" aria-label="{{ bar.when }}">{{ tip|safe }}</a>
-        {%- else -%}
-        <span tabindex="0" aria-describedby="bar-tip-{{ loop.index }}">{{ tip|safe }}</span>
-        {%- endif -%}
-      </li>
-      {% endfor %}
-    </ol>
-  </div>
-  <figcaption><span>{{ first }} UTC</span><span class="legend"><i class="bar-completed"></i> completed <i class="bar-failed"></i> failed <i class="bar-cancelled"></i> cancelled</span><span>{{ last }} UTC</span></figcaption>
-</figure>
+{% include "ui/partials/chart.html" %}
 
 {% if let Some(tops) = tops %}
 <h2>Slowest jobs <small class="muted">{{ range }}</small></h2>

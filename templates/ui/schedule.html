@@ -1,9 +1,17 @@
 {% extends "ui/layout.html" %}
 {% import "ui/partials/copy.html" as c %}
 {% block title %}Schedule {{ s.row.id }}{% endblock %}
+{% macro step(href, label, path) %}
+{%- let icon %}<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="{{ path }}"></path></svg>{% endlet -%}
+{%- if let Some(href) = href -%}
+<a href="{{ href }}" role="button" class="secondary" aria-label="{{ label }}" title="{{ label }}">{{ icon|safe }}</a>
+{%- else -%}
+<a role="button" class="secondary" aria-disabled="true" aria-label="{{ label }}" title="{{ label }}">{{ icon|safe }}</a>
+{%- endif -%}
+{% endmacro %}
 {% block content %}
 {% let href = s.row.href -%}
-<div id="schedule" class="job-page" hx-target:inherited="this" hx-select:inherited="#schedule" hx-swap:inherited="outerHTML"{% if s.live %} hx-get="{{ href }}" hx-trigger="every 2s" hx-sync="drop" hx-swap="outerMorph"{% endif %}>
+<div id="schedule" class="job-page" hx-target:inherited="this" hx-select:inherited="#schedule" hx-swap:inherited="outerHTML"{% if s.live %} hx-get="{{ s.page_href }}" hx-trigger="every 2s" hx-sync="drop" hx-swap="outerMorph"{% endif %}>
   <nav aria-label="Breadcrumb" class="crumbs"><a href="/ui/schedules">Schedules</a> / <span class="mono">{{ s.row.id }}</span></nav>
 
   <div class="page-head">
@@ -26,7 +34,7 @@
   </div>
 
   <dl class="facts">
-    <div><dt>Rule</dt><dd><span class="mono">{{ s.row.rule }}</span> <small class="muted">{{ s.row.rule_hint }}</small></dd></div>
+    <div class="wide"><dt>Rule</dt><dd><span class="mono">{{ s.row.rule }}</span> <small class="muted">{{ s.row.rule_hint }}</small></dd></div>
     <div><dt>Next run</dt><dd title="{{ s.row.next_title }}">{{ s.row.next }}</dd></div>
     <div><dt>Retry policy</dt><dd>{{ s.request.retry_policy }}</dd></div>
     <div><dt>Timeout</dt><dd>{{ s.request.timeout }}</dd></div>
@@ -34,19 +42,51 @@
     {% if let Some(f) = s.request.flow_key %}<div><dt>Flow</dt><dd class="copyable"><span class="trunc mono" title="{{ f }}">{{ f }}</span>{{ c::copy(f, "flow key") }}</dd></div>{% endif %}
   </dl>
 
-  <div class="cards">
-    {% let request = s.request %}{% include "ui/partials/request_card.html" %}
-  </div>
+  <details class="card advanced request-fold">
+    <summary><span class="adv-title request"><span class="method mono">{{ s.request.method }}</span> <span class="mono url-full" title="{{ s.request.url }}">{{ s.request.url }}</span></span></summary>
+    {% let request = s.request %}{% include "ui/partials/request_parts.html" %}
+  </details>
+
+  {% let h = s.history %}
+  <article class="card schedule-history">
+    <h2>History</h2>
+    <div class="filters">
+      <nav class="segmented" aria-label="Period">
+        <ul>
+          {% for p in h.periods %}
+          <li><a href="{{ p.href }}"{% if p.current %} aria-current="page"{% endif %}>{{ p.label }}</a></li>
+          {% endfor %}
+        </ul>
+      </nav>
+      <nav class="period-nav" aria-label="Periods around">
+        {{ step(h.earlier, "Earlier", "M19 12H5M11 6l-6 6 6 6") }}
+        <span class="muted">{{ h.range }}</span>
+        {{ step(h.later, "Later", "M5 12h14M13 6l6 6-6 6") }}
+        {{ step(h.latest, "Latest", "M4 12h12M11 6l6 6-6 6M20 5v14") }}
+      </nav>
+    </div>
+
+    <section class="stats" aria-label="{{ h.range }}">
+      <article class="stat"><span class="stat-label">Completed</span><strong>{{ h.totals.completed }}</strong></article>
+      <article class="stat"><span class="stat-label">Failed</span><strong>{{ h.totals.failed }}</strong></article>
+      <article class="stat"><span class="stat-label">Cancelled</span><strong>{{ h.totals.cancelled }}</strong></article>
+      <article class="stat"><span class="stat-label">Retried</span><strong>{{ h.totals.retried }}</strong><small>run now {{ h.totals.manual }}</small></article>
+      <article class="stat"><span class="stat-label">Duration</span><strong>{{ h.totals.avg() }}</strong><small>average · max {{ h.totals.max() }}</small></article>
+    </section>
+
+    {% let chart = h.chart %}{% include "ui/partials/chart.html" %}
+    <p class="muted"><small>Runs by the time of their rule, a run now by when it was made, and counted apart. Completed runs are kept 7 days, failed 30.</small></p>
+  </article>
 
   <article class="card">
-    <h2>Runs</h2>
+    <h2>Runs <small class="muted">· {{ h.range }}</small></h2>
     {% if s.runs.is_empty() %}
-    <p class="empty">No runs{% if s.newest_href.is_some() %} before these{% endif %}.</p>
+    <p class="empty">No runs{% if s.newest_href.is_some() %} before these{% endif %} in {{ h.range }}.</p>
     {% else %}
     <div class="table-wrap" tabindex="0" role="region" aria-label="Runs">
       <table>
         <thead>
-          <tr><th scope="col">Job</th><th scope="col">Status</th><th scope="col">Run of</th><th scope="col">Attempt</th><th scope="col">When</th></tr>
+          <tr><th scope="col">Job</th><th scope="col">Status</th><th scope="col">Run of</th><th scope="col">Attempt</th><th scope="col" class="num">Duration</th><th scope="col">When</th></tr>
         </thead>
         <tbody>
           {% for r in s.runs %}
@@ -55,6 +95,7 @@
             <td><span class="status {{ r.row.status }}"><span>{{ r.row.status.label() }}</span></span></td>
             <td title="{{ r.rule_title }}">{{ r.rule_at }}</td>
             <td class="mono">{{ r.row.attempt }}</td>
+            <td class="num mono">{{ r.row.took|or_empty }}</td>
             <td class="muted" title="{{ r.row.due_title }}">{{ r.row.due }}</td>
           </tr>
           {% endfor %}
