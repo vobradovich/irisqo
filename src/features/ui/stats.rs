@@ -26,7 +26,7 @@ use crate::{
 /// The period of the page: an hour by the minute, 6 hours by 5 minutes, 24 hours by the hour,
 /// 7 or 30 days by the day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Period {
+pub(super) enum Period {
     Hour,
     SixHours,
     #[default]
@@ -44,15 +44,19 @@ impl Period {
         Period::Month,
     ];
 
+    /// The periods of a schedule: its completed runs are kept 7 days.
+    pub(super) const SCHEDULE: [Period; 4] =
+        [Period::Hour, Period::SixHours, Period::Day, Period::Week];
+
     /// The period and the start of a past one (`at`, RFC 3339) of the query; an invalid value is
     /// ignored.
-    fn parse(query: Option<&str>) -> (Self, Option<DateTime<Utc>>) {
+    pub(super) fn parse(query: Option<&str>, periods: &[Period]) -> (Self, Option<DateTime<Utc>>) {
         let mut period = Period::default();
         let mut at = None;
         for (key, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
             match &*key {
                 "period" => {
-                    if let Some(p) = Period::ALL.into_iter().find(|p| p.as_str() == value) {
+                    if let Some(&p) = periods.iter().find(|p| p.as_str() == value) {
                         period = p;
                     }
                 }
@@ -68,7 +72,7 @@ impl Period {
     }
 
     /// The period a bar opens, and the start of it from the start of the bar.
-    fn zoom(self, bar: DateTime<Utc>) -> Option<(Period, DateTime<Utc>)> {
+    pub(super) fn zoom(self, bar: DateTime<Utc>) -> Option<(Period, DateTime<Utc>)> {
         match self {
             Period::Hour => None,
             Period::SixHours => Some((
@@ -89,7 +93,7 @@ impl Period {
         }
     }
 
-    const fn as_str(self) -> &'static str {
+    pub(super) const fn as_str(self) -> &'static str {
         match self {
             Period::Hour => "1h",
             Period::SixHours => "6h",
@@ -99,7 +103,7 @@ impl Period {
         }
     }
 
-    const fn label(self) -> &'static str {
+    pub(super) const fn label(self) -> &'static str {
         match self {
             Period::Hour => "1 hour",
             Period::SixHours => "6 hours",
@@ -110,7 +114,7 @@ impl Period {
     }
 
     /// The width of a bar and the number of bars.
-    const fn slots(self) -> (Duration, i32) {
+    pub(super) const fn slots(self) -> (Duration, i32) {
         match self {
             Period::Hour => (Duration::minutes(1), 60),
             Period::SixHours => (Duration::minutes(5), 72),
@@ -120,8 +124,17 @@ impl Period {
         }
     }
 
+    /// The time of a bar under the chart.
+    pub(super) fn axis(self, at: DateTime<Utc>) -> String {
+        match self {
+            Period::Hour | Period::SixHours | Period::Day => at.format("%H:%M").to_string(),
+            Period::Week => at.format("%b %d %H:%M").to_string(),
+            Period::Month => at.format("%b %d").to_string(),
+        }
+    }
+
     /// The start of the first bar: `at`, a past period, or the latest one when `at` is not before it.
-    fn since(self, now: DateTime<Utc>, at: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    pub(super) fn since(self, now: DateTime<Utc>, at: Option<DateTime<Utc>>) -> DateTime<Utc> {
         let latest = self.latest(now);
         at.map_or(latest, |at| {
             let (step, _) = self.slots();
@@ -131,7 +144,7 @@ impl Period {
 
     /// The start of the latest period: its last bar is the current one, the minutes not closed
     /// yet counted live.
-    fn latest(self, now: DateTime<Utc>) -> DateTime<Utc> {
+    pub(super) fn latest(self, now: DateTime<Utc>) -> DateTime<Utc> {
         let (step, n) = self.slots();
         now.duration_trunc(step).unwrap_or(now) + step - step * n
     }
@@ -145,13 +158,15 @@ pub struct Totals {
     pub cancelled: i64,
     pub retried: i64,
     pub released: i64,
+    /// Runs of a schedule made by a run now, whatever their outcome; none in the queue stats.
+    pub manual: i64,
     dur_sum: f64,
     dur_count: i64,
     dur_max: f64,
 }
 
 impl Totals {
-    fn add(&mut self, row: &SlotRow) {
+    pub(super) fn add(&mut self, row: &SlotRow) {
         // every column: a new one of `stats` must be added here or ignored by name
         let SlotRow {
             slot: _,
@@ -175,7 +190,7 @@ impl Totals {
     }
 
     pub fn total(&self) -> i64 {
-        self.completed + self.failed + self.cancelled
+        self.completed + self.failed + self.cancelled + self.manual
     }
 
     /// The average duration of the jobs that have one.
@@ -201,6 +216,8 @@ pub enum Outcome {
     Completed,
     Failed,
     Cancelled,
+    /// A run now of a schedule.
+    Manual,
 }
 
 impl Outcome {
@@ -210,6 +227,7 @@ impl Outcome {
             Outcome::Completed => "completed",
             Outcome::Failed => "failed",
             Outcome::Cancelled => "cancelled",
+            Outcome::Manual => "manual",
         }
     }
 }
@@ -237,7 +255,7 @@ pub struct Bar {
 }
 
 /// The time of a bar in its tooltip.
-fn when(at: DateTime<Utc>, step: Duration) -> String {
+pub(super) fn when(at: DateTime<Utc>, step: Duration) -> String {
     let end = at + step;
     let midnight = |t: DateTime<Utc>| t.time() == chrono::NaiveTime::MIN;
     if midnight(at) && midnight(end) {
@@ -262,11 +280,13 @@ fn when(at: DateTime<Utc>, step: Duration) -> String {
 const BAR_STEP: u32 = 10;
 const CHART_HEIGHT: f64 = 100.0;
 
-/// `open_from`: where the closed buckets end, for the latest period.
+/// `open_from`: where the closed buckets end, for the latest period; `href`: the page of a
+/// shorter period from its start.
 fn bars(
     slots: &[(DateTime<Utc>, Totals)],
     period: Period,
     open_from: Option<DateTime<Utc>>,
+    href: impl Fn(Period, DateTime<Utc>) -> String,
 ) -> Vec<Bar> {
     let (step, _) = period.slots();
     let max = slots
@@ -282,11 +302,12 @@ fn bars(
         .zip(0..)
         .map(|((at, t), i)| {
             let mut y = CHART_HEIGHT;
-            let mut parts = Vec::with_capacity(3);
+            let mut parts = Vec::with_capacity(4);
             for (outcome, n) in [
                 (Outcome::Completed, t.completed),
                 (Outcome::Failed, t.failed),
                 (Outcome::Cancelled, t.cancelled),
+                (Outcome::Manual, t.manual),
             ] {
                 #[allow(clippy::cast_precision_loss)]
                 let height = n as f64 * scale;
@@ -300,11 +321,89 @@ fn bars(
                 parts,
                 when: when(*at, step),
                 totals: t.clone(),
-                href: period.zoom(*at).map(|(p, start)| href(p, Some(start))),
+                href: period.zoom(*at).map(|(p, start)| href(p, start)),
                 open: open_from.is_some_and(|from| *at + step > from),
             }
         })
         .collect()
+}
+
+/// The bars of a period from its rows, each with the runs now of it (none on Stats), and their sum.
+pub(super) fn fill<'a>(
+    period: Period,
+    since: DateTime<Utc>,
+    rows: impl IntoIterator<Item = (&'a SlotRow, i64)>,
+) -> (Vec<(DateTime<Utc>, Totals)>, Totals) {
+    let (step, n) = period.slots();
+    let mut slots: Vec<(DateTime<Utc>, Totals)> = (0..n)
+        .map(|i| (since + step * i, Totals::default()))
+        .collect();
+    let mut totals = Totals::default();
+    for (row, manual) in rows {
+        let slot = (row.slot - since).num_seconds() / step.num_seconds();
+        if let Some((_, t)) = usize::try_from(slot).ok().and_then(|i| slots.get_mut(i)) {
+            for t in [t, &mut totals] {
+                t.add(row);
+                t.manual += manual;
+            }
+        }
+    }
+    (slots, totals)
+}
+
+/// The chart of a period (`partials/chart.html`): its bars and the times under them.
+pub struct Chart {
+    pub bars: Vec<Bar>,
+    pub width: u32,
+    pub first: String,
+    pub last: String,
+    /// What the bars count, for a screen reader: `Finished jobs, last 24 hours`.
+    pub label: String,
+    /// It counts the runs now of a schedule: they are in its legend.
+    pub manual: bool,
+}
+
+/// What a chart counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChartOf {
+    /// The finished jobs of the queue.
+    Jobs,
+    /// The runs of a schedule, its runs now apart.
+    Runs,
+}
+
+impl Chart {
+    /// `range`: of the period, for its label; `open_from` and `href`: as of [`bars`].
+    pub(super) fn new(
+        of: ChartOf,
+        range: &str,
+        slots: &[(DateTime<Utc>, Totals)],
+        period: Period,
+        open_from: Option<DateTime<Utc>>,
+        href: impl Fn(Period, DateTime<Utc>) -> String,
+    ) -> Self {
+        let (label, manual) = match of {
+            ChartOf::Jobs => (format!("Finished jobs, {range}"), false),
+            ChartOf::Runs => (format!("Runs, {range}"), true),
+        };
+        let (_, n) = period.slots();
+        let first = slots
+            .first()
+            .map(|(at, _)| period.axis(*at))
+            .unwrap_or_default();
+        let last = slots
+            .last()
+            .map(|(at, _)| period.axis(*at))
+            .unwrap_or_default();
+        Chart {
+            bars: bars(slots, period, open_from, href),
+            width: BAR_STEP * n.unsigned_abs(),
+            first,
+            last,
+            label,
+            manual,
+        }
+    }
 }
 
 /// The page of a period: the latest without `at`.
@@ -361,10 +460,7 @@ pub struct StatsPage {
     /// The latest period of the same length, for a past one.
     latest: Option<String>,
     totals: Totals,
-    bars: Vec<Bar>,
-    width: u32,
-    first: String,
-    last: String,
+    chart: Chart,
     /// None: a period longer than a day, or older than `stats_top` keeps.
     tops: Option<Tops>,
     failed_schedules: Vec<FailedSchedule>,
@@ -418,22 +514,24 @@ async fn load(
     let ((tail, rows), tops, failed_schedules) =
         tokio::try_join!(counts, tops, stats::failed_schedules(&state.pool))?;
     let tail_rows = tail.as_ref().map_or(&[][..], |t| t.rows.as_slice());
-    let mut slots: Vec<(DateTime<Utc>, Totals)> = (0..n)
-        .map(|i| (since + step * i, Totals::default()))
-        .collect();
-    let mut totals = Totals::default();
-    for row in rows.iter().chain(tail_rows) {
-        let slot = (row.slot - since).num_seconds() / step.num_seconds();
-        if let Some((_, t)) = usize::try_from(slot).ok().and_then(|i| slots.get_mut(i)) {
-            t.add(row);
-            totals.add(row);
-        }
-    }
-    let label = |at: DateTime<Utc>| match period {
-        Period::Hour | Period::SixHours | Period::Day => at.format("%H:%M").to_string(),
-        Period::Week => at.format("%b %d %H:%M").to_string(),
-        Period::Month => at.format("%b %d").to_string(),
+    let (slots, totals) = fill(
+        period,
+        since,
+        rows.iter().chain(tail_rows).map(|row| (row, 0)),
+    );
+    let range = if past {
+        when(since, step * n)
+    } else {
+        format!("last {}", period.label())
     };
+    let chart = Chart::new(
+        ChartOf::Jobs,
+        &range,
+        &slots,
+        period,
+        tail.as_ref().map(|t| t.since),
+        |p, at| href(p, Some(at)),
+    );
     Ok(StatsPage {
         nav: Nav::new(state, "stats"),
         periods: Period::ALL
@@ -445,16 +543,9 @@ async fn load(
             })
             .collect(),
         period: period.label(),
-        range: if past {
-            when(since, step * n)
-        } else {
-            format!("last {}", period.label())
-        },
+        range,
         latest: past.then(|| href(period, None)),
-        bars: bars(&slots, period, tail.as_ref().map(|t| t.since)),
-        width: BAR_STEP * n.unsigned_abs(),
-        first: label(since),
-        last: label(slots.last().map_or(since, |(at, _)| *at)),
+        chart,
         totals,
         tops,
         failed_schedules,
@@ -462,7 +553,7 @@ async fn load(
 }
 
 pub async fn stats_page(State(state): State<Arc<AppState>>, RawQuery(query): RawQuery) -> Response {
-    let (period, at) = Period::parse(query.as_deref());
+    let (period, at) = Period::parse(query.as_deref(), &Period::ALL);
     match load(&state, period, at).await {
         Ok(page) => page.into_response(),
         Err(err) => server_error(&err),
@@ -551,10 +642,17 @@ mod tests {
             "/ui/stats?period=24h&at=2026-12-10T00:00:00Z"
         );
         assert_eq!(
-            Period::parse(Some("period=24h&at=2026-12-10T00:00:00Z")),
+            Period::parse(Some("period=24h&at=2026-12-10T00:00:00Z"), &Period::ALL),
             (Period::Day, Some(at("2026-12-10T00:00:00Z")))
         );
-        assert_eq!(Period::parse(Some("at=yesterday")), (Period::Day, None));
+        assert_eq!(
+            Period::parse(Some("at=yesterday"), &Period::ALL),
+            (Period::Day, None)
+        );
+        assert_eq!(
+            Period::parse(Some("period=30d"), &Period::SCHEDULE),
+            (Period::Day, None)
+        );
     }
 
     #[test]
@@ -588,7 +686,7 @@ mod tests {
         let mut t = Totals::default();
         t.add(&row(3, 1));
         let slots = vec![(Utc::now(), t), (Utc::now(), Totals::default())];
-        let bars = bars(&slots, Period::Day, None);
+        let bars = bars(&slots, Period::Day, None, |_, _| String::new());
         let [first, second] = bars.as_slice() else {
             panic!("a bar per slot");
         };

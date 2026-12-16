@@ -9,18 +9,24 @@ use axum::{
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use url::form_urlencoded;
 
 use super::{
-    Live, Nav, back, is_htmx, not_found, redirect, server_error,
+    Live, Nav, back, is_htmx,
+    jobs::FilterLink,
+    not_found, redirect, server_error,
+    stats::{Chart, ChartOf, Period, Totals, fill, when},
     views::{
         BODY_MAX, JobRowView, RequestView, filters, method_url, relative, rule_time, schedule_path,
         utc,
     },
 };
 use crate::{
-    db::{self, jobview::JobStatus},
+    db::{
+        self,
+        jobview::{JobStatus, RunsIn},
+    },
     features::schedules::{self, JobSchedule, ScheduleRule, ScheduleView, db::ScheduleDetail},
     models::{AppState, Error},
 };
@@ -218,23 +224,32 @@ pub struct ScheduleDetailView {
     pub row: ScheduleRowView,
     pub request: RequestView,
     pub priority: i32,
+    pub history: HistoryView,
     pub runs: Vec<RunView>,
-    /// The first page refreshes itself, unless paused.
+    /// The first page of the latest period refreshes itself, unless paused.
     pub live: bool,
+    /// This page, with its period: what it refreshes from.
+    pub page_href: String,
     pub older_href: Option<String>,
     pub newest_href: Option<String>,
 }
 
-/// `?before=<job id>` pages the runs, `?live=0` pauses the updates.
+/// `?period=&at=` the range of the history and of the runs, `?before=<job id>` pages the
+/// runs, `?live=0` pauses the updates.
 #[derive(Clone, Copy)]
 struct PageParams {
+    period: Period,
+    at: Option<DateTime<Utc>>,
     before: Option<i64>,
     live: bool,
 }
 
 impl PageParams {
     fn parse(query: Option<&str>) -> Self {
+        let (period, at) = Period::parse(query, &Period::SCHEDULE);
         let mut params = PageParams {
+            period,
+            at,
             before: None,
             live: true,
         };
@@ -248,37 +263,131 @@ impl PageParams {
         params
     }
 
-    /// The switch of the header: only the first page refreshes itself.
+    /// The latest period, first page: the one that refreshes itself.
+    const fn is_latest(&self) -> bool {
+        self.at.is_none() && self.before.is_none()
+    }
+
+    /// The switch of the header: only the latest period refreshes itself.
     fn live_switch(&self, id: &str) -> Option<Live> {
         let paused = PageParams {
-            before: None,
             live: false,
+            ..*self
         }
         .href(id);
         let live = PageParams {
-            before: None,
             live: true,
+            ..*self
         }
         .href(id);
-        self.before
-            .is_none()
+        self.is_latest()
             .then(|| Live::new(self.live, 2, &paused, &live))
+    }
+
+    /// The first page of runs of `period` from `at` (the latest without it).
+    fn range(&self, id: &str, period: Period, at: Option<DateTime<Utc>>) -> String {
+        PageParams {
+            period,
+            at,
+            before: None,
+            ..*self
+        }
+        .href(id)
     }
 
     /// The page of the schedule `id` with these parameters.
     fn href(&self, id: &str) -> String {
-        let Self { before, live } = self;
-        let mut query = form_urlencoded::Serializer::new(String::new());
+        let Self {
+            period,
+            at,
+            before,
+            live,
+        } = self;
+        // every value is of safe characters: a time reads as in Stats, not as `%3A`
+        let mut query = Vec::new();
+        if *period != Period::default() {
+            query.push(format!("period={}", period.as_str()));
+        }
+        if let Some(at) = at {
+            query.push(format!("at={}", at.format("%Y-%m-%dT%H:%M:%SZ")));
+        }
         if let Some(before) = before {
-            query.append_pair("before", &before.to_string());
+            query.push(format!("before={before}"));
         }
         if !live {
-            query.append_pair("live", "0");
+            query.push("live=0".to_owned());
         }
         let path = schedule_path(id);
-        match query.finish() {
+        match query.join("&") {
             q if q.is_empty() => path,
             q => format!("{path}?{q}"),
+        }
+    }
+}
+
+/// How far back the history goes: failed runs are kept 30 days, completed 7.
+const HISTORY_KEPT: Duration = Duration::days(30);
+
+/// The runs of a period: the tiles, the bars and the links to the periods around it.
+pub struct HistoryView {
+    pub periods: Vec<FilterLink>,
+    /// `last 24 hours`, or the time of a past period: `Dec 14 10:00 – 11:00 UTC`.
+    pub range: String,
+    pub totals: Totals,
+    pub chart: Chart,
+    /// The period before, none past what is kept.
+    pub earlier: Option<String>,
+    /// The period after and the latest, for a past one.
+    pub later: Option<String>,
+    pub latest: Option<String>,
+}
+
+impl HistoryView {
+    fn new(
+        id: &str,
+        rows: &[db::stats::RunSlotRow],
+        params: &PageParams,
+        since: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let period = params.period;
+        let (step, n) = period.slots();
+        let span = step * n;
+        let past = since < period.latest(now);
+        let (slots, totals) = fill(period, since, rows.iter().map(|r| (&r.counts, r.manual)));
+        let range = if past {
+            when(since, span)
+        } else {
+            format!("last {}", period.label())
+        };
+        let later = since + span;
+        HistoryView {
+            periods: Period::SCHEDULE
+                .into_iter()
+                .map(|p| FilterLink {
+                    label: p.label(),
+                    href: params.range(id, p, None),
+                    current: p == period && !past,
+                })
+                .collect(),
+            totals,
+            // the latest period is counted live: its current bar may still grow
+            chart: Chart::new(
+                ChartOf::Runs,
+                &range,
+                &slots,
+                period,
+                (!past).then_some(now),
+                |p, at| params.range(id, p, Some(at)),
+            ),
+            range,
+            earlier: (since - span >= now - HISTORY_KEPT)
+                .then(|| params.range(id, period, Some(since - span))),
+            later: past.then(|| {
+                let at = (later < period.latest(now)).then_some(later);
+                params.range(id, period, at)
+            }),
+            latest: past.then(|| params.range(id, period, None)),
         }
     }
 }
@@ -287,6 +396,7 @@ impl ScheduleDetailView {
     fn new(
         detail: &ScheduleDetail,
         runs: &[db::jobview::JobView],
+        history: HistoryView,
         params: &PageParams,
         now: DateTime<Utc>,
     ) -> Self {
@@ -326,9 +436,10 @@ impl ScheduleDetailView {
                 detail.body_size,
             ),
             priority: view.meta.priority.unwrap_or(0),
+            history,
             runs,
-            // live updates only on the first page
-            live: params.live && params.before.is_none(),
+            live: params.live && params.is_latest(),
+            page_href: params.href(id),
             older_href,
             newest_href,
         }
@@ -347,13 +458,32 @@ async fn load_detail(
     id: &str,
     params: &PageParams,
 ) -> Result<Option<ScheduleDetailView>, Error> {
-    let (detail, runs) = tokio::try_join!(
+    let now = Utc::now();
+    let since = params.period.since(now, params.at);
+    let (step, n) = params.period.slots();
+    let until = since + step * n;
+    // the latest period has no end: its pending run is listed too
+    let runs_in = RunsIn {
+        since,
+        until: (since < params.period.latest(now)).then_some(until),
+    };
+    let (detail, runs, slots) = tokio::try_join!(
         // one byte more than shown: it tells that the body goes on
         schedules::db::get_detail(&state.pool, id, i32::from(BODY_MAX) + 1),
         // one more run than shown: it tells that an older page exists
-        db::jobview::schedule_runs(&state.pool, id, params.before, i32::from(RUNS_PAGE) + 1),
+        db::jobview::schedule_runs(
+            &state.pool,
+            id,
+            params.before,
+            runs_in,
+            i32::from(RUNS_PAGE) + 1
+        ),
+        db::stats::run_slots(&state.pool, id, since, step, until),
     )?;
-    Ok(detail.map(|detail| ScheduleDetailView::new(&detail, &runs, params, Utc::now())))
+    Ok(detail.map(|detail| {
+        let history = HistoryView::new(id, &slots, params, since, now);
+        ScheduleDetailView::new(&detail, &runs, history, params, now)
+    }))
 }
 
 pub async fn schedule_page(
@@ -428,4 +558,59 @@ pub async fn schedule_delete(
     headers: HeaderMap,
 ) -> Response {
     act(&state, &id, &headers, Action::Delete).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(s: &str) -> DateTime<Utc> {
+        s.parse().expect("time")
+    }
+
+    #[test]
+    fn history_steps_through_periods_back_to_what_is_kept() {
+        let now = at("2026-12-16T13:11:00Z");
+        let latest = PageParams::parse(None);
+        let since = latest.period.since(now, None);
+        let h = HistoryView::new("s", &[], &latest, since, now);
+        assert_eq!(
+            h.earlier.as_deref(),
+            Some("/ui/schedules/s?at=2026-12-14T14:00:00Z")
+        );
+        assert_eq!((h.later, h.latest), (None, None), "the latest has no later");
+        assert_eq!(h.range, "last 24 hours");
+
+        let past = PageParams::parse(Some("period=1h&at=2026-12-16T11:00:00Z&before=7"));
+        let since = past.period.since(now, past.at);
+        let h = HistoryView::new("s", &[], &past, since, now);
+        assert_eq!(
+            h.later.as_deref(),
+            Some("/ui/schedules/s?period=1h&at=2026-12-16T12:00:00Z"),
+            "a step drops the page of runs"
+        );
+        assert_eq!(h.latest.as_deref(), Some("/ui/schedules/s?period=1h"));
+        assert_eq!(h.range, "Dec 16 11:00 – 12:00 UTC");
+
+        let oldest = PageParams::parse(Some("period=24h&at=2026-11-16T14:00:00Z"));
+        let since = oldest.period.since(now, oldest.at);
+        let h = HistoryView::new("s", &[], &oldest, since, now);
+        assert_eq!(h.earlier, None, "nothing is kept before 30 days");
+    }
+
+    #[test]
+    fn a_bar_of_the_history_opens_its_hour_of_runs() {
+        let now = at("2026-12-16T13:11:00Z");
+        let params = PageParams::parse(None);
+        let since = params.period.since(now, None);
+        let h = HistoryView::new("s", &[], &params, since, now);
+        assert_eq!(
+            h.chart.bars.first().and_then(|b| b.href.as_deref()),
+            Some("/ui/schedules/s?period=1h&at=2026-12-15T14:00:00Z")
+        );
+        assert!(
+            h.chart.bars.last().is_some_and(|b| b.open),
+            "the current hour is live"
+        );
+    }
 }

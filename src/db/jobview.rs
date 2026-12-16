@@ -326,16 +326,40 @@ pub async fn list(pool: &Pool<Postgres>, query: &JobQuery) -> Result<Vec<JobView
     Ok(rows)
 }
 
+/// The runs of a schedule (`j`, `$1`) whose time is from `$2` to `$3` (none: no end): the time of
+/// the rule, or of the creation for a run now. The runs of the rule are created in the order of
+/// their times, and a run now of the period after the last of them before `$2`: the index is read
+/// back from the newest to that one, not through every run. A run now is not a bound: one made
+/// while the next run waits for its time has the greater id.
+pub(crate) const RUNS_IN: &str = "
+    j.schedule_id = $1
+    AND j.id > coalesce((SELECT id FROM jobs WHERE schedule_id = $1 AND scheduled_at < $2
+        ORDER BY schedule_id DESC, id DESC LIMIT 1), 0)
+    AND coalesce(j.scheduled_at, j.created_at) >= $2
+    AND ($3::timestamptz IS NULL OR coalesce(j.scheduled_at, j.created_at) < $3)";
+
+/// The runs of a schedule shown: those of a period; the latest one has no end, so its pending
+/// run is shown too.
+#[derive(Debug, Clone, Copy)]
+pub struct RunsIn {
+    pub since: DateTime<Utc>,
+    pub until: Option<DateTime<Utc>>,
+}
+
 /// The runs of a schedule older than the job `before`, newest first.
 pub async fn schedule_runs(
     pool: &Pool<Postgres>,
     schedule_id: &str,
     before: Option<i64>,
+    runs: RunsIn,
     limit: i32,
 ) -> Result<Vec<JobView>, Error> {
-    let sql = format!("{VIEW} WHERE j.schedule_id = $1 AND j.id < $2 ORDER BY j.id DESC LIMIT $3");
+    let sql = format!("{VIEW} WHERE {RUNS_IN} AND j.id < $4 ORDER BY j.id DESC LIMIT $5");
+    let RunsIn { since, until } = runs;
     let rows = sqlx::query_as::<_, JobView>(sqlx::AssertSqlSafe(sql))
         .bind(schedule_id)
+        .bind(since)
+        .bind(until)
         .bind(before.unwrap_or(i64::MAX))
         .bind(limit)
         .fetch_all(pool)

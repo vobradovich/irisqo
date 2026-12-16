@@ -385,3 +385,65 @@ pub async fn failed_schedules(db: impl PgExecutor<'_>) -> Result<Vec<FailedSched
     ORDER BY l.at DESC, s.schedule_id LIMIT 50";
     Ok(sqlx::query_as(SQL).fetch_all(db).await?)
 }
+
+/// The finished runs of a schedule summed by a slot of a chart: a run now apart.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct RunSlotRow {
+    #[sqlx(flatten)]
+    pub counts: SlotRow,
+    pub manual: i64,
+}
+
+// the runs of a period by the time of their run (`RUNS_IN`), each looked up in `processed` by its
+// key: a join would read every job of the queue finished then; `OFFSET 0` keeps it a subquery.
+// `retried` counts the runs that needed a retry, not the retries; `released` is of the queue
+static RUN_SLOTS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "
+    SELECT date_bin($4, coalesce(j.scheduled_at, j.created_at), $2) AS slot,
+        count(*) FILTER (WHERE p.status = 'completed' AND j.scheduled_at IS NOT NULL) AS completed,
+        count(*) FILTER (WHERE p.status = 'failed' AND j.scheduled_at IS NOT NULL) AS failed,
+        count(*) FILTER (WHERE p.status = 'cancelled' AND j.scheduled_at IS NOT NULL) AS cancelled,
+        count(p.id) FILTER (WHERE j.scheduled_at IS NULL) AS manual,
+        count(*) FILTER (WHERE p.attempt > 0) AS retried,
+        0::bigint AS released,
+        coalesce(sum(extract(epoch FROM p.at - p.started_at)), 0)::float8 AS dur_sum,
+        count(p.started_at) AS dur_count,
+        coalesce(max(extract(epoch FROM p.at - p.started_at)), 0)::float8 AS dur_max
+    FROM jobs AS j
+    LEFT JOIN LATERAL (SELECT * FROM processed WHERE id = j.id OFFSET 0) AS p ON true
+    WHERE {}
+    GROUP BY 1 ORDER BY 1",
+        crate::db::jobview::RUNS_IN
+    )
+});
+
+/// The finished runs of a schedule from `since` to `until` by slots of `step` of the time of
+/// their run, counted on request: retention keeps them 7 days (30 failed).
+pub async fn run_slots(
+    db: &PgPool,
+    schedule_id: &str,
+    since: DateTime<Utc>,
+    step: chrono::Duration,
+    until: DateTime<Utc>,
+) -> Result<Vec<RunSlotRow>, Error> {
+    let step = step
+        .to_std()
+        .map_err(|_| Error::invalid("step", "is negative"))?;
+    let mut tx = db.begin().await?;
+    // as the tail: no plan compiled for a count, and a deadline
+    sqlx::query(
+        "SELECT set_config('jit', 'off', true), set_config('statement_timeout', '5s', true)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(RUN_SLOTS_SQL.as_str()))
+        .bind(schedule_id)
+        .bind(since)
+        .bind(Some(until))
+        .bind(step)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows)
+}
