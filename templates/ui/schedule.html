@@ -1,5 +1,6 @@
 {% extends "ui/layout.html" %}
 {% import "ui/partials/copy.html" as c %}
+{% import "ui/partials/history_toggle.html" as h %}
 {% block title %}Schedule {{ s.row.id }}{% endblock %}
 {% block content %}
 {% let href = s.row.href -%}
@@ -70,25 +71,26 @@
     {% if s.runs.is_empty() %}
     <p class="empty">No runs{% if s.newest_href.is_some() %} before these{% endif %} in {{ h.range }}.</p>
     {% else %}
-    <div class="table-wrap runs" tabindex="0" role="region" aria-label="Runs">
-      <table>
-        <thead>
-          <tr><th scope="col">Job</th><th scope="col">Status</th><th scope="col">Rule time <span class="zone">({{ s.zone }})</span></th><th scope="col">Attempt</th><th scope="col" class="num">Duration</th><th scope="col">When</th></tr>
-        </thead>
-        <tbody>
-          {% for r in s.runs %}
-          <tr>
-            <td><a href="/ui/jobs/{{ r.row.id }}" class="mono">{{ r.row.id }}</a></td>
-            <td><span class="status {{ r.row.status }}"><span>{{ r.row.status.label() }}</span></span></td>
-            <td class="muted" title="{{ r.rule_title }}">{{ r.rule_at }}</td>
-            <td>{% let status = r.row.status %}{% let segments = r.row.segments %}{% let attempt = r.row.attempt %}{% include "ui/partials/attempts.html" %}</td>
-            <td class="num mono">{{ r.row.took|or_empty }}</td>
-            <td class="muted" title="{{ r.row.due_title }}">{{ r.row.due }}</td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
+    <section class="jobs runs" aria-label="Runs">
+      <div class="job-cols jobs-head" aria-hidden="true">
+        <span>Job</span><span>Status</span><span>Rule time <span class="zone">({{ s.zone }})</span></span><span>Attempt</span><span class="num">Duration</span><span>When</span>
+      </div>
+      <ol class="jobs-list">
+        {% for r in s.runs %}
+        <li>
+          <div class="job-cols job-row">
+            <span><span class="sr-only">Job </span><a href="/ui/jobs/{{ r.row.id }}" class="mono">{{ r.row.id }}</a></span>
+            <span><span class="status {{ r.row.status }}"><span>{{ r.row.status.label() }}</span></span></span>
+            <span class="muted trunc" title="{{ r.rule_title }}"><span class="sr-only">Rule time </span>{{ r.rule_at }}</span>
+            {% let status = r.row.status %}{% let segments = r.row.segments %}{% let attempt = r.row.attempt %}{% include "ui/partials/attempts.html" %}
+            <span class="mono num"><span class="sr-only">Duration </span>{{ r.row.took|or_empty }}</span>
+            <span class="muted" title="{{ r.row.due_title }}"><span class="sr-only">When </span>{{ r.row.due }}</span>
+          </div>
+          {{ h::toggle("job", r.row.id) }}
+        </li>
+        {% endfor %}
+      </ol>
+    </section>
     {% endif %}
     <nav class="pager" aria-label="Pages of runs">
       {% if let Some(h) = s.newest_href %}<a href="{{ h }}" role="button" class="secondary">Newest</a>{% endif %}

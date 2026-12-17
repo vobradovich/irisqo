@@ -1393,8 +1393,12 @@ async fn the_schedule_page_shows_its_declaration_and_its_runs_newest_first(
             .expect("the first run"),
     );
     assert!(newest < older, "newest first");
-    // the run of the table; the chart names a run now in its legend and tooltips too
-    assert_eq!(html.matches("run now</td>").count(), 1, "{html}");
+    // the run of the list; the chart names a run now in its legend and tooltips too
+    assert_eq!(
+        html.matches("Rule time </span>run now<").count(),
+        1,
+        "{html}"
+    );
     assert!(html.contains(&format!("action=\"{path}/pause\"")), "{html}");
     assert!(!html.contains(">Older<"), "{html}");
     assert!(html.contains(&format!("hx-get=\"{path}\"")), "{html}");
@@ -1478,7 +1482,12 @@ async fn a_schedule_called_table_has_its_page_and_the_runs_page_by_fifty(
         html.contains("<h1>Schedule"),
         "the page, not the table: {html}"
     );
-    assert_eq!(html.matches("<td><a href=\"/ui/jobs/").count(), 50);
+    assert_eq!(html.matches("<details id=\"job-").count(), 50);
+    // without its own, the history takes `#schedule` of the page out of its answer: nothing
+    assert!(
+        html.contains("hx-select=\"\" hx-swap=\"innerHTML\""),
+        "{html}"
+    );
     assert!(html.contains(">Older<"), "51 runs: {html}");
     sqlx::query("DELETE FROM jobs WHERE id = (SELECT min(id) FROM jobs)")
         .execute(&pool)

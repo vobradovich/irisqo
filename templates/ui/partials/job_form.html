@@ -1,10 +1,16 @@
+{% let key_hint = "The same id returns the existing job instead of a new one." -%}
+{% let at_hint = "{} A time in the past runs the job now."|format(form.zone_hint()) -%}
+{% let cron_hint = "5 fields, or 6 with seconds first. {}"|format(form.zone_hint()) -%}
+{% let flow_hint = "Jobs of one flow run one at a time unless the flow is declared; no order." -%}
+{% let priority_hint = "Higher runs first, within its flow." -%}
+{% let timeout_hint = "Up to {} ms."|format(form.max_timeout) -%}
 <div id="job-new" class="split" hx-target:inherited="this" hx-swap:inherited="outerHTML" hx-include:inherited="#job-form">
   <form id="job-form" action="/ui/jobs" method="post" hx-post="/ui/jobs" novalidate>
     <input type="hidden" name="tz" value="{{ form.tz }}">
     {% for (name, value) in form.source_fields() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
 
     {% if let Some(created) = form.created %}
-    <div class="alert success" role="status">
+    <div class="alert success" role="status" tabindex="-1" autofocus>
       {%- if created.queued %}
       Job <a href="/ui/jobs/{{ created.id }}" class="mono">{{ created.id }}</a> queued
       {%- if let Some(schedule_id) = created.schedule_id %}, schedule <a href="{{ schedule_id|schedule_href }}" class="mono">{{ schedule_id }}</a>{% endif %}.
@@ -18,7 +24,7 @@
     </div>
     {% endif %}
     {% if !form.errors.is_empty() %}
-    <div class="alert error" role="alert">
+    <div class="alert error" role="alert" tabindex="-1" autofocus>
       The job was not queued: {% if let Some(e) = form.error("form") %}{{ e }}{% else %}check the fields below.{% endif %}
     </div>
     {% endif %}
@@ -33,17 +39,17 @@
             {% endfor %}
           </select>
         </label>
-        <label for="url" class="wide">URL
-          <input id="url" name="url" type="url" class="mono" required placeholder="https://example.com/hook" value="{{ form.url }}"{{ invalid(form, "url", "url-error") }}>
-          {{ note(form, "url", "url-error", "URL", "") }}
+        <label for="url" class="wide"><span id="url-label">URL</span>
+          <input id="url" name="url" type="url" class="mono" required placeholder="https://example.com/hook" value="{{ form.url }}"{{ described(form, "url", "") }}>
+          {{ note(form, "url", "URL", "") }}
         </label>
       </div>
-      <label for="key">Key (optional)
-        <input id="key" name="key" class="mono" maxlength="255" value="{{ form.key }}"{% if let FormSource::Edit { .. } = form.source %} readonly{% endif %}{{ invalid(form, "key", "key-error") }}>
-        {{ note(form, "key", "key-error", "Key", "The same id returns the existing job instead of a new one.") }}
+      <label for="key"><span id="key-label">Key (optional)</span>
+        <input id="key" name="key" autocapitalize="none" autocorrect="off" spellcheck="false" class="mono" maxlength="255" value="{{ form.key }}"{% if let FormSource::Edit { .. } = form.source %} readonly{% endif %}{{ described(form, "key", key_hint) }}>
+        {{ note(form, "key", "Key", key_hint) }}
       </label>
       <label for="content_type">Content-Type
-        <input id="content_type" name="content_type" class="mono" value="{{ form.content_type }}">
+        <input id="content_type" name="content_type" autocapitalize="none" autocorrect="off" spellcheck="false" class="mono" value="{{ form.content_type }}">
       </label>
       <label for="body">Body
         <textarea id="body" name="body" rows="4" class="mono">
@@ -55,9 +61,9 @@
         <small id="headers-hint" class="hint">Sent as <span class="mono">Irisqo-Forward-*</span>: only these reach the target.</small>
         {% for header in form.headers %}
         <div class="header-row">
-          <input id="header-name-{{ loop.index0 }}" name="header_name" class="mono" aria-label="Header name" placeholder="authorization" value="{{ header.name }}">
-          <input id="header-value-{{ loop.index0 }}" name="header_value" type="password" class="mono" aria-label="Header value" value="{{ header.value }}">
-          <button type="button" class="secondary icon-button" aria-label="Remove header {{ header.name }}"
+          <input id="header-name-{{ loop.index0 }}" name="header_name" class="mono" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Header name" placeholder="authorization" value="{{ header.name }}">
+          <input id="header-value-{{ loop.index0 }}" name="header_value" type="password" autocomplete="new-password" class="mono" aria-label="Header value" value="{{ header.value }}">
+          <button type="button" id="remove-header-{{ loop.index0 }}" class="secondary icon-button" aria-label="Remove header {{ header.name }}"
             hx-post="/ui/jobs/new/form" hx-vals='{"op": "remove_header", "index": "{{ loop.index0 }}"}'>
             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"></path></svg>
           </button>
@@ -65,7 +71,7 @@
         {% endfor %}
         {% if let Some(e) = form.error("headers") %}<small class="error">Header {{ e }}</small>{% endif %}
         <p class="actions">
-          <button type="button" class="secondary" hx-post="/ui/jobs/new/form" hx-vals='{"op": "add_header"}'>Add header</button>
+          <button type="button" id="add-header" class="secondary" hx-post="/ui/jobs/new/form" hx-vals='{"op": "add_header"}'>Add header</button>
         </p>
       </fieldset>
     </fieldset>
@@ -77,13 +83,13 @@
         {{ radio("when", "delay", "After a delay", form.when.as_str()) }}
         {{ radio("when", "at", "At a time", form.when.as_str()) }}
       </div>
-      <label for="delay" class="dep when-delay">Delay, seconds
-        <input id="delay" name="delay" type="number" min="0" value="{{ form.delay }}"{{ invalid(form, "delay", "delay-error") }}>
-        {{ note(form, "delay", "delay-error", "Delay", "") }}
+      <label for="delay" class="dep when-delay"><span id="delay-label">Delay, seconds</span>
+        <input id="delay" name="delay" type="number" min="0" value="{{ form.delay }}"{{ described(form, "delay", "") }}>
+        {{ note(form, "delay", "Delay", "") }}
       </label>
-      <label for="at" class="dep when-at">At, local time
-        <input id="at" name="at" type="datetime-local" value="{{ form.at }}"{{ invalid(form, "at", "at-error") }}>
-        {{ note(form, "at", "at-error", "Time", "{} A time in the past runs the job now."|format(form.zone_hint())) }}
+      <label for="at" class="dep when-at"><span id="at-label">At, local time</span>
+        <input id="at" name="at" type="datetime-local" value="{{ form.at }}"{{ described(form, "at", at_hint) }}>
+        {{ note(form, "at", "Time", at_hint) }}
       </label>
     </fieldset>
 
@@ -95,17 +101,17 @@
         {{ radio("repeat", "cron", "Cron", form.repeat.as_str()) }}
       </div>
       <div class="row dep repeat-any">
-        <label for="interval" class="dep repeat-interval">Interval, seconds
-          <input id="interval" name="interval" type="number" min="1" value="{{ form.interval }}"{{ invalid(form, "interval", "interval-error") }}>
-          {{ note(form, "interval", "interval-error", "Interval", "") }}
+        <label for="interval" class="dep repeat-interval"><span id="interval-label">Interval, seconds</span>
+          <input id="interval" name="interval" type="number" min="1" value="{{ form.interval }}"{{ described(form, "interval", "") }}>
+          {{ note(form, "interval", "Interval", "") }}
         </label>
-        <label for="cron" class="dep repeat-cron">Cron expression
-          <input id="cron" name="cron" class="mono" placeholder="*/15 * * * *" value="{{ form.cron }}"{{ invalid(form, "cron", "cron-error") }}>
-          {{ note(form, "cron", "cron-error", "Cron", "5 fields, or 6 with seconds first. {}"|format(form.zone_hint())) }}
+        <label for="cron" class="dep repeat-cron"><span id="cron-label">Cron expression</span>
+          <input id="cron" name="cron" autocapitalize="none" autocorrect="off" spellcheck="false" class="mono" placeholder="*/15 * * * *" value="{{ form.cron }}"{{ described(form, "cron", cron_hint) }}>
+          {{ note(form, "cron", "Cron", cron_hint) }}
         </label>
-        <label for="until">Until, local time (optional)
-          <input id="until" name="until" type="datetime-local" value="{{ form.until }}"{{ invalid(form, "until", "until-error") }}>
-          {{ note(form, "until", "until-error", "Until", "") }}
+        <label for="until"><span id="until-label">Until, local time (optional)</span>
+          <input id="until" name="until" type="datetime-local" value="{{ form.until }}"{{ described(form, "until", "") }}>
+          {{ note(form, "until", "Until", "") }}
         </label>
       </div>
     </fieldset>
@@ -136,17 +142,17 @@
     <fieldset class="card">
       <legend>Limits</legend>
       <div class="row">
-        <label for="timeout" class="narrow">Timeout, ms
-          <input id="timeout" name="timeout" type="number" min="1" max="{{ form.max_timeout }}" placeholder="{{ form.default_timeout }}" value="{{ form.timeout }}"{{ invalid(form, "timeout", "timeout-error") }}>
-          {% if let Some(e) = form.error("timeout") %}<small id="timeout-error" class="error">Timeout {{ e }}</small>{% else %}<small class="hint">Up to {{ form.max_timeout }} ms.</small>{% endif %}
+        <label for="timeout" class="narrow"><span id="timeout-label">Timeout, ms</span>
+          <input id="timeout" name="timeout" type="number" min="1" max="{{ form.max_timeout }}" placeholder="{{ form.default_timeout }}" value="{{ form.timeout }}"{{ described(form, "timeout", timeout_hint) }}>
+          {{ note(form, "timeout", "Timeout", timeout_hint) }}
         </label>
-        <label for="flow_key">Flow (optional)
-          <input id="flow_key" name="flow_key" class="mono" maxlength="128" value="{{ form.flow_key }}"{{ invalid(form, "flow_key", "flow_key-error") }}>
-          {{ note(form, "flow_key", "flow_key-error", "Flow", "Jobs of one flow run one at a time unless the flow is declared; no order.") }}
+        <label for="flow_key"><span id="flow_key-label">Flow (optional)</span>
+          <input id="flow_key" name="flow_key" autocapitalize="none" autocorrect="off" spellcheck="false" class="mono" maxlength="128" value="{{ form.flow_key }}"{{ described(form, "flow_key", flow_hint) }}>
+          {{ note(form, "flow_key", "Flow", flow_hint) }}
         </label>
-        <label for="priority" class="narrow">Priority
-          <input id="priority" name="priority" type="number" min="-2147483648" max="2147483647" placeholder="0" value="{{ form.priority }}"{{ invalid(form, "priority", "priority-error") }}>
-          {{ note(form, "priority", "priority-error", "Priority", "Higher runs first, within its flow.") }}
+        <label for="priority" class="narrow"><span id="priority-label">Priority</span>
+          <input id="priority" name="priority" type="number" min="-2147483648" max="2147483647" placeholder="0" value="{{ form.priority }}"{{ described(form, "priority", priority_hint) }}>
+          {{ note(form, "priority", "Priority", priority_hint) }}
         </label>
       </div>
     </fieldset>
@@ -159,5 +165,6 @@
   {% include "ui/partials/job_preview.html" %}
 </div>
 {% macro invalid(form, field, id) %}{% if form.error(field).is_some() %} aria-invalid="true" aria-describedby="{{ id }}"{% endif %}{% endmacro %}
-{% macro note(form, field, id, label, hint) %}{% if let Some(e) = form.error(field) %}<small id="{{ id }}" class="error">{{ label }} {{ e }}</small>{% else if !hint.is_empty() %}<small class="hint">{{ hint }}</small>{% endif %}{% endmacro %}
+{% macro described(form, field, hint) %} aria-labelledby="{{ field }}-label"{% if form.error(field).is_some() %} aria-invalid="true" aria-describedby="{{ field }}-note"{% else if !hint.is_empty() %} aria-describedby="{{ field }}-note"{% endif %}{% endmacro %}
+{% macro note(form, field, label, hint) %}{% if let Some(e) = form.error(field) %}<small id="{{ field }}-note" class="error">{{ label }} {{ e }}</small>{% else if !hint.is_empty() %}<small id="{{ field }}-note" class="hint">{{ hint }}</small>{% endif %}{% endmacro %}
 {% macro radio(name, value, label, current) %}<label for="{{ name }}-{{ value }}"><input type="radio" id="{{ name }}-{{ value }}" name="{{ name }}" value="{{ value }}"{% if current == value %} checked{% endif %}>{{ label }}</label>{% endmacro %}

@@ -38,6 +38,8 @@
   --honey-900: oklch(29.01% 0.0574 67.3);
   --accent: var(--honey-400);
   --accent-hover: light-dark(var(--honey-500), var(--honey-300));
+  /* the focus: 3:1 on the ground of both themes, which the accent is not on the light one */
+  --ring: light-dark(var(--honey-600), var(--honey-400));
   --accent-ink: oklch(18.89% 0.026 77.5);
   --accent-soft: light-dark(color-mix(in oklch, var(--accent) 26%, transparent), color-mix(in oklch, var(--accent) 20%, transparent));
   --accent-wash: light-dark(color-mix(in oklch, var(--accent) 14%, transparent), color-mix(in oklch, var(--accent) 9%, transparent));
@@ -166,7 +168,7 @@
   a:is(:hover, :active, :focus) { color: var(--link-hover); text-decoration-color: var(--link-hover); }
   /* the keyboard focus: an outline, which no shadow of a component (the glow of a primary
      button, the glass) can cover */
-  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 
   /* Buttons: amber, a link with role=button looks the same */
   button, [role="button"], [type="button"], [type="submit"] {
@@ -208,7 +210,7 @@
   fieldset { width: 100%; margin: 0 0 1rem; padding: 0; border: 0; }
   label, fieldset legend { display: block; margin-bottom: 0.375rem; color: var(--text); }
   fieldset legend { margin-bottom: 0.5rem; }
-  input:not([type="checkbox"], [type="radio"]), select, textarea {
+  :is(input:not([type="checkbox"], [type="radio"]), select, textarea) {
     width: 100%;
     margin-bottom: 1rem;
     padding: 0.75rem 1rem;
@@ -225,7 +227,7 @@
   }
   input:not([type="checkbox"], [type="radio"]) { height: calc(1rem * 1.45 + 1.5rem + 2px); }
   label > :is(input, select, textarea) { margin-top: 0.25rem; }
-  :is(input, select, textarea):not([readonly]):focus { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-ring); }
+  :is(input, select, textarea):not([readonly]):focus { border-color: var(--ring); box-shadow: 0 0 0 1px var(--accent-ring); }
   :is(input, select, textarea)::placeholder, select:invalid { color: var(--muted); opacity: 1; }
   :is(input, select, textarea)[disabled] { opacity: 0.5; pointer-events: none; }
   textarea { display: block; resize: vertical; }
@@ -513,28 +515,34 @@
   [data-theme-shown="light"] .theme-toggle .i-light,
   [data-theme-shown="dark"] .theme-toggle .i-dark { display: block; }
   body > main { padding-top: 1.75rem; padding-bottom: 3rem; }
-  /* The header narrows in three steps, each keeping one row for as long as it can:
-     1. below 63rem the names of the sections go (their icons stay), and the row still fits
-        with the logout, which comes with a token;
-     2. below 44rem the icons no longer fit beside the brand and the tools, and the sections go
-        to a row of their own;
-     3. below 36rem a 16px gutter and the brand without its name. */
+  /* The header narrows in four steps, keeping one row for as long as it can:
+     1. below 63rem the names of the sections go (their icons stay);
+     2. below 44rem the sections leave the centre for the space between the brand and the tools;
+     3. below 38rem the brand goes without its name, below 36rem the gutter is 16px;
+     4. below 32.5rem the row is full (with the logout, which comes with a token), and the
+        sections go to a row of their own. */
   @media (max-width: 63rem) {
     .head-links a { padding: 0 0.875rem; }
-    .head-links .nl { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+    .head-links .nl { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   }
   @media (max-width: 44rem) {
-    body > header > nav { display: flex; flex-wrap: wrap; }
-    .head-brand { order: 1; }
-    .head-tools { order: 2; margin-left: auto; }
-    .head-links { order: 3; width: 100%; justify-content: center; }
+    body > header > nav { display: flex; flex-wrap: wrap; column-gap: 0.5rem; }
+    .head-links { margin-inline: auto; }
+  }
+  @media (max-width: 38rem) {
+    .brand-box, .brand-home { display: block; line-height: 0; }
+    .brand { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    .version { display: none; }
   }
   @media (max-width: 36rem) {
     body > header > nav,
     body > main { padding-inline: 1rem; }
-    .brand-box, .brand-home { display: block; line-height: 0; }
-    .brand { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
-    .version { display: none; }
+  }
+  @media (width < 32.5rem) {
+    .head-brand { order: 1; }
+    .head-tools { order: 2; margin-left: auto; }
+    .head-links { order: 3; width: 100%; justify-content: center; }
+    html { scroll-padding-top: 8.5rem; }
   }
 
   /* Layout */
@@ -646,9 +654,8 @@
   }
 
   /* Messages */
-  .hint, small.hint { color: var(--muted); }
-  small.error,
-  .field-error { color: var(--danger); font-weight: 500; }
+  .hint, small.hint { color: var(--muted); font-size: var(--text-xs); font-weight: 400; }
+  small.error { color: var(--danger); font-weight: 500; }
   .alert {
     padding: 0.75rem 1rem;
     border-radius: 0.875rem;
@@ -759,14 +766,17 @@
 
   /* ---------- Jobs, job page, schedules ---------- */
 
-  .sr-only {
+  .sr-only:not(:focus) {
     position: absolute;
     width: 1px;
     height: 1px;
     overflow: hidden;
-    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
     white-space: nowrap;
   }
+  /* the first stop of the keyboard, seen only while it has the focus */
+  .skip-link:focus { position: fixed; top: 0.5rem; left: 0.5rem; z-index: 20; padding: 0.5rem 1rem; border-radius: 0.5rem; background: var(--surface); }
+  body > main:focus { outline: none; }
   .muted { color: var(--muted); }
   .push { margin-left: auto; }
 
@@ -807,7 +817,7 @@
      stay on one line down to 768px (below, the sections wrap to a row of their own), so the
      label goes early */
   @media (max-width: 76rem) {
-    .live-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+    .live-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   }
 
   /* filters: the status tabs, then the schedule and the search, in one row
@@ -1006,19 +1016,20 @@
     inset: 0;
     z-index: 2;
     border-radius: 0.25rem;
-    box-shadow: inset 0 0 0 2px var(--accent);
+    box-shadow: inset 0 0 0 2px var(--ring);
     pointer-events: none;
   }
   .jobs-list > li:has(> details[open]) > .job-row { background: var(--accent-wash); }
   .jobs-list > li > .job-row:hover { background: var(--hover); }
   .jobs-list .history { position: relative; z-index: 1; cursor: auto; }
-  /* the tops of Stats: the rows of the jobs list, the duration last, no history under them */
+  /* the tops of Stats and the runs of a schedule: the rows of the jobs list in their own columns */
   @container (width >= 40rem) {
+    .runs .job-cols { grid-template-columns: 5.5rem 8rem minmax(10rem, 1fr) 9rem 6rem 8rem; min-width: 52rem; }
+    .runs .jobs-list { min-width: 52rem; }
     .tops .job-cols { grid-template-columns: 5.5rem 8rem minmax(14rem, 1fr) 9rem 6rem; min-width: 48rem; }
     .tops .jobs-list { min-width: 48rem; }
   }
-  .tops .job-row { cursor: auto; }
-  .tops .job-cols > .num { text-align: right; }
+  .job-cols > .num { text-align: right; }
   /* Segment bars: the attempts of a job, the places of a flow. A segment of a hue (--h, --c) is
      its middle tone, between the text and the ground of the chip. Gray: not yet, or free. */
   :is(.attempts, .slots) { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
@@ -1050,15 +1061,15 @@
 
   /* Cards: a list or a table narrower than its columns (a phone) shows each row as a card, its
      segments across it. Each list maps its cells to the areas of its card. */
-  :is(.jobs, .runs, .flows-wrap) { container-type: inline-size; }
+  :is(.jobs, .flows-wrap) { container-type: inline-size; }
   @container (width < 40rem) {
-    :is(.jobs-head, .runs thead, .flows-wrap thead) { display: none; }
+    :is(.jobs-head, .flows-wrap thead) { display: none; }
     :is(.jobs-list, .job-cols) { min-width: 0; }
-    .table-wrap:is(.runs, .flows-wrap) :is(table, tbody) { display: block; min-width: 0; }
-    :is(.job-row, .runs tr, .flows-wrap tr) { display: grid; align-items: center; gap: 0.625rem 0.75rem; padding: 0.875rem 1rem; }
-    :is(.runs, .flows-wrap) tr { border-bottom: 1px solid var(--line); }
-    :is(.runs, .flows-wrap) td { padding: 0; border: 0; }
-    :is(.attempts, .slots), :is(.runs, .flows-wrap) td:nth-child(4) { display: contents; }
+    .flows-wrap :is(table, tbody) { display: block; min-width: 0; }
+    :is(.job-row, .flows-wrap tr) { display: grid; align-items: center; gap: 0.625rem 0.75rem; padding: 0.875rem 1rem; }
+    .flows-wrap tr { border-bottom: 1px solid var(--line); }
+    .flows-wrap td { padding: 0; border: 0; }
+    :is(.attempts, .slots), .flows-wrap td:nth-child(4) { display: contents; }
     :is(.attempts-bar, .slots-bar) { grid-area: bar; max-width: none; }
     .attempts-n { grid-area: attempt; }
     .attempts-n::before { content: "attempt "; color: var(--muted); }
@@ -1078,15 +1089,7 @@
 
     /* a run of a schedule: its rule time on top, the duration under the bar; when it ran, close
        to its rule time, is left out */
-    .runs tr {
-      grid-template-columns: auto auto minmax(0, 1fr);
-      grid-template-areas: "id status rule" "bar bar bar" "attempt attempt took";
-    }
-    .runs td:nth-child(1) { grid-area: id; font-size: 1rem; }
-    .runs td:nth-child(2) { grid-area: status; }
-    .runs td:nth-child(3) { grid-area: rule; justify-self: end; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .runs td:nth-child(5) { grid-area: took; justify-self: end; }
-    .runs td:nth-child(6) { display: none; }
+    .runs .job-row > :nth-child(3) { justify-self: end; }
 
     /* a flow: the name and the state, a rate limit under them, the places, then the running, the
        limits and the waiting, the actions last */
@@ -1125,7 +1128,6 @@
     background: var(--glass);
     border: 1px solid var(--glass-border);
     border-radius: 0.875rem;
-    overflow: hidden;
   }
   .history .timeline li { padding-inline: 0.875rem; }
   .history > p { margin: 0.625rem 0 0; }
@@ -1135,9 +1137,10 @@
   .table-wrap + .pager:has(a) { margin-top: 1rem; }
 
   /* history */
-  .timeline { margin: 0; padding: 0; list-style: none; }
+  .timeline { margin: 0; padding: 0; list-style: none; overflow-x: auto; }
   .timeline li {
     display: grid;
+    min-width: 48rem;
     grid-template-columns: 5.25rem 7.5rem 5rem 15rem minmax(0, 1fr);
     gap: 0.75rem;
     align-items: center;
@@ -1212,7 +1215,7 @@
   .table-wrap table { margin: 0; min-width: 62rem; font-size: var(--text-sm); }
   .table-wrap th { white-space: nowrap; }
   /* a zone in a header keeps its case: Europe/Berlin, not EUROPE/BERLIN */
-  .table-wrap th .zone { text-transform: none; letter-spacing: normal; }
+  :is(.table-wrap th, .jobs-head) .zone { text-transform: none; letter-spacing: normal; }
   .table-wrap td.request-cell { max-width: 22rem; }
   .table-wrap .actions { display: flex; flex-wrap: nowrap; gap: 0.5rem; justify-content: flex-end; }
   .table-wrap td:last-child,
@@ -1324,7 +1327,6 @@
   fieldset.card label > :is(input:not([type="radio"], [type="checkbox"]), select, textarea),
   .fields label > input,
   .fields label > .ro-field { margin-top: 0.375rem; }
-  .hint, small.hint { font-size: var(--text-xs); font-weight: 400; }
 
   /* Touch screens: 16px in a field, or the browser zooms the page when the field is focused */
   @media (pointer: coarse) {
@@ -1412,7 +1414,7 @@
   .bar-tips li > * { display: block; height: 100%; color: inherit; text-decoration: none; outline: none; border-radius: 2px; }
   .bar-tips li:is(:hover, :focus-within) { background: var(--hover); }
   .bar-tips li > a { cursor: zoom-in; }
-  .bar-tips li > :focus-visible { box-shadow: inset 0 0 0 2px var(--accent-ring); }
+  .bar-tips li > :focus-visible { box-shadow: inset 0 0 0 2px var(--ring); }
   .bar-tips .tip {
     position: absolute; bottom: calc(100% + 0.375rem); left: 0; z-index: 2;
     display: grid; gap: 0.125rem; padding: 0.5rem 0.625rem; white-space: nowrap;
@@ -1465,5 +1467,15 @@
   .period-nav { flex-wrap: nowrap; margin-left: auto; }
   .period-nav > span.muted { padding: 0 0.5rem; white-space: nowrap; }
   .period-nav [aria-disabled] { opacity: 0.35; pointer-events: none; }
-}
 
+  /* forced colors drop shadows and backgrounds: the focus and the current page are drawn again */
+  @media (forced-colors: active) {
+    :is(input, select, textarea):focus,
+    .bar-tips li > :focus-visible { outline: 2px solid Highlight; }
+    .jobs-list > li:has(> details > summary:focus-visible)::after { border: 2px solid Highlight; }
+    nav.segmented a[aria-current],
+    .head-links a[aria-current="page"],
+    body > header .header-icon[aria-current="page"] { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+    .head-links a[aria-current="page"] svg { color: HighlightText; }
+  }
+}

@@ -1,4 +1,4 @@
-{#- A top of the jobs (`jobs`, `empty`, `label`): the rows of the jobs list, the duration for the time #}
+{#- A top of the jobs (`jobs`, `empty`, `label`, `prefix` of its ids): the rows of the jobs list, the duration for the time #}
 <section class="jobs tops" aria-label="{{ label }}">
   {% if jobs.is_empty() %}
   <p class="empty">{{ empty }}</p>
@@ -16,6 +16,8 @@
         {% let status = job.status %}{% let segments = job.segments %}{% let attempt = job.attempt %}{% include "ui/partials/attempts.html" %}
         <span class="mono num"><span class="sr-only">Duration </span>{{ job.took }}</span>
       </div>
+      {#- the summary lies under the row: the links stay out of it #}
+      {{ h::toggle(prefix, job.id) }}
     </li>
     {% endfor %}
   </ol>

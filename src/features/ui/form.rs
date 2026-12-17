@@ -179,13 +179,13 @@ impl Default for JobForm {
             delay: String::new(),
             at: String::new(),
             repeat: "once".into(),
-            interval: String::new(),
-            cron: String::new(),
+            interval: "60".into(),
+            cron: "*/15 * * * * *".into(),
             until: String::new(),
             tz: String::new(),
-            retry: "none".into(),
-            retry_count: String::new(),
-            retry_delay: String::new(),
+            retry: "exponential".into(),
+            retry_count: "5".into(),
+            retry_delay: "1".into(),
             retry_max_delay: String::new(),
             timeout: String::new(),
             key: String::new(),
@@ -826,7 +826,7 @@ mod tests {
     fn flow_and_priority_go_to_the_job() {
         let form = |extra: &str| {
             JobForm::from_pairs(
-                format!("method=GET&url=https%3A%2F%2Fexample.com{extra}").as_bytes(),
+                format!("method=GET&url=https%3A%2F%2Fexample.com&retry=none{extra}").as_bytes(),
             )
         };
         let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
@@ -1006,7 +1006,7 @@ mod tests {
         };
         for query in [
             "url=https%3A%2F%2Fexample.com&key=daily&repeat=cron&cron=0+9+*+*+*&tz=Europe%2FBerlin&when=at&at=2030-01-02T03%3A04&until=2031-01-02T03%3A04%3A05&header_name=authorization&header_value=x",
-            "url=https%3A%2F%2Fexample.com&key=often&repeat=interval&interval=60&when=delay&delay=30&body=hi&content_type=",
+            "url=https%3A%2F%2Fexample.com&key=often&repeat=interval&interval=60&when=delay&delay=30&body=hi&content_type=&retry=none",
         ] {
             let schedule = ScheduleCreate {
                 expected_version: Some("v".into()),

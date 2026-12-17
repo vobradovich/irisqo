@@ -1,4 +1,5 @@
 {% extends "ui/layout.html" %}
+{% import "ui/partials/history_toggle.html" as h %}
 {% block title %}Stats{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -28,11 +29,11 @@
 
 {% if let Some(tops) = tops %}
 <h2>Slowest jobs <small class="muted">{{ range }}</small></h2>
-{% let jobs = tops.slowest %}{% let empty = "No finished jobs." %}{% let label = "Slowest jobs" %}
+{% let jobs = tops.slowest %}{% let empty = "No finished jobs." %}{% let label = "Slowest jobs" %}{% let prefix = "slowest" %}
 {% include "ui/partials/stats_jobs.html" %}
 
 <h2>Most attempts <small class="muted">{{ range }}</small></h2>
-{% let jobs = tops.retried %}{% let empty = "No job needed a second attempt." %}{% let label = "Most attempts" %}
+{% let jobs = tops.retried %}{% let empty = "No job needed a second attempt." %}{% let label = "Most attempts" %}{% let prefix = "retried" %}
 {% include "ui/partials/stats_jobs.html" %}
 {% else %}
 <p class="muted">The slowest jobs and those with the most attempts are kept for a day: pick 24 hours or less within it.</p>

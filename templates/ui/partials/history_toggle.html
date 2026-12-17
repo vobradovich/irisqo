@@ -1,0 +1,6 @@
+{#- The history of a row of a job list, opened by a click on the row (ui.js). `prefix` keeps the ids
+    of one job in two lists apart; `hx-select` and `hx-swap` undo what a page around would pass down #}
+{% macro toggle(prefix, id) %}<details id="{{ prefix }}-{{ id }}" hx-get="/ui/jobs/{{ id }}/history" hx-trigger="toggle once" hx-target="find .history" hx-select="" hx-swap="innerHTML">
+          <summary><span class="sr-only">History of job {{ id }}</span></summary>
+          <div class="history" hx-morph-skip-children><small class="hint">Loading the history…</small></div>
+        </details>{% endmacro %}

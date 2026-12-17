@@ -6,7 +6,7 @@
     {% else %}
     <table>
       <thead>
-        <tr><th scope="col">Instance</th><th scope="col">State</th><th scope="col">Version</th><th scope="col">Last heartbeat</th><th scope="col">Started</th><th scope="col" class="num">Processing</th><th scope="col" class="num"><span data-tooltip="Completed in the last 24 hours; failed ones in red" data-placement="left">Last 24 h</span></th></tr>
+        <tr><th scope="col">Instance</th><th scope="col">State</th><th scope="col">Version</th><th scope="col">Last heartbeat</th><th scope="col">Started</th><th scope="col" class="num">Processing</th><th scope="col" class="num"><span tabindex="0" data-tooltip="Completed in the last 24 hours; failed ones in red">Last 24 h</span></th></tr>
       </thead>
       <tbody>
         {% for r in list.rows %}
