@@ -1,14 +1,12 @@
 {% extends "ui/layout.html" %}
-{% macro fields(list) %}
+{% macro fields(list, group) %}
 <div class="fields">
   {% for f in list %}
-  <label{% if f.wide %} class="wide"{% endif %}>{{ f.label }}
-    {% if f.secret %}
-    <span class="ro-field"><input class="ro secret{% if f.mono %} mono{% endif %}" readonly aria-readonly="true" value="{{ f.value }}"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg></span>
-    {% else %}
-    <input class="ro{% if f.mono %} mono{% endif %}" readonly aria-readonly="true" value="{{ f.value }}">
-    {% endif %}
-    {% if !f.hint.is_empty() %}<small class="hint">{{ f.hint }}</small>{% endif %}
+  <label{% if f.wide %} class="wide"{% endif %}><span id="{{ group }}-{{ loop.index }}-label">{{ f.label }}</span>
+    {% if f.secret %}<span class="ro-field">{% endif %}
+    <input class="ro{% if f.secret %} secret{% endif %}{% if f.mono %} mono{% endif %}" readonly aria-readonly="true" aria-labelledby="{{ group }}-{{ loop.index }}-label"{% if !f.hint.is_empty() %} aria-describedby="{{ group }}-{{ loop.index }}-note"{% endif %} value="{{ f.value }}">
+    {% if f.secret %}<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg></span>{% endif %}
+    {% if !f.hint.is_empty() %}<small id="{{ group }}-{{ loop.index }}-note" class="hint">{{ f.hint }}</small>{% endif %}
   </label>
   {% endfor %}
 </div>
@@ -34,22 +32,22 @@
 <article class="card" aria-labelledby="access-title">
   <h2 id="access-title">Access</h2>
   <small class="hint">Tokens and keys: only whether they are set.</small>
-  {{ fields(view.access) }}
+  {{ fields(view.access, "access") }}
 </article>
 
 <article class="card" aria-labelledby="limits-title">
   <h2 id="limits-title">Limits and links</h2>
   <small class="hint">Read-only for now: these are the options that can change without a new deploy.</small>
-  {{ fields(view.limits) }}
+  {{ fields(view.limits, "limits") }}
 </article>
 
 <details class="card advanced">
   <summary><span class="adv-text"><span class="adv-title">Advanced</span><small class="hint">Workers, polling and network. Rarely needed.</small></span></summary>
   <h3>Worker</h3>
-  {{ fields(view.worker) }}
+  {{ fields(view.worker, "worker") }}
   <h3>Scheduler</h3>
-  {{ fields(view.scheduler) }}
+  {{ fields(view.scheduler, "scheduler") }}
   <h3>Network and database</h3>
-  {{ fields(view.network) }}
+  {{ fields(view.network, "network") }}
 </details>
 {% endblock %}

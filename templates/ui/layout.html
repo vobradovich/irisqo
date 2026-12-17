@@ -17,6 +17,7 @@
   <script src="/ui/assets/ui.js" defer></script>
 </head>
 <body>
+  <a href="#content" class="sr-only skip-link">Skip to content</a>
   <header>
     <nav aria-label="Main">
       <ul class="head-brand">
@@ -69,7 +70,7 @@
       </ul>
     </nav>
   </header>
-  <main>
+  <main id="content" tabindex="-1">
     {% block content %}{% endblock %}
   </main>
   <dialog id="confirm" class="confirm" aria-labelledby="confirm-text">

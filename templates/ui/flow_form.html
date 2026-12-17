@@ -14,25 +14,25 @@
   <div class="alert error" role="alert">The flow was not saved: check the fields below.</div>
   {% endif %}
   <fieldset class="card">
-    <label for="flow_key">Name
+    <label for="flow_key"><span id="flow_key-label">Name</span>
       {% if form.is_edit() %}
-      <input id="flow_key" name="flow_key" class="mono" value="{{ form.flow_key }}" disabled>
+      <input id="flow_key" name="flow_key" class="mono" value="{{ form.flow_key }}" aria-labelledby="flow_key-label" aria-describedby="flow_key-note" disabled>
       {% else %}
-      <input id="flow_key" name="flow_key" class="mono" required maxlength="128" placeholder="emails" value="{{ form.flow_key }}"{% if form.error("flow_key").is_some() %} aria-invalid="true" aria-describedby="flow_key-error"{% endif %}>
+      <input id="flow_key" name="flow_key" autocapitalize="none" autocorrect="off" spellcheck="false" class="mono" required maxlength="128" placeholder="emails" value="{{ form.flow_key }}" aria-labelledby="flow_key-label" aria-describedby="flow_key-note"{% if form.error("flow_key").is_some() %} aria-invalid="true"{% endif %}>
       {% endif %}
-      {% if let Some(e) = form.error("flow_key") %}<small id="flow_key-error" class="error">Name {{ e }}</small>{% else %}<small class="hint">a-z, 0-9, . _ : - and the first a letter or a digit.</small>{% endif %}
+      {% if let Some(e) = form.error("flow_key") %}<small id="flow_key-note" class="error">Name {{ e }}</small>{% else %}<small id="flow_key-note" class="hint">a-z, 0-9, . _ : - and the first a letter or a digit.</small>{% endif %}
     </label>
-    <label for="concurrency">Jobs at once
-      <input id="concurrency" name="concurrency" type="number" min="1" max="100000" value="{{ form.concurrency }}"{% if form.error("concurrency").is_some() %} aria-invalid="true" aria-describedby="concurrency-error"{% endif %}>
+    <label for="concurrency"><span id="concurrency-label">Jobs at once</span>
+      <input id="concurrency" name="concurrency" type="number" min="1" max="100000" value="{{ form.concurrency }}" aria-labelledby="concurrency-label"{% if form.error("concurrency").is_some() %} aria-invalid="true" aria-describedby="concurrency-error"{% endif %}>
       {% if let Some(e) = form.error("concurrency") %}<small id="concurrency-error" class="error">Jobs at once {{ e }}</small>{% endif %}
     </label>
     <div class="row">
-      <label for="rate">Start at most
-        <input id="rate" name="rate" type="number" min="1" max="1000000" placeholder="no limit" value="{{ form.rate }}"{% if form.error("rate").is_some() %} aria-invalid="true" aria-describedby="rate-error"{% endif %}>
+      <label for="rate"><span id="rate-label">Start at most</span>
+        <input id="rate" name="rate" type="number" min="1" max="1000000" placeholder="no limit" value="{{ form.rate }}" aria-labelledby="rate-label"{% if form.error("rate").is_some() %} aria-invalid="true" aria-describedby="rate-error"{% endif %}>
         {% if let Some(e) = form.error("rate") %}<small id="rate-error" class="error">Rate {{ e }}</small>{% endif %}
       </label>
-      <label for="rate_period">jobs per (seconds)
-        <input id="rate_period" name="rate_period" type="number" min="1" max="31536000" value="{{ form.rate_period }}"{% if form.error("rate_period").is_some() %} aria-invalid="true" aria-describedby="rate_period-error"{% endif %}>
+      <label for="rate_period"><span id="rate_period-label">jobs per (seconds)</span>
+        <input id="rate_period" name="rate_period" type="number" min="1" max="31536000" value="{{ form.rate_period }}" aria-labelledby="rate_period-label"{% if form.error("rate_period").is_some() %} aria-invalid="true" aria-describedby="rate_period-error"{% endif %}>
         {% if let Some(e) = form.error("rate_period") %}<small id="rate_period-error" class="error">Period {{ e }}</small>{% endif %}
       </label>
     </div>

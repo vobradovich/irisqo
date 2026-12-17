@@ -247,7 +247,7 @@ async fn a_schedule_form_with_no_run_left_shows_the_error_of_until(
         html.contains("the schedule has no run before it ends"),
         "{html}"
     );
-    assert!(html.contains("aria-describedby=\"until-error\""), "{html}");
+    assert!(html.contains("aria-describedby=\"until-note\""), "{html}");
     Ok(())
 }
 
@@ -268,7 +268,7 @@ async fn form_errors_are_shown_by_field(pool: PgPool) -> anyhow::Result<()> {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(!headers.contains_key("hx-trigger"));
     assert!(html.contains("needs 5 or 6 fields, got 4"), "{html}");
-    assert!(html.contains("aria-describedby=\"cron-error\""));
+    assert!(html.contains("aria-describedby=\"cron-note\""));
     assert!(
         html.contains("value=\"*/15 * * *\""),
         "the value is kept as typed"
