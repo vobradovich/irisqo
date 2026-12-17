@@ -52,8 +52,8 @@ SELECT version, description, installed_on, success FROM irisqo._sqlx_migrations 
 
 ## Versions and rollback
 
-The migrations only go forward: a new version adds migrations and never changes old ones (`0001_init.sql`
-is fixed since 0.4.0: a database migrated by it fails the checksum of an edited one).
+The migrations only go forward: a new version adds migrations and never changes old ones (a migration
+of a release is fixed: a database migrated by it fails the checksum of an edited one).
 
 An older version on a newer database skips the migrations it does not know and starts, so an old pod
 restarted during a rollout, or a rollback to the previous image, works. It runs if the newer migrations
@@ -72,10 +72,10 @@ repeated.
 | Migration | Release | What it does | An older binary on it |
 |---|---|---|---|
 | `0001_init` | 0.4.0 | the schema: the state tables, `jobs`, `history`, `schedules`, `flows`, `instances`, the functions | — |
-| `0002_jobs_scheduled_at` | next | adds `jobs.scheduled_at` (`Irisqo-Scheduled-At`); metadata only. The run each schedule has waiting is delivered without the header, the runs after it with | works; its schedule runs are delivered without the header |
-| `0003_schedule_declaration` | next | adds the declaration to `schedules` (`start_at`, `delay`, `meta`, `headers`, `body`) and moves the state of the runs to `schedule_runs` (`next_id`, `next_at`, `last_id`, `paused`; the old columns stay unused); fills them from the `next_id` job, deletes the schedules whose job is gone, finishes the ones whose `until` has passed or whose last run is done; builds `ix_jobs_schedule_runs` on `jobs` in place of `ix_jobs_schedule_id`; see [Upgrading to the schedule declaration](#upgrading-to-the-schedule-declaration) | not compatible: see below |
-| `0004_history_retried` | next | builds `ix_history_retried` on `history` (the retries and releases of the Stats page): a write lock on `history` while it reads the table once, about 1 s per 10 million rows, and the queue waits. On a big `history`, build it first by hand, `CREATE INDEX CONCURRENTLY ix_history_retried ON history (at) WHERE kind IN ('retried', 'released');` (outside a transaction; the writes go on), and the migration skips it (`IF NOT EXISTS`). An interrupted `CONCURRENTLY` leaves an invalid index that `IF NOT EXISTS` would skip too: `DROP INDEX ix_history_retried;` and build it again | works |
-| `0005_stats` | next | adds `processed.started_at` (metadata only) and the tables of the statistics, `stats` and `stats_top` ([sql.md](sql.md#stats)). The statistics start at the upgrade: for its first 24 hours the 24 h counters of the Jobs page and the Stats page count only the jobs since then | works; the jobs it finishes have no duration, and it closes no bucket |
+| `0002_jobs_scheduled_at` | 0.5.0 | adds `jobs.scheduled_at` (`Irisqo-Scheduled-At`); metadata only. The run each schedule has waiting is delivered without the header, the runs after it with | works; its schedule runs are delivered without the header |
+| `0003_schedule_declaration` | 0.5.0 | adds the declaration to `schedules` (`start_at`, `delay`, `meta`, `headers`, `body`) and moves the state of the runs to `schedule_runs` (`next_id`, `next_at`, `last_id`, `paused`; the old columns stay unused); fills them from the `next_id` job, deletes the schedules whose job is gone, finishes the ones whose `until` has passed or whose last run is done; builds `ix_jobs_schedule_runs` on `jobs` in place of `ix_jobs_schedule_id`; see [Upgrading to the schedule declaration](#upgrading-to-the-schedule-declaration) | not compatible: see below |
+| `0004_history_retried` | 0.5.0 | builds `ix_history_retried` on `history` (the retries and releases of the Stats page): a write lock on `history` while it reads the table once, about 1 s per 10 million rows, and the queue waits. On a big `history`, build it first by hand, `CREATE INDEX CONCURRENTLY ix_history_retried ON history (at) WHERE kind IN ('retried', 'released');` (outside a transaction; the writes go on), and the migration skips it (`IF NOT EXISTS`). An interrupted `CONCURRENTLY` leaves an invalid index that `IF NOT EXISTS` would skip too: `DROP INDEX ix_history_retried;` and build it again | works |
+| `0005_stats` | 0.5.0 | adds `processed.started_at` (metadata only) and the tables of the statistics, `stats` and `stats_top` ([sql.md](sql.md#stats)). The statistics start at the upgrade: for its first 24 hours the 24 h counters of the Jobs page and the Stats page count only the jobs since then | works; the jobs it finishes have no duration, and it closes no bucket |
 
 ## Upgrading to the schedule declaration
 
