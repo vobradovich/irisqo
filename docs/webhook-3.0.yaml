@@ -7,7 +7,7 @@ info:
     url: https://irisqo.dev
   license:
     name: MIT
-  version: 0.4.0
+  version: 0.5.0
 paths:
   /irisqo-webhook:
     post:
