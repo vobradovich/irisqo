@@ -7,17 +7,21 @@ pub mod schedulerservice;
 pub mod workerservice;
 
 use crate::models::{AppState, Error, Role};
-use std::{sync::Arc, time::Instant};
+use std::{
+    num::NonZeroU16,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tracing::error;
 
-/// Repeats a batch statement while it fills whole batches of `limit` rows, until `deadline` if any
+/// Repeats a batch statement while it fills whole batches of `limit` rows and `budget` is not spent
 /// (the first batch always runs); stops on shutdown or on the first error (logged as `what`).
 /// Returns the total of affected rows.
 async fn drain_batches<F, Fut>(
     app_state: &AppState,
     what: &str,
-    limit: i32,
-    deadline: Option<Instant>,
+    limit: NonZeroU16,
+    budget: Duration,
     mut batch: F,
 ) -> u64
 where
@@ -25,6 +29,7 @@ where
     Fut: Future<Output = Result<u64, Error>>,
 {
     let instance_id = &app_state.instance_id;
+    let deadline = Instant::now() + budget;
     let mut total = 0;
     loop {
         if app_state.shutdown_token.is_cancelled() {
@@ -37,9 +42,7 @@ where
             break;
         };
         total += affected;
-        if affected < u64::from(limit.unsigned_abs())
-            || deadline.is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        if affected < u64::from(limit.get()) || Instant::now() >= deadline {
             break;
         }
     }

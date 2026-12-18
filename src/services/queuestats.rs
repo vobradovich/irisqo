@@ -1,14 +1,18 @@
-use std::time::Duration;
+use std::{num::NonZeroU16, time::Duration};
 
 use opentelemetry::KeyValue;
 use tokio::{select, time};
 use tracing::{debug, error, info};
 
-use crate::{db, models::AppState, otel::metrics::metrics};
+use crate::{db, models::AppState, otel::metrics::metrics, services::drain_batches};
 
-/// `count(*)` over the queue tables: often enough for a dashboard, rare enough for the db. A
-/// bucket of the statistics a tick: soon after its margin, a catch-up 4 times faster than time.
+/// `count(*)` over the queue tables: often enough for a dashboard, rare enough for the db; a
+/// bucket of the statistics is closed soon after its margin.
 const STATS_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How long a tick goes on starting buckets: a catch-up after a pause leaves the database idle
+/// most of the time. The first always runs, however slow.
+const CLOSE_BUDGET: Duration = Duration::from_secs(1);
 
 /// Records `irisqo.queue.depth` and `irisqo.queue.lag`, and closes the buckets of the statistics
 /// (`stats`, `stats_top`), until shutdown: one connection for both, one after the other.
@@ -24,7 +28,7 @@ pub async fn run(app_state: &AppState) {
             _ = interval.tick() => {},
         );
         record(app_state).await;
-        close_bucket(app_state).await;
+        close_buckets(app_state, CLOSE_BUDGET).await;
     }
     info!({ instance_id }, "stop");
 }
@@ -56,16 +60,19 @@ pub async fn record(app_state: &AppState) {
     metrics.queue_lag.record(stats.lag, &[]);
 }
 
-/// Closes the next bucket of the statistics, if one is due and no other instance does it.
-pub async fn close_bucket(app_state: &AppState) {
+/// Closes the buckets of the statistics that are due, one after the other, each in its own
+/// transaction, until none is left, another instance closes them, or `budget` is spent.
+pub async fn close_buckets(app_state: &AppState, budget: Duration) {
     let instance_id = &app_state.instance_id;
-    let closed = app_state
-        .service_pool
-        .run(async |conn| db::stats::close_bucket(conn).await)
-        .await;
-    match closed {
-        Ok(None) => {}
-        Ok(Some(bucket)) => debug!({ instance_id, %bucket }, "stats bucket closed"),
-        Err(err) => error!({ instance_id }, "stats error {:?}", err),
+    let total = drain_batches(app_state, "stats", NonZeroU16::MIN, budget, || async move {
+        app_state
+            .service_pool
+            .run(async |conn| db::stats::close_bucket(conn).await)
+            .await
+            .map(u64::from)
+    })
+    .await;
+    if total > 0 {
+        debug!({ instance_id, total }, "closed stats buckets");
     }
 }

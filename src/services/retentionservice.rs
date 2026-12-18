@@ -1,7 +1,4 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{num::NonZeroU16, sync::Arc, time::Duration};
 
 use tokio::{select, time};
 use tracing::{debug, error, info};
@@ -16,7 +13,7 @@ use crate::{
 };
 
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60);
-const PURGE_BATCH: i32 = 1000;
+const PURGE_BATCH: NonZeroU16 = NonZeroU16::new(1000).unwrap();
 /// Per class and run: a backlog is caught up over the next runs and does not hold back the others.
 const CLASS_BUDGET: Duration = Duration::from_secs(10);
 
@@ -64,6 +61,7 @@ impl RetentionService {
         let instance_id = &state.instance_id;
         let pool = &state.service_pool;
         let retention = &state.options.retention;
+        let batch = i32::from(PURGE_BATCH.get());
         let mut counts = Vec::new();
         for (end, period) in [
             (CallbackType::Completed, retention.jobs),
@@ -71,13 +69,13 @@ impl RetentionService {
             (CallbackType::Failed, retention.failed),
         ] {
             if let Some(period) = period {
-                let deadline = Some(Instant::now() + CLASS_BUDGET);
-                let count = drain_batches(state, "purge_processed", PURGE_BATCH, deadline, || {
-                    pool.run(async move |conn| {
-                        db::retention::purge_processed(conn, end, period, PURGE_BATCH).await
+                let count =
+                    drain_batches(state, "purge_processed", PURGE_BATCH, CLASS_BUDGET, || {
+                        pool.run(async move |conn| {
+                            db::retention::purge_processed(conn, end, period, batch).await
+                        })
                     })
-                })
-                .await;
+                    .await;
                 counts.push((end.status(), count));
             }
         }
