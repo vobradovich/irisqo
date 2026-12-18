@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    iter,
 };
 
 use axum::http::StatusCode;
@@ -109,6 +110,14 @@ fn describe(errors: &[ParamError]) -> String {
         .join("; ")
 }
 
+/// `err` and its causes: hyper itself says `client error (Connect)`, a cause says why.
+fn with_causes(err: &(dyn core::error::Error + 'static)) -> String {
+    iter::successors(Some(err), |&err| err.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
 // region:    Error
 #[derive(thiserror::Error, Debug)]
 #[allow(clippy::enum_variant_names)]
@@ -143,10 +152,10 @@ pub enum Error {
     #[error(transparent)]
     HttpError(#[from] axum::http::Error),
 
-    #[error(transparent)]
+    #[error("{}", with_causes(.0))]
     HyperError(#[from] hyper::Error),
 
-    #[error(transparent)]
+    #[error("{}", with_causes(.0))]
     HyperClientError(#[from] hyper_util::client::legacy::Error),
 
     /// The request parameters are wrong: every one of them, for a 400.

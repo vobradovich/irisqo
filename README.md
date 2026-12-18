@@ -441,7 +441,8 @@ has `service.name`, `deployment.environment.name` and `service.instance.id`, the
 
 `docker-compose.dev.yml` runs Postgres and [OpenObserve](https://github.com/openobserve/openobserve)
 (OSS, one container for traces, metrics and logs); the exports for it are in the file.
-OTLP is plain HTTP: a local collector/agent or OpenObserve.
+OTLP goes over `http://` or `https://`; the certificate is checked against the system store (on Linux also
+`SSL_CERT_FILE` and `SSL_CERT_DIR`), `--ca-file` is for targets only. A `native-tls` build has plain HTTP only.
 
 #### Traces
 Jobs continue the trace of the request that created them (W3C `traceparent`/`tracestate`):

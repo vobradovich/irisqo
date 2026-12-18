@@ -19,7 +19,7 @@ use crate::models::Environment;
 
 /// Logs of these crates are never exported as OTel logs: the exporter itself uses them,
 /// exporting them would feed back into the exporter.
-const LOG_EXPORT_DENY: &str = "hyper=off,h2=off,reqwest=off,tonic=off,opentelemetry=off";
+const LOG_EXPORT_DENY: &str = "hyper=off,h2=off,reqwest=off,rustls=off,tonic=off,opentelemetry=off";
 
 /// Traces, metrics and logs; [`Telemetry::shutdown`] flushes them.
 #[derive(Debug)]
@@ -178,9 +178,10 @@ impl Telemetry {
         opentelemetry::global::set_tracer_provider(telemetry.tracer_provider.clone());
         opentelemetry::global::set_meter_provider(telemetry.meter_provider.clone());
 
+        // the errors of every crate: a failed export is logged by the crates of the exporter.
         // RUST_LOG filters the logs only; the exported spans are the `otel::tracing` ones
         let rust_log = std::env::var("RUST_LOG")
-            .unwrap_or_else(|_| "irisqo=debug,tower_http=debug,sqlx=info".into());
+            .unwrap_or_else(|_| "error,irisqo=debug,tower_http=debug,sqlx=info".into());
         let log_filter = EnvFilter::new(&rust_log);
         let span_filter = Targets::new().with_target(TRACING_TARGET, Level::INFO);
         let log_export_filter = EnvFilter::new(format!("{rust_log},{LOG_EXPORT_DENY}"));
