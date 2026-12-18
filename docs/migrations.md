@@ -38,8 +38,7 @@ IRISQO_DB_URL=postgres://user:pass@pooler/db irisqo --db-schema irisqo --no-migr
    database, so installations that share one wait for each other too.
 2. `CREATE SCHEMA IF NOT EXISTS`, unless `--no-create-schema`.
 3. Creates `_sqlx_migrations` when missing.
-4. Fails if a recorded migration differs from the binary's (`… was previously applied but has been
-   modified`). One the binary does not have is skipped: a newer version applied it ([Versions and
+4. Fails if a recorded migration differs from the binary's (`VersionMismatch` with its number). One the binary does not have is skipped: a newer version applied it ([Versions and
    rollback](#versions-and-rollback)).
 5. Applies each new migration in its own transaction; one that fails rolls back and stops the run.
 6. Releases the lock.
@@ -109,6 +108,29 @@ changed one keeps the pause, and a cancelled or deleted current run is continued
 **Limitation**: a run retried by hand on a pause, which finished before the upgrade, did not move `next_at`. A `resume`
 after the upgrade, before that time, runs that slot once more. It needs a pause, a manual retry, the upgrade and an
 early `resume`, so it is rare; SQL cannot restore the time (a cron rule is evaluated in Rust).
+
+## Databases migrated on Windows
+
+The Windows binaries of 0.4.0 and 0.5.0 have CRLF in the migrations, so their checksums differ: any other binary refuses
+the database (`VersionMismatch(1)`). The schema is the same. Stop the old instances, correct the checksums (with your
+`--db-schema` for `irisqo`) and start the new version:
+
+```sql
+UPDATE irisqo._sqlx_migrations m SET checksum = decode(v.lf, 'hex')
+FROM (VALUES
+  (1, '7c07340df9a9ab9d725b38ab5ee2d7df8bdc8e5fccb89ece7d1fa50b67fcc2ae29639a4cb284c47c8c599aed693b3d75',
+      '3062495d9c3f89207dfd0d3b8b29b56490f47f57bed90d3cdc22896f4c5a67881470dc19dc6baa279f4229ad06115354'),
+  (2, 'b215f5f6390af5cb5fd7fb9ef2faafda4e13226713290551c641de6f1f0a91d03578b4b9cf40b79297eb7225d41762df',
+      '2945dd1d6dda9688f65b5dc1d92e3800b5688b9cfb5163ba414605e92ef90af49c927f788e32d04ea1289cc468d9d89a'),
+  (3, '972524e0f48535fa380573e4cd15620808004993b999111cda2fe867bda71e37d1d08b97c6081a3e30fb0cf664147b8e',
+      '476695b46cfab05973567e79a2b458bcb5991008d97e8200842513d0fdcbaa5ef87dfc2b2719ed9ee43d01a50bf1ed17'),
+  (4, 'de0417ddb1e7924b292f804db29972c9925f03e9a7bb535117be0ae851fe2882210b79aa7fb725456e52c170df3d172b',
+      '76291f8b5c0ff9d69a568c3840039b3f6e4d3df7bbd24e45abc61bac0a240c78984af742434d22808fab2ea2625a06ac'),
+  (5, '8f58f8174159fdd0583c3fe18dcc32645baa29a5ed77cb42df3367b16a79e64427c9e64b1aa16bea23e2a059437460cb',
+      'c1ec88022384dc33606701040aabf85c013e507d820585d3a04899cceb8ae9eebeb6e99a0acba138668e14a7ae05e092')
+) AS v (version, crlf, lf)
+WHERE m.version = v.version AND m.checksum = decode(v.crlf, 'hex');
+```
 
 ## Privileges
 
@@ -258,7 +280,8 @@ declared as `development`. It never drops `public` and is refused with `--no-cre
 |---|---|---|
 | The start or `migrations run` hangs | another run holds the lock, or a lock stays behind in a `transaction` pool | wait, or [release it](#not-through-a-transaction-pool) |
 | `permission denied for database` | the role may not create schemas | [`--no-create-schema`](#privileges) |
-| `… has been modified` | migrated by a build with another version of that migration | development: `--recreate`; otherwise the binary of the same release |
+| `VersionMismatch(…)` | migrated by a build with another version of that migration | development: `--recreate`; otherwise the binary of the same release |
+| `VersionMismatch(1)`, and a Windows binary of 0.4.0 or 0.5.0 migrated the database | its migrations have CRLF line ends | [correct the checksums](#databases-migrated-on-windows) |
 | `relation "jobs" does not exist` | a pooler dropped `options` | [Connection poolers](#connection-poolers) |
 | `prepared statement "sqlx_s_1" already exists` (or `does not exist`) | a `transaction` pool without named prepared statements | turn them on, [Connection poolers](#connection-poolers) |
 | `duplicate key value violates unique constraint` when several instances start | migrations through a pooler that drops the lock (Odyssey, Supavisor) | restart them; run the migrations as a deploy step |
