@@ -15,7 +15,8 @@ letter or `_`, not `pg_*`. Several installations can share a database, each in i
 
 **As a deploy step**, when several instances start together, when the servers connect through a
 `transaction` pooler (see [Connection poolers](#connection-poolers)), or when their role may not change
-the schema. In Kubernetes: a Job or a Helm `pre-install,pre-upgrade` hook with the new image.
+the schema. In Kubernetes: a Job or a Helm `pre-install,pre-upgrade` hook with the new image,
+as [the chart](deploy.md#the-chart) does.
 
 ```bash
 IRISQO_DB_URL=postgres://user:pass@host/db irisqo migrations run --db-schema irisqo
