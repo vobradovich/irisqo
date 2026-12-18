@@ -112,9 +112,9 @@ const CLOSE_SQL: &str = concat!(
 );
 
 /// Closes the next bucket of `stats` and `stats_top` if it ended more than [`MARGIN`] ago: one a
-/// tick, so a catch-up after a pause costs a tick what a bucket costs. One instance at a time, the
-/// others skip. Returns the bucket closed.
-pub async fn close_bucket(conn: &mut PgConnection) -> Result<Option<DateTime<Utc>>, Error> {
+/// call, so a catch-up after a pause is many short transactions. One instance at a time, the
+/// others skip. Returns whether it closed one.
+pub async fn close_bucket(conn: &mut PgConnection) -> Result<bool, Error> {
     const SQL_NEXT: &str = concat!(
         "SELECT f FROM (SELECT ",
         closed_end!(),
@@ -130,7 +130,7 @@ pub async fn close_bucket(conn: &mut PgConnection) -> Result<Option<DateTime<Utc
     .fetch_one(&mut *tx)
     .await?;
     if !locked {
-        return Ok(None);
+        return Ok(false);
     }
     let bucket: Option<DateTime<Utc>> = sqlx::query_scalar(SQL_NEXT)
         .bind(BUCKET)
@@ -138,7 +138,7 @@ pub async fn close_bucket(conn: &mut PgConnection) -> Result<Option<DateTime<Utc
         .fetch_optional(&mut *tx)
         .await?;
     let Some(bucket) = bucket else {
-        return Ok(None);
+        return Ok(false);
     };
     sqlx::query(CLOSE_SQL)
         .bind(bucket)
@@ -152,7 +152,7 @@ pub async fn close_bucket(conn: &mut PgConnection) -> Result<Option<DateTime<Utc
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(Some(bucket))
+    Ok(true)
 }
 
 /// The closed buckets of the whole queue summed by a slot of a chart.

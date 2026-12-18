@@ -1,7 +1,9 @@
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 use hyper::{Method, StatusCode};
-use irisqo::db;
-use sqlx::{PgConnection, PgPool};
+use irisqo::{db, services::queuestats::close_buckets};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 
 use crate::common;
 
@@ -18,16 +20,25 @@ async fn minutes_due(conn: &mut PgConnection, from: i32) -> i64 {
     .expect("minutes due")
 }
 
-/// Closes the buckets due now, a tick each, as the service does; returns how many. On the
+/// A closed bucket without jobs, `span` long, that starts `ago` before the current minute.
+async fn insert_empty_bucket(db: impl PgExecutor<'_>, ago: &str, span: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO stats (bucket, span, completed, failed, cancelled, retried, released, dur_sum, dur_count, dur_max)
+        VALUES (date_trunc('minute', now()) - $1::interval, $2::interval, 0, 0, 0, 0, 0, 0, 0, 0)",
+    )
+    .bind(ago)
+    .bind(span)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Closes the buckets due now, a call each, as the service does; returns how many. On the
 /// connection of the test's transaction: `now()` is the same in every statement of it, and no
 /// minute ends between two of them.
 async fn close(conn: &mut PgConnection) -> i64 {
     let mut closed: i64 = 0;
-    while db::stats::close_bucket(conn)
-        .await
-        .expect("close")
-        .is_some()
-    {
+    while db::stats::close_bucket(conn).await.expect("close") {
         closed += 1;
     }
     closed
@@ -47,12 +58,7 @@ async fn closing_buckets_counts_each_finished_job_once(pool: PgPool) -> anyhow::
 
     let mut tx = pool.begin().await?;
     // the last closed bucket is 6 min ago: the next ones are closed up to the last one due
-    sqlx::query(
-        "INSERT INTO stats (bucket, span, completed, failed, cancelled, retried, released, dur_sum, dur_count, dur_max)
-        VALUES (date_trunc('minute', now()) - interval '6 minutes', '1 minute', 0, 0, 0, 0, 0, 0, 0, 0)",
-    )
-    .execute(&mut *tx)
-    .await?;
+    insert_empty_bucket(&mut *tx, "6 minutes", "1 minute").await?;
     // all four in the first bucket to close: completed 2 s, completed 20 s, failed 1 s, cancelled
     sqlx::query(
         "UPDATE processed AS p
@@ -150,15 +156,36 @@ async fn first_close_takes_the_last_bucket_due_and_goes_on_from_it(
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
+async fn close_buckets_catches_up_after_a_pause(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    insert_empty_bucket(&pool, "1 hour", "1 minute").await?;
+    close_buckets(&state, Duration::from_secs(60)).await;
+    // 40 s, not the margin of 30: a minute may come due after the call
+    let left = common::count(
+        &pool,
+        "SELECT count(*) FROM (SELECT max(bucket + span) AS f FROM stats) AS n
+        WHERE f + interval '1 minute' <= now() - interval '40 seconds'",
+    )
+    .await;
+    assert_eq!(left, 0, "no bucket due is left");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn close_buckets_closes_one_when_budget_is_spent(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    insert_empty_bucket(&pool, "1 hour", "1 minute").await?;
+    close_buckets(&state, Duration::ZERO).await;
+    let closed = common::count(&pool, "SELECT count(*) - 1 FROM stats").await;
+    assert_eq!(closed, 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
 async fn closing_goes_on_from_the_end_of_a_longer_row(pool: PgPool) -> anyhow::Result<()> {
     let mut tx = pool.begin().await?;
     // an hour merged into one row ends an hour ago
-    sqlx::query(
-        "INSERT INTO stats (bucket, span, completed, failed, cancelled, retried, released, dur_sum, dur_count, dur_max)
-        VALUES (date_trunc('minute', now()) - interval '2 hours', '1 hour', 0, 0, 0, 0, 0, 0, 0, 0)",
-    )
-    .execute(&mut *tx)
-    .await?;
+    insert_empty_bucket(&mut *tx, "2 hours", "1 hour").await?;
     assert_eq!(
         close(&mut tx).await,
         minutes_due(&mut tx, 60).await,

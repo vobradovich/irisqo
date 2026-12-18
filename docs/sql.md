@@ -381,6 +381,7 @@ CREATE INDEX ix_history_retried ON history (at) WHERE kind IN ('retried', 'relea
 
 `db::stats::close_bucket`, every 15 s on an instance with the role `scheduler`, under `pg_try_advisory_xact_lock`:
 closes the bucket after `bucket + span` of the last one (none: the last one due) and deletes what is past its period.
+A tick repeats it while buckets are due, starting none after 1 s; each is its own transaction.
 
 `db::stats::TailCache`: the minutes after the last closed bucket (5 at most), counted on request from `processed` and
 `history`, at most once a second per instance, with a 5 s `statement_timeout`.
