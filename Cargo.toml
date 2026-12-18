@@ -32,9 +32,9 @@ tower-http = { version = "0.7", features = ["trace"] }
 hyper = { version = "1.12", features = ["full"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy"] }
 hyper-tls = { version = "0.6", optional = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"], optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "ring", "native-tokio"], optional = true }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "aws-lc-rs", "native-tokio"], optional = true }
 http = "1"
 http-body-util = { version = "0.1" }
 url = { version = "2.5" }
@@ -46,7 +46,7 @@ subtle = "2.6"
 # Configuration & Observability
 dotenvy = "0.15"
 opentelemetry = { version = "0.33", features = ["trace", "metrics", "logs"] }
-# OTLP over HTTP/protobuf (plain HTTP: a local collector/agent); the batch processor runs
+# OTLP over HTTP/protobuf (https with the feature `rustls`); the batch processor runs
 # on its own thread, hence the blocking client
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "reqwest-blocking-client"] }
 opentelemetry_sdk = "0.33"
@@ -77,8 +77,8 @@ utoipa = { version = "6", features = ["chrono"] }
 # Both on by default; `default-features = false` keeps the platform TLS library (native-tls) and
 # the system time zone database, as before. Pick one TLS backend: `rustls` or `native-tls`.
 default = ["rustls", "tzdb-bundled"]
-# TLS in pure Rust (rustls + ring, roots of the system) for Postgres and for HTTP targets
-rustls = ["dep:hyper-rustls", "dep:rustls", "dep:rustls-native-certs", "sqlx/tls-rustls-ring-native-roots"]
+# TLS of rustls (crypto: aws-lc-rs, built with a C compiler; roots of the system) for Postgres, HTTP targets and OTLP
+rustls = ["dep:hyper-rustls", "dep:rustls", "dep:rustls-native-certs", "sqlx/tls-rustls-aws-lc-rs-native-roots", "opentelemetry-otlp/reqwest-rustls"]
 # TLS of the platform (OpenSSL, Security.framework, SChannel)
 native-tls = ["dep:hyper-tls", "sqlx/tls-native-tls"]
 # The time zone database is built into the binary (for scratch images without /usr/share/zoneinfo)
@@ -92,7 +92,7 @@ anyhow = "1"
 utoipa = { version = "6", features = ["chrono", "yaml"] }
 # docs/openapi-3.0.yaml is written by a test, as utoipa writes YAML
 yaml_serde = "0.10"
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 
 [[test]]

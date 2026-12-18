@@ -36,6 +36,9 @@ fn https_connector(
         // the system store (rustls-native-certs honours SSL_CERT_FILE / SSL_CERT_DIR) and --ca-file
         let mut roots = rustls::RootCertStore::empty();
         let native = rustls_native_certs::load_native_certs();
+        for err in &native.errors {
+            tracing::warn!("system CA certificates: {err}");
+        }
         roots.add_parsable_certificates(native.certs);
         if let Some(path) = ca_file {
             std::fs::read(path)
@@ -45,15 +48,15 @@ fn https_connector(
         }
         assert!(
             !roots.is_empty(),
-            "no trusted CA certificates: set SSL_CERT_FILE or --ca-file"
+            "no trusted CA certificates: set SSL_CERT_FILE or --ca-file; the system store: {:?}",
+            native.errors
         );
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("tls versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .expect("tls versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(config)
             .https_or_http()
@@ -103,6 +106,39 @@ mod tests {
             Err("1 of 2 certificates usable".into())
         );
         assert_eq!(usable(""), Err("0 of 0 certificates usable".into()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_tls_handshake_says_why() {
+        let cert = rcgen::generate_simple_self_signed(["localhost".to_owned()]).expect("cert");
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("tls versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key.into())
+            .expect("server config");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().expect("accept");
+            let mut tls = rustls::ServerConnection::new(Arc::new(config)).expect("server");
+            tls.complete_io(&mut tcp).is_err()
+        });
+
+        let policy = Arc::new(TargetPolicy::allow_all());
+        let mut http = HttpConnector::new_with_resolver(GuardedResolver::new(policy));
+        http.enforce_http(false);
+        let client: Client<_, Full<Bytes>> =
+            Client::builder(TokioExecutor::new()).build(https_connector(http, None));
+        let url = format!("https://127.0.0.1:{port}/").parse().expect("url");
+        let err = client.get(url).await.expect_err("an unknown issuer");
+        assert_eq!(
+            crate::models::Error::from(err).to_string(),
+            "client error (Connect): invalid peer certificate: UnknownIssuer"
+        );
+        assert!(server.join().expect("server thread"));
     }
 }
 
