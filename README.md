@@ -402,7 +402,7 @@ By default one instance runs all roles. Use `--roles` or `IRISQO_ROLES` to scale
 
 Every process, whatever its roles, serves `/live`, `/ready` and optionally [`/metrics`](#metrics) on `--port` and registers
 itself (the Instances page shows the roles it really runs). `/ready` is 503 while the database is
-read-only, unmigrated or silent for 2 s.
+read-only, unmigrated or silent for 2 s. An instance that starts while the database is down waits for it.
 
 ```bash
 irisqo                                   # all in one (the default)
@@ -498,7 +498,7 @@ Background database calls have a 10-second deadline including connection acquisi
 A timeout closes the connection and the service treats the answer as lost.
 
 On `SIGINT` or `SIGTERM`, the instance stops claiming jobs. It waits up to `--shutdown-timeout`
-for running jobs, writes results and releases unfinished jobs for another attempt.
+for running jobs and open HTTP requests, writes results and releases unfinished jobs for another attempt.
 
 ## Development
 

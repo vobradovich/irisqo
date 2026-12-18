@@ -5,6 +5,10 @@ use http_body_util::Full;
 use hyper::{Method, StatusCode};
 use irisqo::{db, models::SigningKeys, services::workerservice::WorkerService};
 use sqlx::PgPool;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
 
 use crate::common;
 
@@ -404,5 +408,36 @@ async fn shutdown_timeout_abandons_running_jobs(pool: PgPool) -> anyhow::Result<
     .fetch_one(&pool)
     .await?;
     assert_eq!((attempt, locked), (0, false));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn shutdown_timeout_abandons_an_unfinished_request(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state_with(pool, &["--shutdown-timeout", "1"]);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut client = TcpStream::connect(listener.local_addr()?).await?;
+    let server = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move { irisqo::serve(&state, listener).await }
+    });
+    // 100 Continue: the handler reads the body, of which only one byte comes
+    client
+        .write_all(
+            b"POST /api/v1/jobs HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+              Content-Length: 100\r\nExpect: 100-continue\r\n\r\n",
+        )
+        .await?;
+    let mut answer = [0; 12];
+    client.read_exact(&mut answer).await?;
+    assert_eq!(&answer, b"HTTP/1.1 100");
+    client.write_all(b"{").await?;
+
+    state.shutdown_token.cancel();
+    let stopped = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    assert!(
+        stopped.elapsed() >= Duration::from_secs(1),
+        "an open request gets the shutdown timeout"
+    );
     Ok(())
 }
