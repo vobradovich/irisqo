@@ -1,0 +1,39 @@
+{{- if .Values.migrations.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "irisqo.fullname" . }}-migrations
+  labels:
+    {{- include "irisqo.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    # a failed Job stays, with its log, until the next run
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        {{- include "irisqo.labels" . | nindent 8 }}
+        app.kubernetes.io/component: migrations
+    spec:
+      restartPolicy: Never
+      {{- include "irisqo.pod" . | nindent 6 }}
+      containers:
+        - name: migrations
+          {{- include "irisqo.container" . | nindent 10 }}
+          args:
+            - migrations
+            - run
+            {{- if not .Values.migrations.createSchema }}
+            - --no-create-schema
+            {{- end }}
+          env:
+            - name: IRISQO_DB_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.migrations.existingSecret | default (include "irisqo.secret" .) }}
+                  key: IRISQO_DB_URL
+            - name: IRISQO_DB_SCHEMA
+              value: {{ .Values.dbSchema | quote }}
+{{- end }}

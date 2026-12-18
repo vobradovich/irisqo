@@ -64,8 +64,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: docker build -t irisqo .
-      - run: docker run --rm irisqo --help
+      # helm, kind and kubectl are in the image of the runner
+      - run: scripts/chart/render.sh
+      - run: docker build -t irisqo:dev .
+      - run: docker run --rm irisqo:dev --help
+      - run: kind create cluster --wait 90s
+      - run: kind load docker-image irisqo:dev
+      - run: scripts/chart/e2e.sh kind-kind
 
   deny:
     runs-on: ubuntu-latest

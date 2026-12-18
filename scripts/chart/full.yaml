@@ -1,0 +1,26 @@
+# Every value of the chart that renders something more, for render.sh
+existingSecret: irisqo
+imagePullSecrets: [{ name: registry }]
+replicaCount: 3
+roles: worker,scheduler
+shutdownTimeout: 300
+allowTargets: [10.96.0.0/12, 127.0.0.1/32]
+env:
+  - name: OTEL_METRICS_EXPORTER
+    value: prometheus
+migrations:
+  existingSecret: irisqo-direct
+  createSchema: false
+serviceAccountName: irisqo
+podAnnotations: { prometheus.io/scrape: "true" }
+nodeSelector: { kubernetes.io/arch: amd64 }
+tolerations: [{ key: jobs, operator: Exists }]
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 1
+        podAffinityTerm:
+          topologyKey: kubernetes.io/hostname
+          labelSelector: { matchLabels: { app.kubernetes.io/name: irisqo } }
+volumes: [{ name: ca, configMap: { name: postgres-ca } }]
+volumeMounts: [{ name: ca, mountPath: /ca, readOnly: true }]

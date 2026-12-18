@@ -1,0 +1,81 @@
+{{- $shutdown := int .Values.shutdownTimeout }}
+{{- $preStop := 5 }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "irisqo.fullname" . }}
+  labels:
+    {{- include "irisqo.labels" . | nindent 4 }}
+spec:
+  replicas: {{ int .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "irisqo.selector" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        {{- include "irisqo.labels" . | nindent 8 }}
+        app.kubernetes.io/component: server
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- include "irisqo.pod" . | nindent 6 }}
+      # preStop, the shutdown timeout, then the calls to a silent database and the last telemetry
+      terminationGracePeriodSeconds: {{ add $preStop $shutdown 35 }}
+      containers:
+        - name: irisqo
+          {{- include "irisqo.container" . | nindent 10 }}
+          # the flag wins over an IRISQO_PORT: the probes and the Service expect this port
+          args: [--no-migrate, --port, "8102"]
+          envFrom:
+            - secretRef:
+                name: {{ include "irisqo.secret" . }}
+          env:
+            - name: IRISQO_DB_SCHEMA
+              value: {{ .Values.dbSchema | quote }}
+            - name: IRISQO_DB_CONNECTIONS
+              value: {{ int .Values.dbConnections | quote }}
+            - name: IRISQO_SHUTDOWN_TIMEOUT
+              value: {{ $shutdown | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.logFilter | quote }}
+            {{- with .Values.roles }}
+            - name: IRISQO_ROLES
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.allowTargets }}
+            - name: IRISQO_ALLOW_TARGETS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .Values.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8102
+          # the port opens after the start, which waits for a database that is down
+          startupProbe:
+            httpGet:
+              path: /live
+              port: http
+            periodSeconds: 2
+            failureThreshold: 1800
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+            # /ready waits for the database for up to 2 s
+            timeoutSeconds: 3
+          lifecycle:
+            preStop:
+              # the Service stops sending requests before the listener closes
+              sleep:
+                seconds: {{ $preStop }}

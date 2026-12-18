@@ -1,0 +1,57 @@
+image:
+  repository: ghcr.io/vobradovich/irisqo
+  # default: the appVersion of the chart
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Required. A Secret that exists before the install (the migrations run first), with the keys
+# IRISQO_DB_URL, IRISQO_API_TOKEN (without it the API and the UI are open) and IRISQO_SIGNING_KEY.
+existingSecret: ""
+
+replicaCount: 1
+
+# Comma separated: api,ui,worker,scheduler,retention. Default: all of them
+roles: ""
+# Per replica: replicas x dbConnections stays below max_connections of Postgres
+dbConnections: 32
+dbSchema: irisqo
+# Seconds the running jobs get on shutdown; terminationGracePeriodSeconds is counted from it
+shutdownTimeout: 20
+# Private networks the jobs may call, as the CIDR of the cluster's Services: [10.96.0.0/12].
+# Without it a job cannot call a Service of the cluster.
+allowTargets: []
+
+# More variables of irisqo: IRISQO_* and OTEL_*, in the format of a container's env. Not the ones that have
+# a value here.
+env: []
+#  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+#    value: http://otel-collector.observability:4318
+logFilter: error,irisqo=info,sqlx=warn
+
+migrations:
+  # A Job before each install and upgrade. false: another tool runs them
+  enabled: true
+  # Secret with IRISQO_DB_URL of the migrations, when the servers go through a transaction pooler.
+  # Default: existingSecret
+  existingSecret: ""
+  # false: the schema exists, and the role may not create it
+  createSchema: true
+
+service:
+  type: ClusterIP
+  port: 8102
+
+serviceAccountName: ""
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# For the servers and the migrations, e.g. the CA of Postgres
+volumes: []
+volumeMounts: []

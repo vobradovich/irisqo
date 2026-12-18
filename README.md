@@ -120,12 +120,12 @@ Delivery is [at least once](#delivery-guarantees). Jobs can run out of order.
 - Restrict [targets](#targets) and require [authentication](#authentication).
 - Run [roles](#roles) separately, configure [migrations](#migrations) and keep failed jobs longer.
 - Export [telemetry](#telemetry) over OTLP or expose Prometheus metrics.
+- Install in Kubernetes with the [Helm chart](docs/deploy.md#the-chart).
 
 #### Planned
 
 - [ ] Batches (`POST /api/v1/jobs/batch`: an array in one transaction)
 - [ ] Bulk actions (cancel, retry, delete by a filter)
-- [ ] Helm chart
 - [ ] .NET SDK
 
 ### Docs
@@ -135,6 +135,7 @@ Delivery is [at least once](#delivery-guarantees). Jobs can run out of order.
 - [Outbox](docs/outbox.md): ordering, permissions and deployment
 - [Callbacks](docs/callbacks.md): `webhook` and `relay`, signatures, delivery
 - [Flow control v1](docs/flow-control-v1.md): flows, concurrency and rate (beta)
+- [Deploy and runbook](docs/deploy.md): Kubernetes (the chart, a sidecar), upgrades, alerts, what to do when something is wrong
 - [Migrations](docs/migrations.md): runs, privileges, poolers
 - [Problems](docs/problems.md): the errors of the API
 - [.NET example](examples/irisqo-dotnet): EF Core transactions, signed deliveries and deduplication in ASP.NET Core
@@ -292,7 +293,8 @@ checked when it is resolved, and the connection goes only to the addresses that 
 name resolves only to private addresses fails without retries (`Blocked target`). Redirects are not
 followed.
 
-`--allow-targets 10.1.0.0/16,192.168.1.10` (`IRISQO_ALLOW_TARGETS`) allows these networks anyway;
+`--allow-targets 10.1.0.0/16,192.168.1.10` (`IRISQO_ALLOW_TARGETS`) allows these networks anyway
+(in Kubernetes the range of the Services: [Allowed targets](docs/deploy.md#allowed-targets));
 `--env development` allows every address.
 
 ## UI

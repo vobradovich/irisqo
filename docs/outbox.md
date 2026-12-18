@@ -198,7 +198,7 @@ The roles ([Roles](../README.md#roles)) split the same way in both:
 | an internal deployment, when wanted | `ui` (reads the database itself); `api` to manage jobs over HTTP |
 
 A sidecar scales with the service, and each replica is a worker on the same queue. A deployment of its own
-scales apart from the service and takes fewer connections. At least one process needs `scheduler`:
+scales apart from the service and takes fewer connections. The manifest of a sidecar: [Deploy](deploy.md#sidecar). At least one process needs `scheduler`:
 without it delayed jobs and the retries that wait a delay never start, and the jobs of a dead instance stay
 with it. No `api` is
 needed to queue jobs with `enqueue_v1`.
