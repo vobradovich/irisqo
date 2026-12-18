@@ -10,6 +10,7 @@ use irisqo::{
     },
 };
 use sqlx::{PgPool, Row};
+use tokio::net::{TcpSocket, TcpStream};
 
 use crate::common;
 
@@ -2392,5 +2393,68 @@ async fn a_job_created_in_an_idle_flow_is_promoted_by_the_promoter(
     // the first takes the free place, the second waits for it
     assert_eq!(common::promote_pending(&state).await, 1);
     assert_eq!(flow_queue(&pool, "q").await, (1, 1));
+    Ok(())
+}
+
+#[sqlx::test]
+async fn a_start_waits_for_the_database_and_fails_on_a_wrong_one(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let url = common::database_url(&pool);
+    let server = (
+        url.host_str().expect("host").to_owned(),
+        url.port().unwrap_or(5432),
+    );
+    // bound but not listening: the connections are refused, and no other test takes the port
+    let socket = TcpSocket::new_v4()?;
+    socket.bind("127.0.0.1:0".parse()?)?;
+    let address = socket.local_addr()?;
+    let mut late = url.clone();
+    late.set_host(Some("127.0.0.1"))?;
+    late.set_port(Some(address.port())).expect("port");
+    let waiting = tokio::spawn(async move {
+        let db = irisqo::models::DbOptions::new(late.to_string());
+        db::setup::wait_until_up(&db, "test").await
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!waiting.is_finished());
+
+    // the database comes up
+    let proxy = socket.listen(16)?;
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = proxy.accept().await {
+            let mut server = TcpStream::connect(server.clone()).await.expect("postgres");
+            tokio::spawn(async move {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), waiting).await???;
+
+    // a standby is waited for until it is promoted
+    let read_only = |value: &str| {
+        let name = url.path().trim_start_matches('/');
+        sqlx::AssertSqlSafe(format!(
+            "ALTER DATABASE \"{name}\" SET default_transaction_read_only = {value}"
+        ))
+    };
+    sqlx::raw_sql(read_only("on")).execute(&pool).await?;
+    let db = irisqo::models::DbOptions::new(url.to_string());
+    let waiting = tokio::spawn(async move { db::setup::wait_until_up(&db, "test").await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!waiting.is_finished());
+    sqlx::raw_sql(read_only("off")).execute(&pool).await?;
+    tokio::time::timeout(Duration::from_secs(10), waiting).await???;
+
+    let mut wrong = url.clone();
+    wrong.set_path("/no_such_database");
+    let db = irisqo::models::DbOptions::new(wrong.to_string());
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        db::setup::wait_until_up(&db, "test"),
+    )
+    .await?
+    .expect_err("waiting does not create the database");
+    assert!(err.to_string().contains("no_such_database"), "{err}");
     Ok(())
 }

@@ -164,6 +164,26 @@ async fn postgres_over_tls_with_a_private_ca() {
             .await
             .is_err()
     );
+    // ... and a start waits for neither the certificate nor the settings to change
+    let no_key = format!("sslmode=require&sslcert={ca_path}");
+    let mut refused = vec![
+        "sslmode=verify-full",
+        "sslmode=verify-full&sslrootcert=/no/such/ca.pem",
+    ];
+    // native-tls, which sqlx takes when both are built, ignores a certificate without a key
+    if cfg!(not(feature = "native-tls")) {
+        refused.push(&no_key);
+    }
+    for query in refused {
+        let db = DbOptions::new(url("localhost", query));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            setup::wait_until_up(&db, "tls-test"),
+        )
+        .await
+        .expect(query)
+        .expect_err(query);
+    }
     // the certificate is for `localhost`, not for the address
     assert!(
         connect(url(

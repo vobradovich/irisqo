@@ -1,9 +1,9 @@
 //! The connection and the schema: what an instance (or `irisqo migrations run`) does before it works.
 
-use std::{str::FromStr, time::Duration};
+use std::{io, str::FromStr, time::Duration};
 
 use sqlx::{
-    PgConnection, Pool, Postgres,
+    ConnectOptions, PgConnection, Pool, Postgres,
     migrate::Migrator,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
@@ -53,13 +53,53 @@ async fn open(conn: PgConnectOptions, connections: u32) -> Pool<Postgres> {
         .expect("Unable to connect to Postgres")
 }
 
-/// Refuses a read-only session (a standby, a demoted primary), as libpq's
-/// `target_session_attrs=read-write`: kept in the pool, it would fail every write.
-pub async fn refuse_read_only(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+/// Returns once the database accepts writes: an outage at the start is waited out, not a reason to exit.
+/// An error that waiting does not mend (a password, a missing database, a certificate) is returned.
+pub async fn wait_until_up(db: &DbOptions, app_name: &str) -> Result<(), Error> {
+    let options = connect_options(db, app_name);
+    loop {
+        let attempt = time::timeout(Duration::from_secs(5), async {
+            Ok(is_read_only(&mut options.connect().await?).await?)
+        });
+        let reason = match attempt.await.unwrap_or(Err(Error::DbDeadline)) {
+            Ok(false) => return Ok(()),
+            Ok(true) => "the server is read-only".to_owned(),
+            // no file of `sslrootcert`; with a Unix socket it is the socket of a stopped server
+            Err(Error::DbError(sqlx::Error::Io(err)))
+                if err.kind() == io::ErrorKind::NotFound && options.get_socket().is_none() =>
+            {
+                return Err(err.into());
+            }
+            Err(err) if passes_with_time(&err) => err.to_string(),
+            Err(err) => return Err(err),
+        };
+        tracing::warn!("waiting for the database: {reason}");
+        time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// [`Error::is_transient`] without the certificates: one that is refused now is refused later too.
+fn passes_with_time(err: &Error) -> bool {
+    match err {
+        Error::DbError(sqlx::Error::Tls(_)) => false,
+        // how rustls refuses a certificate
+        Error::DbError(sqlx::Error::Io(err)) if err.kind() == io::ErrorKind::InvalidData => false,
+        err => err.is_transient(),
+    }
+}
+
+/// A standby or a demoted primary.
+async fn is_read_only(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
     let read_only: String = sqlx::query_scalar("SELECT current_setting('transaction_read_only')")
         .fetch_one(conn)
         .await?;
-    if read_only == "on" {
+    Ok(read_only == "on")
+}
+
+/// Refuses a read-only session, as libpq's `target_session_attrs=read-write`: kept in the pool, it
+/// would fail every write.
+pub async fn refuse_read_only(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    if is_read_only(conn).await? {
         return Err(sqlx::Error::Configuration("the server is read-only".into()));
     }
     Ok(())

@@ -1,6 +1,7 @@
-use std::sync::Arc;
+use std::{io, sync::Arc};
 
 use axum::Router;
+use tokio::{net::TcpListener, select, time};
 use tower_http::trace::TraceLayer;
 
 pub mod cli;
@@ -39,6 +40,25 @@ pub fn app(state: &Arc<AppState>) -> Router {
                 .on_response(otel::on_response)
                 .on_failure(otel::on_failure),
         )
+}
+
+/// Serves [`app`] until shutdown. The open requests get `--shutdown-timeout` to finish: a client that
+/// never sends the rest of its request must not hold the process.
+pub async fn serve(state: &Arc<AppState>, listener: TcpListener) -> io::Result<()> {
+    let stop = &state.shutdown_token;
+    let server = axum::serve(listener, app(state).into_make_service())
+        .with_graceful_shutdown(stop.clone().cancelled_owned());
+    let deadline = async {
+        stop.cancelled().await;
+        time::sleep(state.options.worker.shutdown_timeout).await;
+    };
+    select!(
+        res = server => res,
+        () = deadline => {
+            tracing::warn!("shutdown timeout, open HTTP requests abandoned");
+            Ok(())
+        }
+    )
 }
 
 /// `/to/*` and `/api/v1/*` behind the token when --api-token is set (route_layer: an unknown

@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,7 +60,12 @@ async fn serve(options: Options) {
     let instance_id = new_instance_id();
     let telemetry = Telemetry::init(options.environment, Some(&instance_id));
 
-    let state = AppState::new_as(options, instance_id).await;
+    // one for the whole life: a signal during the start must not be lost
+    let mut signal = pin!(shutdown_signal());
+    let state = tokio::select! {
+        state = AppState::new_as(options, instance_id) => state,
+        () = &mut signal => return telemetry.shutdown(),
+    };
     let roles = state.options.effective_roles();
     tracing::info!(instance_id = %state.instance_id, environment = %state.options.environment, %roles, "starting");
     if roles.serves_clients()
@@ -91,7 +97,7 @@ async fn serve(options: Options) {
     });
     tokio::join!(
         listen(&state),
-        stop_on_signal(&state),
+        stop_on_signal(&state, signal),
         services::run(&state),
     );
     heartbeat_stop.cancel();
@@ -114,20 +120,17 @@ async fn serve(options: Options) {
 /// Serves what the roles of the instance serve (the probes always) until shutdown.
 async fn listen(state: &Arc<AppState>) {
     let addr: SocketAddr = SocketAddr::from(([0, 0, 0, 0], state.options.port));
-    let app = irisqo::app(state);
-
     let listener = TcpListener::bind(addr).await.expect("Failed to bind");
     tracing::info!("listen {:?}", addr);
-    axum::serve(listener, app.into_make_service())
-        .with_graceful_shutdown(state.shutdown_token.clone().cancelled_owned())
+    irisqo::serve(state, listener)
         .await
         .expect("Failed to run axum::serve");
 }
 
 /// The signal, not the end of the server, starts the shutdown: an instance without the
 /// API and the UI has nothing else to tell it.
-async fn stop_on_signal(state: &AppState) {
-    shutdown_signal().await;
+async fn stop_on_signal(state: &AppState, signal: impl Future<Output = ()>) {
+    signal.await;
     state.shutdown_token.cancel();
 }
 

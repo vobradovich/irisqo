@@ -172,11 +172,11 @@ pub struct AppState {
 const PROMOTE_KEYS_MAX: usize = 100_000;
 
 impl AppState {
-    /// Connects to the database of `options`, creates the schema (`irisqo` by default) and
+    /// Waits for the database of `options` and connects to it, creates the schema (`irisqo` by default) and
     /// runs the migrations in it, unless `options.no_migrate`.
     ///
     /// # Panics
-    /// On options that [`Options::validate`] refuses, and when the database is not reachable.
+    /// On options that [`Options::validate`] refuses, and when the database refuses the connection.
     #[must_use]
     pub async fn new(options: Options) -> Arc<AppState> {
         Self::new_as(options, new_instance_id()).await
@@ -189,6 +189,9 @@ impl AppState {
     #[must_use]
     pub async fn new_as(options: Options, instance_id: String) -> Arc<AppState> {
         options.validate().expect("invalid options");
+        setup::wait_until_up(&options.db, &instance_id)
+            .await
+            .expect("Unable to connect to Postgres");
         let pool = setup::connect(&options.db, options.http_connections(), &instance_id).await;
         // with --no-migrate the schema and the migrations are `irisqo migrations run`'s job
         if !options.no_migrate {
