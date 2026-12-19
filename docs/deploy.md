@@ -137,9 +137,14 @@ From `/metrics` (`OTEL_METRICS_EXPORTER=prometheus`) or OTLP. Starting points, n
 | Alert | Expression | See |
 |---|---|---|
 | The queue is behind | `max(irisqo_queue_lag_seconds) > 60` for 5 min | [Jobs wait](#jobs-wait) |
-| No scheduler | `absent(irisqo_queue_lag_seconds)` for 5 min | [Delayed jobs do not start](#delayed-jobs-and-retries-do-not-start) |
+| No queue metrics | `absent(irisqo_queue_lag_seconds)` for 5 min: no scheduler runs, or none reaches the database | [Delayed jobs do not start](#delayed-jobs-and-retries-do-not-start), [The database is down](#the-database-is-down) |
+| A flow is stuck | `max(irisqo_queue_wait_seconds{flow_paused="false"}) > 600` for 5 min; higher with a slow `rate` | [Jobs wait](#jobs-wait), 4 |
+| Old jobs wait in a paused flow | `max(irisqo_queue_wait_seconds{flow_paused="true"}) > 14400` | [Jobs wait](#jobs-wait), 4 |
+| The queue grows | `sum(max by (state) (irisqo_queue_depth)) > 10000 and sum(max by (state) (irisqo_queue_depth)) > 1.2 * sum(max by (state) (irisqo_queue_depth offset 30m))` for 30 min; the delayed jobs count too | [Jobs wait](#jobs-wait) |
+| Many retries | `sum(rate(irisqo_job_attempt_duration_seconds_count{job_outcome="retry"}[10m])) / sum(rate(irisqo_job_attempt_duration_seconds_count[10m])) > 0.2` for 10 min | [Jobs are retried](#jobs-are-retried) |
 | Jobs fail | `sum(rate(irisqo_job_attempt_duration_seconds_count{job_outcome="failed"}[10m])) > 0` | [Jobs fail](#jobs-fail) |
 | Instances die | `sum(increase(irisqo_instances_expired_total[10m])) > 0` | [Jobs run twice](#jobs-run-twice) |
+| Leases expire | `sum(increase(irisqo_locks_expired_total[10m])) > 0` | [Jobs run twice](#jobs-run-twice) |
 | Pods are not ready | `kube_deployment_status_replicas_unavailable > 0` for 5 min | [Pods are not ready](#pods-are-not-ready), [The database is down](#the-database-is-down) |
 | A long transaction | the oldest of the [query below](#long-transactions) is above 5 min | [Long transactions](#long-transactions) |
 | Connections run out | `pg_stat_activity` above 80 % of `max_connections` | [Connections](#connections-run-out) |
@@ -174,6 +179,19 @@ UNION ALL SELECT 'enqueued', count(*) FROM enqueued UNION ALL SELECT 'claimed', 
 
 `scheduled` holds jobs that are due: no process has the `scheduler` role. Start one; several are safe. Without it the
 jobs of dead instances are not released either.
+
+## Jobs are retried
+
+A target is down or slow, limits the rate (`429`) or answers with a `5xx`. Its jobs wait for their next attempt in
+`scheduled`, so the lag stays 0. They end as `failed` when the retries run out, or at an answer that is not retried.
+Find the reasons:
+
+```sql
+SELECT message, count(*) FROM history
+WHERE kind = 'retried' AND at > now() - interval '10 minutes' GROUP BY message ORDER BY 2 DESC LIMIT 20;
+```
+
+`http_client_request_duration_seconds_count` by `server_address` and `error_type` shows the target.
 
 ## Jobs fail
 

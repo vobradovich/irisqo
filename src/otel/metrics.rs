@@ -1,14 +1,19 @@
 //! Metrics: the HTTP ones follow the OpenTelemetry semantic conventions,
 //! the queue ones are `irisqo.*`.
 
-use std::{sync::OnceLock, time::Instant};
+use std::{
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+    time::Instant,
+};
 
 use axum::{extract::MatchedPath, extract::Request, middleware::Next, response::Response};
 use opentelemetry::{
     KeyValue, global,
-    metrics::{Counter, Gauge, Histogram, UpDownCounter},
+    metrics::{Counter, Histogram, Meter, UpDownCounter},
 };
 use sqlx::{Pool, Postgres};
+
+use crate::db::stats::{QueueStats, QueueWaits};
 
 /// Seconds; the semantic conventions buckets for HTTP durations.
 const HTTP_BUCKETS: [f64; 14] = [
@@ -48,19 +53,20 @@ pub struct Metrics {
     pub instances_expired: Counter<u64>,
     /// `irisqo.retention.deleted` {kind: completed | cancelled | failed | schedules | instances}
     pub retention_deleted: Counter<u64>,
-    /// `irisqo.queue.depth` {state: scheduled | waiting | enqueued | processing}
-    pub queue_depth: Gauge<u64>,
-    /// `irisqo.queue.lag`: seconds the oldest job ready for a worker has waited
-    pub queue_lag: Gauge<f64>,
+    /// `irisqo.queue.*`
+    pub queue: QueueGauges,
 }
 
 /// The instruments, created on first use from the global meter provider
 /// (so it must be set before: `Telemetry::init`).
 pub fn metrics() -> &'static Metrics {
     static METRICS: OnceLock<Metrics> = OnceLock::new();
-    METRICS.get_or_init(|| {
-        let meter = global::meter("irisqo");
-        Metrics {
+    METRICS.get_or_init(|| Metrics::new(&global::meter("irisqo")))
+}
+
+impl Metrics {
+    pub fn new(meter: &Meter) -> Self {
+        Self {
             http_server_duration: meter
                 .f64_histogram("http.server.request.duration")
                 .with_unit("s")
@@ -125,23 +131,79 @@ pub fn metrics() -> &'static Metrics {
                 .with_unit("{row}")
                 .with_description("Rows deleted by the retention")
                 .build(),
-            queue_depth: meter
-                .u64_gauge("irisqo.queue.depth")
-                .with_unit("{job}")
-                .with_description(
-                    "Jobs in the queue, by state (the whole queue, not this instance)",
-                )
-                .build(),
-            queue_lag: meter
-                .f64_gauge("irisqo.queue.lag")
-                .with_unit("s")
-                .with_description(
-                    "How long the oldest job ready for a worker has waited (a job waiting for \
-                     the limits of its flow is no lag)",
-                )
-                .build(),
+            queue: QueueGauges::new(meter),
         }
-    })
+    }
+}
+
+/// The gauges of the whole queue, observed at every export from the last count of it. Without
+/// one they export nothing: a plain gauge repeats its last number for as long as the database is lost.
+///
+/// - `irisqo.queue.depth` {state: scheduled | waiting | enqueued | processing}
+/// - `irisqo.queue.lag`: seconds the oldest job ready for a worker has waited
+/// - `irisqo.queue.wait` {flow.paused}: seconds the oldest job of `waiting` has waited for its flow
+#[derive(Debug, Clone, Default)]
+pub struct QueueGauges(Arc<Mutex<Option<(QueueStats, QueueWaits)>>>);
+
+impl QueueGauges {
+    fn new(meter: &Meter) -> Self {
+        let gauges = Self::default();
+        let last = gauges.clone();
+        meter
+            .u64_observable_gauge("irisqo.queue.depth")
+            .with_unit("{job}")
+            .with_description("Jobs in the queue, by state (the whole queue, not this instance)")
+            .with_callback(move |observer| {
+                let Some((stats, _)) = last.get() else { return };
+                for (state, count) in [
+                    ("scheduled", stats.scheduled),
+                    ("waiting", stats.waiting),
+                    ("enqueued", stats.enqueued),
+                    ("processing", stats.processing),
+                ] {
+                    let count = u64::try_from(count).unwrap_or_default();
+                    observer.observe(count, &[KeyValue::new("state", state)]);
+                }
+            })
+            .build();
+        let last = gauges.clone();
+        meter
+            .f64_observable_gauge("irisqo.queue.lag")
+            .with_unit("s")
+            .with_description(
+                "How long the oldest job ready for a worker has waited (a job waiting for \
+                 the limits of its flow is no lag)",
+            )
+            .with_callback(move |observer| {
+                let Some((stats, _)) = last.get() else { return };
+                observer.observe(stats.lag, &[]);
+            })
+            .build();
+        let last = gauges.clone();
+        meter
+            .f64_observable_gauge("irisqo.queue.wait")
+            .with_unit("s")
+            .with_description(
+                "How long the oldest waiting job has waited for a place in its flow, the \
+                 paused flows apart",
+            )
+            .with_callback(move |observer| {
+                let Some((_, waits)) = last.get() else { return };
+                observer.observe(waits.active, &[KeyValue::new("flow.paused", false)]);
+                observer.observe(waits.paused, &[KeyValue::new("flow.paused", true)]);
+            })
+            .build();
+        gauges
+    }
+
+    /// `None`: the numbers are not known.
+    pub fn set(&self, counted: Option<(QueueStats, QueueWaits)>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = counted;
+    }
+
+    fn get(&self) -> Option<(QueueStats, QueueWaits)> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// `db.client.connection.count` {db.client.connection.state: idle | used} and

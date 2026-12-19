@@ -335,6 +335,45 @@ async fn the_waiting_jobs_of_a_flow_count_apart_and_are_no_lag(pool: PgPool) -> 
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
+async fn the_wait_is_of_the_oldest_waiting_job_paused_flows_apart(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let waits = irisqo::db::stats::queue_waits(&pool).await?;
+    assert_eq!((waits.active, waits.paused), (0.0, 0.0));
+
+    // declared, undeclared and paused flows; the newer job of a flow does not count
+    sqlx::query("INSERT INTO flows(flow_id, paused) VALUES ('declared', false), ('paused', true)")
+        .execute(&pool)
+        .await?;
+    for (flow, hours) in [("declared", 1), ("undeclared", 2), ("paused", 5)] {
+        let ids = common::insert_in_flow(&pool, flow, 2).await;
+        sqlx::query("UPDATE waiting SET at = now() - make_interval(hours => $2) WHERE id = $1")
+            .bind(ids[0])
+            .bind(hours)
+            .execute(&pool)
+            .await?;
+    }
+    let waits = irisqo::db::stats::queue_waits(&pool).await?;
+    let hours = (waits.active / 3600.0, waits.paused / 3600.0);
+    assert!(
+        (2.0..2.1).contains(&hours.0) && (5.0..5.1).contains(&hours.1),
+        "{hours:?}"
+    );
+
+    // a declared flow that is not paused counts as well
+    sqlx::query(
+        "UPDATE waiting SET at = now() - interval '3 hours'
+         WHERE id = (SELECT min(id) FROM waiting WHERE flow_key = 'declared')",
+    )
+    .execute(&pool)
+    .await?;
+    let waits = irisqo::db::stats::queue_waits(&pool).await?;
+    let hours = waits.active / 3600.0;
+    assert!((3.0..3.1).contains(&hours), "{hours}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
 async fn the_ui_shows_until_when_the_rate_limit_holds_the_jobs(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state(pool.clone());
     let addr = common::spawn_app(&state).await;

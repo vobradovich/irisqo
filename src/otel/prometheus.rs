@@ -25,7 +25,7 @@ pub fn install() -> Result<PrometheusExporter, OTelSdkError> {
     Ok(reader)
 }
 
-fn reader(registry: &Registry) -> Result<PrometheusExporter, OTelSdkError> {
+pub(crate) fn reader(registry: &Registry) -> Result<PrometheusExporter, OTelSdkError> {
     opentelemetry_prometheus::exporter()
         .with_registry(registry.clone())
         .build()

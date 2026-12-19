@@ -41,6 +41,26 @@ pub async fn queue_stats(db: impl PgExecutor<'_>) -> Result<QueueStats, Error> {
     Ok(stats)
 }
 
+/// Seconds the oldest job of `waiting` has waited for a place in its flow (0 when none).
+#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+pub struct QueueWaits {
+    /// Of the flows not paused.
+    pub active: f64,
+    pub paused: f64,
+}
+
+/// Apart from [`queue_stats`], which a live page of the UI repeats: this reads `flows` for every
+/// row of `waiting`.
+pub async fn queue_waits(db: impl PgExecutor<'_>) -> Result<QueueWaits, Error> {
+    const SQL: &str = "
+    SELECT
+        greatest(0, coalesce(extract(epoch FROM now() - min(w.at) FILTER (WHERE f.paused IS NOT TRUE)), 0))::float8 AS active,
+        greatest(0, coalesce(extract(epoch FROM now() - min(w.at) FILTER (WHERE f.paused)), 0))::float8 AS paused
+    FROM waiting AS w LEFT JOIN flows AS f ON f.flow_id = w.flow_key";
+    let waits = sqlx::query_as::<_, QueueWaits>(SQL).fetch_one(db).await?;
+    Ok(waits)
+}
+
 /// The width of a bucket of `stats` and `stats_top` closed now; a row of `stats` keeps its own.
 pub const BUCKET: Duration = Duration::from_secs(60);
 /// A bucket is closed this long after its end: a result commits after `processed.at`, the start

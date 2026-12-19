@@ -472,11 +472,13 @@ Jobs continue the trace of the request that created them (W3C `traceparent`/`tra
 | `irisqo.jobs.in_flight` | up-down counter | attempts running on the instance |
 | `irisqo.queue.depth` | gauge | `state` (`scheduled`, `waiting`, `enqueued`, `processing`), the whole queue, every 15 s |
 | `irisqo.queue.lag` | gauge, s | how long the oldest job ready for a worker has waited (`waiting` is no lag) |
+| `irisqo.queue.wait` | gauge, s | `flow.paused` (`true`, `false`): how long the oldest `waiting` job has waited for a place in its flow, since it last entered `waiting` |
 | `irisqo.locks.expired` | counter | jobs released by the lock reaper |
 | `irisqo.instances.expired` | counter | instances declared dead |
 | `irisqo.retention.deleted` | counter | `kind` (`completed`, `cancelled`, `failed`, `schedules`, `instances`) |
 
-Each scheduler reports `irisqo.queue.*` for the whole queue. Aggregate across schedulers with `max` to avoid double counting.
+Each scheduler reports `irisqo.queue.*` for the whole queue, and nothing while it cannot count it (the database is
+down). Aggregate across schedulers with `max` to avoid double counting.
 
 With `OTEL_METRICS_EXPORTER=prometheus` (or `otlp,prometheus`) every instance serves the same
 metrics at `GET /metrics` in the Prometheus text format; otherwise `/metrics` is a 404. Names follow

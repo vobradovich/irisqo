@@ -26,6 +26,9 @@ impl SchedulerService {
     pub async fn run(&self) {
         let instance_id = &self.app_state.instance_id;
         info!({ instance_id }, "start");
+        // exported as 0 before the first expiry: `increase` does not see a counter that starts at 1
+        metrics().locks_expired.add(0, &[]);
+        metrics().instances_expired.add(0, &[]);
         let mut interval = time::interval(self.app_state.options.scheduler.poll_interval);
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         while !self.app_state.shutdown_token.is_cancelled() {
