@@ -1,42 +1,54 @@
 {% import "ui/partials/copy.html" as c -%}
 {% import "ui/partials/icons.html" as i -%}
-<div id="schedules" class="table-wrap" tabindex="0" role="region" aria-label="Schedules"{% if live %} hx-get="/ui/schedules" hx-trigger="every 2s" hx-sync="drop" hx-swap="outerMorph"{% endif %} hx-target:inherited="this" hx-select:inherited="#schedules" hx-swap:inherited="outerHTML">
-  {% if rows.is_empty() %}
-  <p class="empty">No schedules. Create one from <a href="/ui/jobs/new">New job</a> with Repeat.</p>
-  {% else %}
-  <table>
-    <thead>
-      <tr><th scope="col">Schedule</th><th scope="col">Request</th><th scope="col">Rule</th><th scope="col">Next run</th><th scope="col">Last run</th><th scope="col">State</th><th scope="col"><span class="sr-only">Actions</span></th></tr>
-    </thead>
-    <tbody>
-      {% for r in rows %}
-      <tr>
-        <td class="mono"><span class="cell-copy"><a href="{{ r.href }}" title="{{ r.id }}">{{ r.id|short_id }}</a>{{ c::copy(r.id, "schedule id") }}</span></td>
-        <td class="request-cell"><span class="request"><span class="method mono">{{ r.method }}</span> <span class="url mono" title="{{ r.url }}">{{ r.url }}</span></span></td>
-        <td><span class="mono">{{ r.rule }}</span><br><small class="muted">{{ r.rule_hint }}</small></td>
-        <td title="{{ r.next_title }}">{{ r.next }}</td>
-        <td>
-          <span class="status {{ r.run_status }}"><span>{{ r.run_label }}</span></span>
-          {% if let Some(id) = r.run_id %}<a href="/ui/jobs/{{ id }}"><small>{{ r.run_at }}</small></a>{% endif %}
-        </td>
-        <td><span class="{{ r.state.class() }}">{{ r.state.label() }}</span></td>
-        <td><div class="row-actions">
-          <form method="post" action="{{ r.href }}/run" hx-post="{{ r.href }}/run" hx-confirm="Run schedule {{ r.id|short_id }} now? Its next run keeps its time.">
-            <button type="submit" class="secondary" title="Run now" aria-label="Run schedule {{ r.id|short_id }} now">{{ i::icon("run") }}</button>
-          </form>
-          {% if r.state.can_pause() %}
-          <form method="post" action="{{ r.href }}/pause" hx-post="{{ r.href }}/pause"><button type="submit" class="secondary" title="Pause" aria-label="Pause schedule {{ r.id|short_id }}">{{ i::icon("pause") }}</button></form>
-          {% else if r.state.can_resume() %}
-          <form method="post" action="{{ r.href }}/resume" hx-post="{{ r.href }}/resume"><button type="submit" class="secondary" title="Resume" aria-label="Resume schedule {{ r.id|short_id }}">{{ i::icon("resume") }}</button></form>
-          {% endif %}
-          <a href="{{ r.href }}/edit" role="button" class="secondary" title="Edit" aria-label="Edit schedule {{ r.id|short_id }}">{{ i::icon("edit") }}</a>
-          <form method="post" action="{{ r.href }}/delete" hx-post="{{ r.href }}/delete" hx-confirm="Delete schedule {{ r.id|short_id }} and its pending run?">
-            <button type="submit" class="secondary danger" title="Delete" aria-label="Delete schedule {{ r.id|short_id }}">{{ i::icon("delete") }}</button>
-          </form>
-        </div></td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-  {% endif %}
+{% import "ui/partials/links.html" as l -%}
+<div id="schedules"{% if list.live %} hx-get="{{ list.page_href }}" hx-trigger="every 2s" hx-sync="drop" hx-swap="outerMorph"{% endif %} hx-target:inherited="this" hx-select:inherited="#schedules" hx-swap:inherited="outerMorph">
+  <p class="sr-only" role="status">{{ list.rows.len() }} schedules shown</p>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Schedules">
+    {% if list.rows.is_empty() %}
+    <p class="empty">
+      {%- if list.first_href.is_some() %}No more schedules.
+      {%- else if !list.q.is_empty() %}No match.
+      {%- else %}No schedules. Create one from <a href="/ui/jobs/new">New job</a> with Repeat.
+      {%- endif %}</p>
+    {% else %}
+    <table>
+      <thead>
+        <tr><th scope="col">Schedule</th><th scope="col">Request</th><th scope="col">Rule</th><th scope="col">Next run</th><th scope="col">Last run</th><th scope="col">State</th><th scope="col"><span class="sr-only">Actions</span></th></tr>
+      </thead>
+      <tbody>
+        {% for r in list.rows %}
+        <tr>
+          <td class="mono id-cell"><span class="cell-copy"><a href="{{ r.href }}" class="trunc" title="{{ r.id }}">{{ r.id }}</a>{{ c::copy(r.id, "schedule id") }}</span></td>
+          <td class="request-cell"><span class="request"><span class="method mono">{{ r.method }}</span> <span class="url mono" title="{{ r.url }}">{{ r.url }}</span></span></td>
+          <td class="rule-cell"><span class="mono">{{ r.rule }}</span><br><small class="muted">{{ r.rule_hint }}</small></td>
+          <td title="{{ r.next_title }}">{{ r.next }}</td>
+          <td>
+            <span class="status {{ r.run_status }}"><span>{{ r.run_label }}</span></span>
+            {% if let Some(id) = r.run_id %}<a href="/ui/jobs/{{ id }}"><small>{{ r.run_at }}</small></a>{% endif %}
+          </td>
+          <td><span class="{{ r.state.class() }}">{{ r.state.label() }}</span></td>
+          <td><div class="row-actions">
+            <form method="post" action="{{ r.href }}/run" hx-post="{{ r.href }}/run" hx-confirm="Run schedule {{ r.id }} now? Its next run keeps its time.">
+              <button type="submit" class="secondary" title="Run now" aria-label="Run schedule {{ r.id }} now">{{ i::icon("run") }}</button>
+            </form>
+            {% if r.state.can_pause() %}
+            <form method="post" action="{{ r.href }}/pause" hx-post="{{ r.href }}/pause"><button type="submit" class="secondary" title="Pause" aria-label="Pause schedule {{ r.id }}">{{ i::icon("pause") }}</button></form>
+            {% else if r.state.can_resume() %}
+            <form method="post" action="{{ r.href }}/resume" hx-post="{{ r.href }}/resume"><button type="submit" class="secondary" title="Resume" aria-label="Resume schedule {{ r.id }}">{{ i::icon("resume") }}</button></form>
+            {% endif %}
+            <a href="{{ r.href }}/edit" role="button" class="secondary" title="Edit" aria-label="Edit schedule {{ r.id }}">{{ i::icon("edit") }}</a>
+            <form method="post" action="{{ r.href }}/delete" hx-post="{{ r.href }}/delete" hx-confirm="Delete schedule {{ r.id }} and its pending run?">
+              <button type="submit" class="secondary danger" title="Delete" aria-label="Delete schedule {{ r.id }}">{{ i::icon("delete") }}</button>
+            </form>
+          </div></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+  <nav class="pager" aria-label="Pages" {{ l::swap("schedules", "top") }}>
+    {{ l::link(list.first_href, "First") }}
+    {{ l::link(list.next_href, "Next") }}
+  </nav>
 </div>

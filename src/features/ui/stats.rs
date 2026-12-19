@@ -13,9 +13,7 @@ use chrono::{DateTime, Duration, DurationRound, Utc};
 use url::form_urlencoded;
 
 use super::{
-    Nav,
-    jobs::FilterLink,
-    server_error,
+    FilterLink, Nav, server_error,
     views::{Segment, attempts, elapsed, filters, max_attempts, method_url},
 };
 use crate::{

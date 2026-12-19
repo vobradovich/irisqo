@@ -1216,7 +1216,15 @@ async fn a_schedule_with_a_running_run_is_not_idle(pool: PgPool) -> anyhow::Resu
         "the run is in flight"
     );
 
-    let views = irisqo::features::schedules::list_view(&pool, 10).await?;
+    let views = irisqo::features::schedules::list_view(
+        &pool,
+        irisqo::features::schedules::ScheduleQuery {
+            search: "",
+            after: None,
+            limit: 10,
+        },
+    )
+    .await?;
     assert_eq!(views.len(), 1);
     assert!(views[0].pending);
     Ok(())

@@ -1,4 +1,5 @@
 {% extends "ui/layout.html" %}
+{% import "ui/partials/links.html" as l %}
 {% import "ui/partials/history_toggle.html" as h %}
 {% block title %}Stats{% endblock %}
 {% block content %}
@@ -7,13 +8,7 @@
 </div>
 <p class="muted">Finished jobs by minute, each minute kept 30 seconds after its end; the latest minutes are counted live (lighter bars) and may still grow. Durations are of the last attempt.</p>
 <div class="filters" hx-boost:inherited="true" hx-target:inherited="main" hx-select:inherited="main" hx-swap:inherited="outerMorph show:none">
-  <nav class="segmented" aria-label="Period">
-    <ul>
-      {% for p in periods %}
-      <li><a href="{{ p.href }}"{% if p.current %} aria-current="page"{% endif %}>{{ p.label }}</a></li>
-      {% endfor %}
-    </ul>
-  </nav>
+  {{ l::segmented("Period", periods) }}
   {% include "ui/partials/period_nav.html" %}
 </div>
 

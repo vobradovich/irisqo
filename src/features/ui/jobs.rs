@@ -13,7 +13,8 @@ use chrono::Utc;
 use url::form_urlencoded;
 
 use super::{
-    Live, Nav, is_htmx, not_found, redirect, server_error,
+    FilterLink, Live, Nav, PAGE_SIZE, cut_page, is_htmx, not_found, query_pairs, redirect,
+    server_error,
     views::{JobDetailView, JobRowView, filters, relative},
 };
 use crate::{
@@ -26,7 +27,6 @@ use crate::{
     models::{AppState, Error},
 };
 
-const PAGE_SIZE: i32 = 50;
 /// Seconds between the refreshes of the list; of a search by URL, which reads its window each time.
 const EVERY: u32 = 2;
 const EVERY_SEARCH: u32 = 5;
@@ -39,12 +39,6 @@ pub struct StatCard {
     pub hint: String,
 }
 
-pub struct FilterLink {
-    pub label: &'static str,
-    pub href: String,
-    pub current: bool,
-}
-
 /// What an empty page of the list says.
 #[derive(Debug, Clone, Copy)]
 pub enum Empty {
@@ -52,6 +46,8 @@ pub enum Empty {
     NoJobs,
     /// A search found none, and nothing older is left to search.
     NoMatch,
+    /// None past the first page: they were deleted or changed meanwhile, or the search ends here.
+    NoOlder,
     /// A search by URL found none in its window, from this id on.
     NoMatchFrom(i64),
     PastDeadline,
@@ -62,6 +58,7 @@ impl Empty {
         match self {
             Empty::NoJobs => "No jobs here.".to_owned(),
             Empty::NoMatch => "No match.".to_owned(),
+            Empty::NoOlder => "No older jobs.".to_owned(),
             Empty::NoMatchFrom(from) => format!("No match among the jobs from #{from} on."),
             Empty::PastDeadline => {
                 "The search took too long: narrow it by the status or the source.".to_owned()
@@ -73,7 +70,7 @@ impl Empty {
     pub const fn queues(self) -> bool {
         match self {
             Empty::NoJobs => true,
-            Empty::NoMatch | Empty::NoMatchFrom(_) | Empty::PastDeadline => false,
+            Empty::NoMatch | Empty::NoOlder | Empty::NoMatchFrom(_) | Empty::PastDeadline => false,
         }
     }
 }
@@ -128,7 +125,7 @@ impl Default for ListParams {
 impl ListParams {
     fn parse(query: Option<&str>) -> Self {
         let mut params = ListParams::default();
-        for (key, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        for (key, value) in query_pairs(query) {
             match key.as_ref() {
                 "status" => params.status = StatusFilter::parse(&value),
                 "source" => params.source = SourceFilter::parse(&value),
@@ -201,7 +198,7 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
         source: params.source,
         search: search.map(str::to_owned),
         before: params.before,
-        limit: PAGE_SIZE,
+        limit: i32::from(PAGE_SIZE) + 1,
     };
     let (jobs, queue, recent) = tokio::try_join!(
         db::jobview::list(&state.pool, &query),
@@ -209,7 +206,7 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
         db::jobview::recent_stats(&state.pool),
     )?;
     let now = Utc::now();
-    let (page, past_deadline) = match jobs {
+    let (mut page, past_deadline) = match jobs {
         JobList::Page(page) => (page, false),
         JobList::PastDeadline => (
             JobRows {
@@ -219,6 +216,7 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
             true,
         ),
     };
+    let more = cut_page(&mut page.jobs, PAGE_SIZE.into());
     let rows: Vec<JobRowView> = page
         .jobs
         .iter()
@@ -226,17 +224,16 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
         .collect();
     // live updates only on the first page
     let live = params.live && params.before.is_none();
-    let full = rows.len() == usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
     let page_from = |before: i64| {
         format!(
             "/ui/jobs?{}",
             params.query(params.status, Some(before), params.live)
         )
     };
-    let older_href = full
+    let older_href = more
         .then(|| rows.last().map(|last| page_from(last.id)))
         .flatten();
-    let further = page.searched_from.filter(|_| !full);
+    let further = page.searched_from.filter(|_| !more);
     let further_href = further.map(page_from);
     let searched_note = further
         .filter(|_| !rows.is_empty())
@@ -244,6 +241,7 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
     let empty = match (past_deadline, page.searched_from, search) {
         (true, _, _) => Empty::PastDeadline,
         (false, Some(from), _) => Empty::NoMatchFrom(from),
+        (false, None, _) if params.before.is_some() => Empty::NoOlder,
         (false, None, Some(_)) => Empty::NoMatch,
         (false, None, None) => Empty::NoJobs,
     };

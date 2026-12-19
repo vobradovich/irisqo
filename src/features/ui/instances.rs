@@ -12,9 +12,7 @@ use chrono::{DateTime, Utc};
 use url::form_urlencoded;
 
 use super::{
-    Live, Nav,
-    jobs::FilterLink,
-    server_error,
+    FilterLink, Live, Nav, PAGE_SIZE, cut_page, query_pairs, server_error,
     views::{filters, relative},
 };
 use crate::{
@@ -83,8 +81,6 @@ impl InstanceRowView {
     }
 }
 
-const PAGE_SIZE: i64 = 50;
-
 /// What the request asks for: Live | All, the page (`before`: the last instance of the previous
 /// one) and whether the page refreshes itself (`live=0` pauses it).
 #[derive(Debug)]
@@ -107,10 +103,10 @@ impl Default for ListParams {
 impl ListParams {
     fn parse(query: Option<&str>) -> Self {
         let mut params = ListParams::default();
-        for (key, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        for (key, value) in query_pairs(query) {
             match key.as_ref() {
                 "show" => params.filter = InstanceFilter::parse(&value),
-                "before" if !value.is_empty() => params.before = Some(value.into_owned()),
+                "before" if !value.is_empty() => params.before = Some(value),
                 "live" => params.live = value != "0",
                 _ => {}
             }
@@ -154,13 +150,14 @@ pub struct InstancesPage {
 
 async fn load(state: &AppState, params: &ListParams) -> Result<InstancesList, Error> {
     let now = Utc::now();
-    let views = instances::list_view(
+    let mut views = instances::list_view(
         &state.pool,
         params.filter,
         params.before.as_deref(),
-        PAGE_SIZE,
+        i64::from(PAGE_SIZE) + 1,
     )
     .await?;
+    let more = cut_page(&mut views, PAGE_SIZE.into());
     let rows: Vec<InstanceRowView> = views
         .iter()
         .map(|view| InstanceRowView::new(view, now, &state.instance_id))
@@ -168,7 +165,7 @@ async fn load(state: &AppState, params: &ListParams) -> Result<InstancesList, Er
     let href = |path: &str, before: Option<&str>, live: bool| {
         format!("{path}?{}", ListParams::query(params.filter, before, live))
     };
-    let older_href = (i64::try_from(rows.len()) == Ok(PAGE_SIZE))
+    let older_href = more
         .then(|| rows.last())
         .flatten()
         .map(|last| href("/ui/instances", Some(&last.id), params.live));
@@ -177,6 +174,7 @@ async fn load(state: &AppState, params: &ListParams) -> Result<InstancesList, Er
         pause_href: href("/ui/instances", params.before.as_deref(), false),
         resume_href: href("/ui/instances", params.before.as_deref(), true),
         empty: match params.filter {
+            _ if params.before.is_some() => "No older instances.",
             InstanceFilter::Live => "No live instances.",
             InstanceFilter::All => "No instances yet.",
         },

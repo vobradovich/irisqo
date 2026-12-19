@@ -3,8 +3,21 @@
 {% block content %}
 <div class="page-head">
   <h1>Schedules</h1>
-  <a href="/ui/jobs/new" role="button"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>New job</a>
+  {% include "ui/partials/new_job_link.html" %}
 </div>
 <p class="muted">Paused schedules run nothing; their pending run is cancelled. Resume schedules the next run.</p>
+<div class="filters">
+  <search>
+    {#- as the search of the jobs: the list follows the typing, the field keeps its focus #}
+    <form method="get" action="/ui/schedules" hx-get="/ui/schedules" hx-trigger="input changed delay:300ms from:#q, submit" hx-target="#schedules" hx-select="#schedules" hx-select-oob="#header-live" hx-sync="#schedules:replace" hx-swap="outerMorph" hx-push-url="false" hx-replace-url="true" hx-indicator="#search-busy">
+      {% if !list.live %}<input type="hidden" name="live" value="0">{% endif %}
+      <label for="q" class="grow">Search
+        <span class="search-field"><input id="q" type="search" name="q" value="{{ list.q }}" placeholder="Schedule id or URL"><span id="search-busy" class="htmx-indicator spinner" aria-hidden="true"></span></span>
+      </label>
+      {#- for a page without scripts: with them the search follows the typing #}
+      <button type="submit" class="secondary no-js-only">Filter</button>
+    </form>
+  </search>
+</div>
 {% include "ui/partials/schedules_table.html" %}
 {% endblock %}

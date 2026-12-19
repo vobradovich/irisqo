@@ -414,6 +414,20 @@ async fn ui_pages_and_actions(pool: PgPool) -> anyhow::Result<()> {
             && html.contains("Cancelled.")
             && html.contains("Retry now")
     );
+    // never started, no duration; then the one of the last attempt
+    let duration = |html: &str| -> String {
+        let (_, dd) = html.split_once("<dt>Duration</dt><dd").expect("a duration");
+        let (value, _) = dd.split_once("</dd>").expect("its end");
+        value.rsplit('>').next().unwrap_or_default().to_owned()
+    };
+    assert_eq!(duration(&html), "-");
+    sqlx::query("UPDATE processed SET started_at = at - interval '2500 ms' WHERE id = $1")
+        .bind(pending)
+        .execute(&pool)
+        .await?;
+    let job_page = ui(&format!("/ui/jobs/{pending}"));
+    let (_, _, html) = send(&state, Method::GET, &job_page, false).await;
+    assert_eq!(duration(&html), "2.5 s");
     let (status, headers, _) = send(
         &state,
         Method::POST,
@@ -538,6 +552,67 @@ async fn instances_page_shows_heartbeats_and_work(pool: PgPool) -> anyhow::Resul
     .await;
     assert!(html.contains("old-host"));
     assert!(html.contains("<span class=\"status stopped\"><span>Stopped</span>"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_list_links_a_page_that_has_rows_and_says_when_there_are_no_more(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let get = async |path: &str| {
+        let uri = format!("http://{addr}{path}");
+        let (status, _, html) = send(&state, Method::GET, &uri, false).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        html
+    };
+    let ids = common::insert_enqueued(&pool, 50).await;
+    sqlx::query(
+        "INSERT INTO instances(instance_id, roles, version, started_at)
+         SELECT 'host-' || n, '{worker}', '1', now() - n * interval '1 minute'
+         FROM generate_series(1, 50) AS n",
+    )
+    .execute(&pool)
+    .await?;
+    for path in ["/ui/jobs", "/ui/instances"] {
+        let html = get(path).await;
+        assert!(!html.contains(">Older<"), "50 rows, one page: {html}");
+    }
+    let oldest = ids.iter().min().expect("a job");
+    let jobs = format!("/ui/jobs?before={oldest}");
+    for (path, text) in [
+        (jobs.as_str(), "No older jobs."),
+        ("/ui/instances?before=host-50", "No older instances."),
+        ("/ui/flows?after=q", "No more flows."),
+    ] {
+        let html = get(path).await;
+        assert!(html.contains(text), "{path}: {html}");
+    }
+    common::insert_enqueued(&pool, 1).await;
+    sqlx::query(
+        "INSERT INTO instances(instance_id, roles, version) VALUES ('new', '{worker}', '1')",
+    )
+    .execute(&pool)
+    .await?;
+    for (path, row) in [
+        ("/ui/jobs", "<details id=\"job-"),
+        ("/ui/instances", "<strong>"),
+    ] {
+        let html = get(path).await;
+        assert!(html.contains(">Older<"), "51 rows: {html}");
+        assert_eq!(html.matches(row).count(), 50, "{path}");
+    }
+
+    // a NUL, which a text of Postgres cannot hold, is dropped
+    for path in [
+        "/ui/jobs?q=abc%00",
+        "/ui/schedules?q=a%00&after=s%00",
+        "/ui/flows?after=q%00",
+        "/ui/instances?before=host-1%00",
+    ] {
+        get(path).await;
+    }
     Ok(())
 }
 

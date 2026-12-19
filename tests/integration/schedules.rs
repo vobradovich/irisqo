@@ -1466,6 +1466,87 @@ async fn an_action_on_the_schedule_page_goes_back_to_that_page_and_its_deletion_
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
+async fn the_list_pages_by_fifty_and_searches_the_id_and_the_url(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(pool.clone()).await;
+    for n in 0..101 {
+        api.declare(&format!("s-{n:03}"), &interval("")).await;
+    }
+    sqlx::query(
+        "UPDATE schedules SET meta = meta || '{\"url\": \"http://shop/Bill_1\"}'
+        WHERE schedule_id IN ('s-000', 's-100')",
+    )
+    .execute(&pool)
+    .await?;
+    let get = async |path: &str| {
+        let uri = format!("http://{}{path}", api.addr);
+        let (status, _, html) = crate::ui::send(&api.state, Method::GET, &uri, false, "").await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        html
+    };
+    // the title of the id: once per row, in the order of the page
+    let ids = |html: &str| -> Vec<String> {
+        html.split("title=\"s-")
+            .skip(1)
+            .map(|rest| rest[..3].to_owned())
+            .collect()
+    };
+    let expected =
+        |from: i32, to: i32| -> Vec<String> { (from..=to).map(|n| format!("{n:03}")).collect() };
+
+    let html = get("/ui/schedules").await;
+    assert_eq!(ids(&html), expected(0, 49));
+    assert!(!html.contains(">First<"), "{html}");
+    assert!(
+        html.contains("href=\"/ui/schedules?after=s-049\""),
+        "{html}"
+    );
+
+    // a later page refreshes itself from its own URL
+    let html = get("/ui/schedules?after=s-049").await;
+    assert_eq!(ids(&html), expected(50, 99));
+    assert!(
+        html.contains("hx-get=\"/ui/schedules?after=s-049\""),
+        "{html}"
+    );
+    let html = get("/ui/schedules?after=s-099&live=0").await;
+    assert_eq!(ids(&html), expected(100, 100));
+    assert!(!html.contains(">Next<"), "{html}");
+    assert!(
+        html.contains("href=\"/ui/schedules?live=0\""),
+        "First: {html}"
+    );
+    let html = get("/ui/schedules?after=s-100").await;
+    assert!(html.contains("No more schedules."), "{html}");
+
+    // a part of the id, with its pages; exactly one page has no next
+    let html = get("/ui/schedules?q=S-0").await;
+    assert_eq!(ids(&html), expected(0, 49));
+    assert!(
+        html.contains("href=\"/ui/schedules?q=S-0&#38;after=s-049\""),
+        "{html}"
+    );
+    let html = get("/ui/schedules?q=S-0&after=s-049").await;
+    assert_eq!(ids(&html), expected(50, 99));
+    assert!(!html.contains(">Next<"), "{html}");
+
+    // a part of the URL; `_` and `%` match themselves
+    let html = get("/ui/schedules?q=bill_").await;
+    assert_eq!(ids(&html), ["000", "100"]);
+    assert!(html.contains("value=\"bill_\""), "{html}");
+    for q in ["s_0", "%25", "none"] {
+        let html = get(&format!("/ui/schedules?q={q}")).await;
+        assert!(html.contains("No match."), "{q}: {html}");
+    }
+
+    // a later page of a search emptied meanwhile: the matches before it are still there
+    let html = get("/ui/schedules?q=s-&after=s-100").await;
+    assert!(html.contains("No more schedules."), "{html}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
 async fn a_schedule_called_table_has_its_page_and_the_runs_page_by_fifty(
     pool: PgPool,
 ) -> anyhow::Result<()> {
