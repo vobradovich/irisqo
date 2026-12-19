@@ -1,0 +1,14 @@
+{#- The links of a list: its pages and its filters. `swap` goes on what holds them: the page they
+    open takes the place of the one shown, scrolled to its `top` or not (`none`), and the refresh of
+    the list in flight (`list`, the id of it) is dropped #}
+{% macro swap(list, show) %}hx-boost:inherited="true" hx-target:inherited="main" hx-select:inherited="main" hx-select-oob:inherited="#header-live" hx-swap:inherited="outerMorph show:{{ show }}" hx-sync:inherited="#{{ list }}:replace"{% endmacro %}
+{#- A page; nothing when there is none #}
+{% macro link(href, label) %}{% if let Some(href) = href %}<a href="{{ href }}" role="button" class="secondary">{{ label }}</a>{% endif %}{% endmacro %}
+{#- The choices of a filter or of a period (`FilterLink`), the current one marked #}
+{% macro segmented(label, links) %}<nav class="segmented" aria-label="{{ label }}">
+    <ul>
+      {% for f in links.iter() %}
+      <li><a href="{{ f.href }}"{% if f.current %} aria-current="page"{% endif %}>{{ f.label }}</a></li>
+      {% endfor %}
+    </ul>
+  </nav>{% endmacro %}

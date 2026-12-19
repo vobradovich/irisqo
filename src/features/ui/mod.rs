@@ -34,6 +34,7 @@ use chrono::Utc;
 use form::{Created, FormSource, JobForm, Source};
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use tracing::error;
+use url::form_urlencoded;
 use views::filters;
 
 /// No inline scripts or styles anywhere in the UI: everything comes from `/ui/assets`.
@@ -203,6 +204,30 @@ fn redirect(headers: &HeaderMap, location: &str) -> Response {
     } else {
         Redirect::to(location).into_response()
     }
+}
+
+/// A choice of a filter or of a period.
+pub struct FilterLink {
+    pub label: &'static str,
+    pub href: String,
+    pub current: bool,
+}
+
+/// Rows per page of a list.
+const PAGE_SIZE: u8 = 50;
+
+/// Cuts the rows, read with one more than `size`, to a page: is there a next one.
+#[must_use = "a page with more rows links the next one"]
+fn cut_page<T>(rows: &mut Vec<T>, size: usize) -> bool {
+    let more = rows.len() > size;
+    rows.truncate(size);
+    more
+}
+
+/// The parameters of the query of a list. Without NUL, which a text of Postgres cannot hold.
+fn query_pairs(query: Option<&str>) -> impl Iterator<Item = (Cow<'_, str>, String)> {
+    form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        .map(|(key, value)| (key, value.replace('\0', "")))
 }
 
 /// The path and query of the UI page an htmx request comes from (`HX-Current-URL`).

@@ -250,15 +250,6 @@ pub fn is_number(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// `%` and `_` of a search term match themselves in `ILIKE`.
-fn like_pattern(term: &str) -> String {
-    let escaped = term
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    format!("%{escaped}%")
-}
-
 impl StatusFilter {
     /// The list reads the finished jobs too, millions of rows: a search by URL reads a window of
     /// them. The other filters read a state table of the pending ones, searched whole.
@@ -357,7 +348,7 @@ pub async fn list(pool: &Pool<Postgres>, query: &JobQuery) -> Result<JobList, Er
         .map(str::trim)
         .filter(|s| !s.is_empty());
     // a number is a job id (or a key), not a part of every URL with a port
-    let pattern = search.filter(|s| !is_number(s)).map(like_pattern);
+    let pattern = search.filter(|s| !is_number(s)).map(super::like_pattern);
     let page = |window_from: Option<i64>| {
         sqlx::query_as::<_, JobView>(sqlx::AssertSqlSafe(sql.clone()))
             .bind(query.before)
@@ -476,9 +467,4 @@ pub async fn recent_stats(pool: &Pool<Postgres>) -> Result<RecentStats, Error> {
         .fetch_one(pool)
         .await?;
     Ok(stats)
-}
-
-#[test]
-fn like_pattern_escapes() {
-    assert_eq!(like_pattern("50%_off"), "%50\\%\\_off%");
 }

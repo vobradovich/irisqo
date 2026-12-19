@@ -14,13 +14,11 @@ use axum::{
 use chrono::Duration;
 use url::form_urlencoded;
 
-use super::{Live, Nav, back, jobs::FilterLink, server_error};
+use super::{FilterLink, Live, Nav, PAGE_SIZE, back, cut_page, query_pairs, server_error};
 use crate::{
     features::flows::{self, FlowCreate, FlowListRow, FlowRequest, FlowRow, UndeclaredFlowRow},
     models::{AppState, Error, ParamError},
 };
-
-const PAGE_SIZE: i64 = 50;
 
 pub struct FlowRowView {
     pub id: String,
@@ -114,12 +112,12 @@ struct ListParams {
 impl ListParams {
     fn parse(query: Option<&str>) -> Self {
         let (mut show, mut live, mut part, mut after) = (Show::default(), true, None, None);
-        for (key, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        for (key, value) in query_pairs(query) {
             match key.as_ref() {
                 "show" => show = Show::parse(&value),
                 "live" => live = value != "0",
                 "part" => part = Part::ALL.into_iter().find(|p| p.as_str() == value),
-                "after" if !value.is_empty() => after = Some(value.into_owned()),
+                "after" if !value.is_empty() => after = Some(value),
                 _ => {}
             }
         }
@@ -374,12 +372,11 @@ async fn load_page(state: &AppState, params: &ListParams) -> Result<Page, Error>
         |(part, _)| part,
     );
     let after = cursor.and_then(|(_, after)| after);
-    let size = PAGE_SIZE as usize;
+    let size = usize::from(PAGE_SIZE);
     let mut rows = Vec::new();
     if start == Part::Declared && params.show != Show::Undeclared {
-        let mut found = flows::db::list(pool, after, PAGE_SIZE + 1, 0).await?;
-        let more = found.len() > size;
-        found.truncate(size);
+        let mut found = flows::db::list(pool, after, i64::from(PAGE_SIZE) + 1, 0).await?;
+        let more = cut_page(&mut found, size);
         rows.extend(found.iter().map(FlowRowView::declared));
         if more {
             return Ok(Page {
@@ -395,8 +392,7 @@ async fn load_page(state: &AppState, params: &ListParams) -> Result<Page, Error>
     let room = size - rows.len();
     let after = after.filter(|_| start == Part::Undeclared);
     let mut found = flows::db::list_undeclared(pool, after, room as i64 + 1, 0).await?;
-    let more = found.len() > room;
-    found.truncate(room);
+    let more = cut_page(&mut found, room);
     rows.extend(found.iter().map(FlowRowView::undeclared));
     let next = more.then(|| {
         let last = rows.last().filter(|r| !r.declared).map(|r| r.id.clone());
@@ -424,6 +420,7 @@ async fn load(state: &AppState, params: &ListParams) -> Result<FlowsList, Error>
             })
             .collect(),
         empty: match params.show {
+            _ if cursor.is_some() => "No more flows.",
             Show::Declared => "No declared flows. Declare one with New flow.",
             Show::Undeclared => "No jobs wait in an undeclared flow.",
             Show::All => "No flows. Declare one with New flow, or give a job a flow.",

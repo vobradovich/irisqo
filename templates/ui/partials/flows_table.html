@@ -1,5 +1,6 @@
 {% import "ui/partials/copy.html" as c -%}
 {% import "ui/partials/icons.html" as i -%}
+{% import "ui/partials/links.html" as l -%}
 <div id="flows"{% if list.live %} hx-get="{{ list.resume_href }}" hx-trigger="every 2s" hx-sync="drop" hx-swap="outerMorph"{% endif %} hx-target:inherited="this" hx-select:inherited="#flows" hx-swap:inherited="outerMorph">
   <div class="table-wrap flows-wrap" tabindex="0" role="region" aria-label="Flows">
     {% if list.rows.is_empty() %}
@@ -34,8 +35,8 @@
     </table>
     {% endif %}
   </div>
-  <nav class="pager" aria-label="Pages" hx-boost:inherited="true" hx-target:inherited="main" hx-select:inherited="main" hx-select-oob:inherited="#header-live" hx-swap:inherited="outerMorph show:top" hx-sync:inherited="#flows:replace">
-    {% if let Some(href) = list.first_href %}<a href="{{ href }}" role="button" class="secondary">First</a>{% endif %}
-    {% if let Some(href) = list.next_href %}<a href="{{ href }}" role="button" class="secondary">Next</a>{% endif %}
+  <nav class="pager" aria-label="Pages" {{ l::swap("flows", "top") }}>
+    {{ l::link(list.first_href, "First") }}
+    {{ l::link(list.next_href, "Next") }}
   </nav>
 </div>

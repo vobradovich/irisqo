@@ -1,6 +1,7 @@
 {% extends "ui/layout.html" %}
 {% import "ui/partials/copy.html" as c %}
 {% import "ui/partials/history_toggle.html" as h %}
+{% import "ui/partials/links.html" as l %}
 {% block title %}Schedule {{ s.row.id }}{% endblock %}
 {% block content %}
 {% let href = s.row.href -%}
@@ -11,7 +12,7 @@
     <h1>Schedule <span class="mono">{{ s.row.id }}</span>{{ c::copy(s.row.id, "schedule id") }}</h1>
     <span class="{{ s.row.state.class() }}">{{ s.row.state.label() }}</span>
     <div class="actions push">
-      <form method="post" action="{{ href }}/run" hx-post="{{ href }}/run" hx-confirm="Run schedule {{ s.row.id|short_id }} now? Its next run keeps its time.">
+      <form method="post" action="{{ href }}/run" hx-post="{{ href }}/run" hx-confirm="Run schedule {{ s.row.id }} now? Its next run keeps its time.">
         <button type="submit">Run now</button>
       </form>
       {% if s.row.state.can_pause() %}
@@ -20,7 +21,7 @@
       <form method="post" action="{{ href }}/resume" hx-post="{{ href }}/resume"><button type="submit" class="secondary">Resume</button></form>
       {% endif %}
       <a href="{{ href }}/edit" role="button" class="secondary">Edit</a>
-      <form method="post" action="{{ href }}/delete" hx-post="{{ href }}/delete" hx-confirm="Delete schedule {{ s.row.id|short_id }} and its pending run?">
+      <form method="post" action="{{ href }}/delete" hx-post="{{ href }}/delete" hx-confirm="Delete schedule {{ s.row.id }} and its pending run?">
         <button type="submit" class="secondary danger">Delete</button>
       </form>
     </div>
@@ -44,13 +45,7 @@
   <article class="card schedule-history">
     <h2>History</h2>
     <div class="filters">
-      <nav class="segmented" aria-label="Period">
-        <ul>
-          {% for p in h.periods %}
-          <li><a href="{{ p.href }}"{% if p.current %} aria-current="page"{% endif %}>{{ p.label }}</a></li>
-          {% endfor %}
-        </ul>
-      </nav>
+      {{ l::segmented("Period", h.periods) }}
       {% let steps = h.steps %}{% let range = h.range %}{% include "ui/partials/period_nav.html" %}
     </div>
 
@@ -93,8 +88,8 @@
     </section>
     {% endif %}
     <nav class="pager" aria-label="Pages of runs">
-      {% if let Some(h) = s.newest_href %}<a href="{{ h }}" role="button" class="secondary">Newest</a>{% endif %}
-      {% if let Some(h) = s.older_href %}<a href="{{ h }}" role="button" class="secondary">Older</a>{% endif %}
+      {{ l::link(s.newest_href, "Newest") }}
+      {{ l::link(s.older_href, "Older") }}
     </nav>
   </article>
 </div>

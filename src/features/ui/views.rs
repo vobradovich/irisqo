@@ -469,7 +469,7 @@ pub fn schedule_path(id: &str) -> String {
 }
 
 /// Template filters for one field: `{{ at|utc }}`, `{{ id|short_id }}`. An absent
-/// value (`None`) is rendered empty, or `-` for the short ids.
+/// value (`None`) is rendered empty, or `-` for a short instance id.
 pub mod filters {
     use askama::{Result, Values};
     use chrono::{DateTime, Utc};
@@ -533,10 +533,10 @@ pub mod filters {
             .map_or_else(|| "-".to_owned(), super::short_instance))
     }
 
-    /// `01JC…K7Q`, `-` for none.
+    /// `01JC…K7Q`.
     #[askama::filter_fn]
     pub fn short_id(id: impl Text, _: &dyn Values) -> Result<String> {
-        Ok(id.text().map_or_else(|| "-".to_owned(), super::short_id))
+        Ok(super::short_id(id.text().unwrap_or_default()))
     }
 
     /// The page of the schedule with this id.
