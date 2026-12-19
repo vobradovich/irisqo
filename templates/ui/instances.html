@@ -1,18 +1,13 @@
 {% extends "ui/layout.html" %}
+{% import "ui/partials/links.html" as l %}
 {% block title %}Instances{% endblock %}
 {% block content %}
 <div class="page-head">
   <h1>Instances</h1>
 </div>
 <p class="muted">The irisqo processes sharing this queue. Each sends a heartbeat every {{ heartbeat_secs }} s; one silent for {{ expire_secs }} s is stopped and its jobs go back to the queue.</p>
-<div class="filters" hx-boost:inherited="true" hx-target:inherited="main" hx-select:inherited="main" hx-select-oob:inherited="#header-live" hx-swap:inherited="outerMorph show:none" hx-sync:inherited="#instances:replace">
-  <nav class="segmented" aria-label="Show">
-    <ul>
-      {% for f in filters %}
-      <li><a href="{{ f.href }}"{% if f.current %} aria-current="page"{% endif %}>{{ f.label }}</a></li>
-      {% endfor %}
-    </ul>
-  </nav>
+<div class="filters" {{ l::swap("instances", "none") }}>
+  {{ l::segmented("Show", filters) }}
 </div>
 {% include "ui/partials/instances_table.html" %}
 {% endblock %}

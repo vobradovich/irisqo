@@ -1,19 +1,14 @@
 {% extends "ui/layout.html" %}
+{% import "ui/partials/links.html" as l %}
 {% block title %}Jobs{% endblock %}
 {% block content %}
 <div class="page-head">
   <h1>Jobs</h1>
-  <a href="/ui/jobs/new" role="button"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>New job</a>
+  {% include "ui/partials/new_job_link.html" %}
 </div>
 
-<div class="filters" hx-boost:inherited="true" hx-target:inherited="main" hx-select:inherited="main" hx-select-oob:inherited="#header-live" hx-swap:inherited="outerMorph show:none" hx-sync:inherited="#jobs-live:replace">
-  <nav class="segmented" aria-label="Status">
-    <ul>
-      {% for f in list.filters %}
-      <li><a href="{{ f.href }}"{% if f.current %} aria-current="page"{% endif %}>{{ f.label }}</a></li>
-      {% endfor %}
-    </ul>
-  </nav>
+<div class="filters" {{ l::swap("jobs-live", "none") }}>
+  {{ l::segmented("Status", list.filters) }}
   <search>
     {#- the list follows the search 300 ms after the last key, the source at once; only the list is
         swapped, so the field keeps its focus, and the address follows without a history entry #}

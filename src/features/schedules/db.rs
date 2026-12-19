@@ -470,10 +470,33 @@ const VIEW: &str = "
         ORDER BY j2.id DESC LIMIT 1
     ) AS lp ON true";
 
-pub async fn list_view(pool: &Pool<Postgres>, limit: i32) -> Result<Vec<ScheduleView>, Error> {
-    let sql = format!("{VIEW} ORDER BY s.schedule_id DESC LIMIT $1");
+#[derive(Debug, Clone, Copy)]
+pub struct ScheduleQuery<'a> {
+    /// A part of the id or of the URL, in any case; empty: every schedule.
+    pub search: &'a str,
+    /// Keyset paging: the schedules after this id, in the order of the list.
+    pub after: Option<&'a str>,
+    pub limit: i32,
+}
+
+/// By id, as the API lists them.
+pub async fn list_view(
+    pool: &Pool<Postgres>,
+    query: ScheduleQuery<'_>,
+) -> Result<Vec<ScheduleView>, Error> {
+    // the page is cut first: the runs are read for its schedules only, not for every match
+    let sql = format!(
+        "{VIEW} WHERE s.schedule_id IN (
+            SELECT schedule_id FROM schedules
+            WHERE ($1::text IS NULL OR schedule_id > $1)
+              AND (schedule_id ILIKE $2 OR meta->>'url' ILIKE $2)
+            ORDER BY schedule_id LIMIT $3)
+        ORDER BY s.schedule_id"
+    );
     let rows = sqlx::query_as::<_, ScheduleView>(sqlx::AssertSqlSafe(sql))
-        .bind(limit)
+        .bind(query.after)
+        .bind(db::like_pattern(query.search))
+        .bind(query.limit)
         .fetch_all(pool)
         .await?;
     Ok(rows)

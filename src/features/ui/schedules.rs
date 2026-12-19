@@ -13,9 +13,8 @@ use chrono::{DateTime, Duration, Utc};
 use url::form_urlencoded;
 
 use super::{
-    Live, Nav, back, is_htmx,
-    jobs::FilterLink,
-    not_found, redirect, server_error,
+    FilterLink, Live, Nav, PAGE_SIZE, back, cut_page, is_htmx, not_found, query_pairs, redirect,
+    server_error,
     stats::{Chart, ChartOf, Period, Step, Totals, fill, steps, when},
     views::{
         BODY_MAX, JobRowView, RequestView, filters, method_url, relative, rule_time, schedule_path,
@@ -27,7 +26,9 @@ use crate::{
         self,
         jobview::{JobStatus, RunsIn},
     },
-    features::schedules::{self, JobSchedule, ScheduleRule, ScheduleView, db::ScheduleDetail},
+    features::schedules::{
+        self, JobSchedule, ScheduleQuery, ScheduleRule, ScheduleView, db::ScheduleDetail,
+    },
     models::{AppState, Error},
 };
 
@@ -219,39 +220,128 @@ impl ScheduleRowView {
     }
 }
 
+/// `?q=` searches the id and the URL, `?after=<schedule id>` pages the list, `?live=0` pauses
+/// the updates.
+#[derive(Debug, Clone)]
+struct ListParams {
+    q: String,
+    after: Option<String>,
+    live: bool,
+}
+
+impl ListParams {
+    fn parse(query: Option<&str>) -> Self {
+        let mut params = ListParams {
+            q: String::new(),
+            after: None,
+            live: true,
+        };
+        for (key, value) in query_pairs(query) {
+            match &*key {
+                "q" => params.q = value.trim().to_owned(),
+                "after" if !value.is_empty() => params.after = Some(value),
+                "live" => params.live = value != "0",
+                _ => {}
+            }
+        }
+        params
+    }
+
+    fn href(&self) -> String {
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        if !self.q.is_empty() {
+            query.append_pair("q", &self.q);
+        }
+        if let Some(after) = &self.after {
+            query.append_pair("after", after);
+        }
+        if !self.live {
+            query.append_pair("live", "0");
+        }
+        match query.finish() {
+            q if q.is_empty() => "/ui/schedules".to_owned(),
+            q => format!("/ui/schedules?{q}"),
+        }
+    }
+
+    /// The page of this search that starts after the schedule `after`.
+    fn page(&self, after: Option<String>) -> String {
+        ListParams {
+            after,
+            ..self.clone()
+        }
+        .href()
+    }
+
+    /// The switch of the header: this page with the updates on or off.
+    fn live_switch(&self) -> Live {
+        let paused = ListParams {
+            live: false,
+            ..self.clone()
+        };
+        let live = ListParams {
+            live: true,
+            ..self.clone()
+        };
+        Live::new(self.live, 2, &paused.href(), &live.href())
+    }
+}
+
+/// The list as the request asks for it, and the links to change it.
+pub struct SchedulesList {
+    pub q: String,
+    /// Refreshed every 2 s unless the updates are paused: a page starts after an id, so a new
+    /// schedule does not move it.
+    pub live: bool,
+    /// This page: what it refreshes from.
+    pub page_href: String,
+    pub first_href: Option<String>,
+    pub next_href: Option<String>,
+    pub rows: Vec<ScheduleRowView>,
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "ui/schedules.html")]
 pub struct SchedulesPage {
     nav: Nav,
-    rows: Vec<ScheduleRowView>,
-    /// Refreshed every 2 s unless the updates are paused (`?live=0`).
-    live: bool,
+    list: SchedulesList,
 }
 
-async fn load(state: &AppState) -> Result<Vec<ScheduleRowView>, Error> {
+async fn load(state: &AppState, params: &ListParams) -> Result<SchedulesList, Error> {
     let now = Utc::now();
-    let rows = schedules::list_view(&state.pool, 200).await?;
-    Ok(rows
+    let query = ScheduleQuery {
+        search: &params.q,
+        after: params.after.as_deref(),
+        limit: i32::from(PAGE_SIZE) + 1,
+    };
+    let mut schedules = schedules::list_view(&state.pool, query).await?;
+    let more = cut_page(&mut schedules, PAGE_SIZE.into());
+    let rows: Vec<_> = schedules
         .iter()
         .map(|row| ScheduleRowView::new(row, now))
-        .collect())
+        .collect();
+    Ok(SchedulesList {
+        q: params.q.clone(),
+        live: params.live,
+        page_href: params.href(),
+        first_href: params.after.is_some().then(|| params.page(None)),
+        next_href: rows
+            .last()
+            .filter(|_| more)
+            .map(|last| params.page(Some(last.id.clone()))),
+        rows,
+    })
 }
 
 pub async fn schedules_page(
     State(state): State<Arc<AppState>>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let live = PageParams::parse(query.as_deref()).live;
-    match load(&state).await {
-        Ok(rows) => SchedulesPage {
-            nav: Nav::new(&state, "schedules").with_live(Live::new(
-                live,
-                2,
-                "/ui/schedules?live=0",
-                "/ui/schedules",
-            )),
-            rows,
-            live,
+    let params = ListParams::parse(query.as_deref());
+    match load(&state, &params).await {
+        Ok(list) => SchedulesPage {
+            nav: Nav::new(&state, "schedules").with_live(params.live_switch()),
+            list,
         }
         .into_response(),
         Err(err) => server_error(&err),
@@ -264,9 +354,6 @@ enum Action {
     Resume,
     Delete,
 }
-
-/// Runs per page.
-const RUNS_PAGE: u8 = 50;
 
 /// A run in the list of its schedule.
 pub struct RunView {
@@ -446,21 +533,19 @@ impl HistoryView {
 impl ScheduleDetailView {
     fn new(
         detail: &ScheduleDetail,
-        runs: &[db::jobview::JobView],
+        mut runs: Vec<db::jobview::JobView>,
         history: HistoryView,
         params: &PageParams,
         now: DateTime<Utc>,
     ) -> Self {
         let view = &detail.view;
         let id = view.schedule_id.as_str();
-        let page = usize::from(RUNS_PAGE);
-        let more = runs.len() > page;
+        let more = cut_page(&mut runs, PAGE_SIZE.into());
         let tz = JobSchedule::from_row(&view.rule, &view.tz, view.until)
             .map_or(jiff::tz::TimeZone::UTC, |schedule| schedule.tz);
         let clock = RunClock::new(&tz, now);
         let runs: Vec<RunView> = runs
             .iter()
-            .take(page)
             .map(|job| {
                 let (rule_at, rule_title) = clock.rule_at(job.rule_at);
                 RunView {
@@ -531,13 +616,13 @@ async fn load_detail(
             id,
             params.before,
             runs_in,
-            i32::from(RUNS_PAGE) + 1
+            i32::from(PAGE_SIZE) + 1
         ),
         db::stats::run_slots(&state.pool, id, since, step, until),
     )?;
     Ok(detail.map(|detail| {
         let history = HistoryView::new(id, &slots, params, since, now);
-        ScheduleDetailView::new(&detail, &runs, history, params, now)
+        ScheduleDetailView::new(&detail, runs, history, params, now)
     }))
 }
 

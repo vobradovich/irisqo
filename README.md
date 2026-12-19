@@ -325,6 +325,7 @@ The UI checks `Sec-Fetch-Site` on writes and falls back to comparing `Origin` wi
   and masked headers. Re-enter masked values if the target origin changes. Reopen the form if another
   edit changed the schedule.
 - **Schedules** shows each rule, state, next run and last run. Run now, pause, resume, edit or delete.
+  Search by a part of the ID or URL; the list shows 50 schedules per page.
   Open a schedule for its declaration, history chart and runs, newest first. Runs show the scheduled
   time in the schedule's time zone or “run now”. Expand a run for its history. Choose 1 hour, 6 hours, 24 hours or 7 days.
 - **Flows** shows limits and waiting jobs. Up to 12 slots appear as segments. Larger limits use a progress bar. Create, edit, pause, resume or delete a flow.

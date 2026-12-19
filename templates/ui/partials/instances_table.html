@@ -1,4 +1,5 @@
 {% import "ui/partials/copy.html" as c -%}
+{% import "ui/partials/links.html" as l -%}
 <div id="instances"{% if list.live %} hx-get="{{ list.resume_href }}" hx-select="#instances" hx-trigger="every 5s" hx-sync="drop" hx-swap="outerMorph"{% endif %}>
   <div class="table-wrap" tabindex="0" role="region" aria-label="Instances">
     {% if list.rows.is_empty() %}
@@ -24,8 +25,8 @@
     </table>
     {% endif %}
   </div>
-  <nav class="pager" aria-label="Pages" hx-boost:inherited="true" hx-target:inherited="main" hx-select:inherited="main" hx-select-oob:inherited="#header-live" hx-swap:inherited="outerMorph show:top" hx-sync:inherited="#instances:replace">
-    {% if let Some(href) = list.newest_href %}<a href="{{ href }}" role="button" class="secondary">Newest</a>{% endif %}
-    {% if let Some(href) = list.older_href %}<a href="{{ href }}" role="button" class="secondary">Older</a>{% endif %}
+  <nav class="pager" aria-label="Pages" {{ l::swap("instances", "top") }}>
+    {{ l::link(list.newest_href, "Newest") }}
+    {{ l::link(list.older_href, "Older") }}
   </nav>
 </div>

@@ -23,3 +23,17 @@ pub async fn begin_read(
 pub fn is_past_deadline(err: &sqlx::Error) -> bool {
     matches!(err, sqlx::Error::Database(err) if err.code().as_deref() == Some("57014"))
 }
+
+/// `%` and `_` of a search term match themselves in `ILIKE`.
+pub(crate) fn like_pattern(term: &str) -> String {
+    let escaped = term
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+#[test]
+fn like_pattern_escapes() {
+    assert_eq!(like_pattern("50%_off"), "%50\\%\\_off%");
+}

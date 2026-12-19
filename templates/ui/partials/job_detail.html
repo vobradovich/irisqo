@@ -37,8 +37,9 @@
     <div><dt>Retry policy</dt><dd>{{ job.request.retry_policy }}</dd></div>
     <div><dt>Timeout</dt><dd>{{ job.request.timeout }}</dd></div>
     <div class="wide"><dt>Key</dt><dd class="copyable">{% if let Some(k) = job.row.key %}<span class="trunc mono" title="{{ k }}">{{ k }}</span>{{ c::copy(k, "key") }}{% else %}-{% endif %}</dd></div>
-    <div><dt>Schedule</dt><dd class="copyable mono">{% if let Some(s) = job.row.schedule_id %}<a href="{{ s|schedule_href }}" title="{{ s }}">{{ s|short_id }}</a>{{ c::copy(s, "schedule id") }}{% else %}-{% endif %}</dd></div>
+    <div class="wide"><dt>Schedule</dt><dd class="copyable mono">{% if let Some(s) = job.row.schedule_id %}<a href="{{ s|schedule_href }}" class="trunc" title="{{ s }}">{{ s }}</a>{{ c::copy(s, "schedule id") }}{% else %}-{% endif %}</dd></div>
     {% if let Some((at, title)) = job.rule_at %}<div><dt>Rule time</dt><dd title="{{ title }}">{{ at }}</dd></div>{% endif %}
+    <div><dt>Duration</dt><dd title="Duration of the last attempt">{% if let Some(took) = job.row.took %}{{ took }}{% else %}-{% endif %}</dd></div>
     {% if let Some(f) = job.request.flow_key %}<div><dt>Flow</dt><dd class="copyable"><span class="trunc mono" title="{{ f }}">{{ f }}</span>{{ c::copy(f, "flow key") }}</dd></div>{% endif %}
     {% if let Some(parent) = job.row.parent_id %}<div><dt>Callback of</dt><dd class="mono"><a href="/ui/jobs/{{ parent }}">#{{ parent }}</a>{% if let Some(callback) = job.callback_of %} · {{ callback }}{% endif %}</dd></div>{% else %}{% if let Some(callback) = job.callback_of %}<div><dt>Callback of</dt><dd class="muted">a deleted job · {{ callback }}</dd></div>{% endif %}{% endif %}
     <div><dt>Trace</dt><dd class="copyable mono">

@@ -1,5 +1,6 @@
 {% import "ui/partials/copy.html" as c -%}
 {% import "ui/partials/history_toggle.html" as h -%}
+{% import "ui/partials/links.html" as l -%}
 <div id="jobs-live"{% if list.live %} hx-get="{{ list.resume_href }}" hx-select="#jobs-live" hx-trigger="every {{ list.every }}s" hx-sync="drop" hx-swap="outerMorph"{% endif %}>
   <p class="sr-only" role="status">{{ list.summary }}</p>
   <section id="stats" class="stats" aria-label="Queue">
@@ -29,7 +30,7 @@
           {%- if let Some(parent) = job.parent_id %}
           <span class="mono muted" title="callback of #{{ parent }}"><span class="sr-only">Callback of </span><a href="/ui/jobs/{{ parent }}"><span aria-hidden="true">↳ </span>#{{ parent }}</a></span>
           {%- else %}
-          <span class="cell-copy"><span class="sr-only">Schedule </span><span class="mono muted" title="{{ job.schedule_id|or_empty }}">{{ job.schedule_id|short_id }}</span>{% if let Some(s) = job.schedule_id %}{{ c::copy(s, "schedule id") }}{% endif %}</span>
+          <span class="cell-copy"><span class="sr-only">Schedule </span>{% if let Some(s) = job.schedule_id %}<span class="mono muted trunc" title="{{ s }}">{{ s }}</span>{{ c::copy(s, "schedule id") }}{% else %}<span class="muted">-</span>{% endif %}</span>
           {%- endif %}
         </div>
         {#- the summary lies under the row: the links and the copy buttons stay out of it #}
@@ -42,10 +43,10 @@
     {% endif %}
   </section>
 
-  <nav class="pager" aria-label="Pages" hx-boost:inherited="true" hx-target:inherited="main" hx-select:inherited="main" hx-select-oob:inherited="#header-live" hx-swap:inherited="outerMorph show:top" hx-sync:inherited="#jobs-live:replace">
-    {% if let Some(href) = list.newest_href %}<a href="{{ href }}" role="button" class="secondary">Newest</a>{% endif %}
-    {% if let Some(href) = list.older_href %}<a href="{{ href }}" role="button" class="secondary">Older</a>{% endif %}
+  <nav class="pager" aria-label="Pages" {{ l::swap("jobs-live", "top") }}>
+    {{ l::link(list.newest_href, "Newest") }}
+    {{ l::link(list.older_href, "Older") }}
     {% if let Some(note) = list.searched_note %}<small class="muted">{{ note }}</small>{% endif %}
-    {% if let Some(href) = list.further_href %}<a href="{{ href }}" role="button" class="secondary">Search older jobs</a>{% endif %}
+    {{ l::link(list.further_href, "Search older jobs") }}
   </nav>
 </div>

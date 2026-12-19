@@ -1,4 +1,4 @@
-pub use db::{ScheduleView, advance, list_view, pause, resume};
+pub use db::{ScheduleQuery, ScheduleView, advance, list_view, pause, resume};
 pub use http::routes;
 pub use job_schedule::{JobSchedule, ScheduleRule};
 pub use schedule_row::ScheduleRow;
