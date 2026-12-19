@@ -3,9 +3,13 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::StatusCode;
-use opentelemetry::{KeyValue, Value, trace::SpanId};
+use irisqo::otel::metrics::{Metrics, metrics};
+use opentelemetry::{KeyValue, Value, metrics::MeterProvider as _, trace::SpanId};
 use opentelemetry_sdk::{
-    metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics},
+    metrics::{
+        InMemoryMetricExporter, SdkMeterProvider,
+        data::{AggregatedMetrics, MetricData, ResourceMetrics},
+    },
     trace::{InMemorySpanExporter, SpanData},
 };
 use sqlx::PgPool;
@@ -283,7 +287,7 @@ async fn http_and_queue_metrics(pool: PgPool) -> anyhow::Result<()> {
     let trace_id = random_trace_id();
     create_traced(&state, addr, &format!("http://{addr}/echo"), &trace_id).await;
     common::run_enqueued(&state).await;
-    irisqo::services::queuestats::record(&state).await;
+    irisqo::services::queuestats::record(&state, metrics()).await;
     // the receiver's server span ends after the client got the response
     wait_spans(&trace_id, "POST /echo", 1).await;
 
@@ -351,7 +355,7 @@ async fn the_prometheus_exporter_serves_the_metrics(pool: PgPool) -> anyhow::Res
     .await;
     assert_eq!(created.status(), StatusCode::CREATED);
     common::run_enqueued(&state).await;
-    irisqo::services::queuestats::record(&state).await;
+    irisqo::services::queuestats::record(&state, metrics()).await;
 
     let url = format!("http://{addr}/metrics");
     let response = common::request(&state, hyper::Method::GET, &url).await;
@@ -369,6 +373,8 @@ async fn the_prometheus_exporter_serves_the_metrics(pool: PgPool) -> anyhow::Res
         "# TYPE irisqo_jobs_in_flight gauge",
         "# TYPE irisqo_queue_depth gauge",
         "# TYPE irisqo_queue_lag_seconds gauge",
+        "# TYPE irisqo_queue_wait_seconds gauge",
+        "irisqo_queue_wait_seconds{flow_paused=\"false\"",
         "# TYPE http_server_request_duration_seconds histogram",
     ] {
         assert!(text.contains(line), "no {line:?} in\n{text}");
@@ -380,6 +386,63 @@ async fn the_prometheus_exporter_serves_the_metrics(pool: PgPool) -> anyhow::Res
     let url = format!("http://{worker_addr}/metrics");
     let response = common::request(&worker, hyper::Method::GET, &url).await;
     assert_eq!(response.status(), StatusCode::OK);
+    Ok(())
+}
+
+/// On a meter of its own: the global gauges are shared by the tests of the process.
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn the_queue_gauges_stop_when_the_queue_cannot_be_counted_and_come_back(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let exporter = InMemoryMetricExporter::default();
+    let provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter.clone())
+        .build();
+    let metrics = Metrics::new(&provider.meter("test"));
+    for (rename, exported) in [
+        (None, true),
+        (Some("ALTER TABLE waiting RENAME TO gone"), false),
+        (Some("ALTER TABLE gone RENAME TO waiting"), true),
+    ] {
+        if let Some(rename) = rename {
+            sqlx::query(rename).execute(&pool).await?;
+        }
+        irisqo::services::queuestats::record(&state, &metrics).await;
+        exporter.reset();
+        provider.force_flush()?;
+        let finished = exporter.get_finished_metrics()?;
+        for name in [
+            "irisqo.queue.depth",
+            "irisqo.queue.lag",
+            "irisqo.queue.wait",
+        ] {
+            let points = points(&finished, name);
+            assert_eq!(!points.is_empty(), exported, "{name} after {rename:?}");
+        }
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn a_scheduler_exports_its_expiry_counters_before_anything_expires(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state(pool);
+    let addr = common::spawn_app(&state).await;
+    // stopped before its first tick: nothing has expired
+    state.shutdown_token.cancel();
+    irisqo::services::schedulerservice::SchedulerService::new(state.clone())
+        .run()
+        .await;
+    let url = format!("http://{addr}/metrics");
+    let text = common::text(common::request(&state, hyper::Method::GET, &url).await).await;
+    for name in [
+        "irisqo_locks_expired_total{",
+        "irisqo_instances_expired_total{",
+    ] {
+        assert!(text.contains(name), "no {name:?} in\n{text}");
+    }
     Ok(())
 }
 

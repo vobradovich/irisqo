@@ -406,6 +406,9 @@ oldest due job), `instances`; `processed_24h` and `failed_24h` are the sums of t
 due row of `scheduled`; `waiting` is left out. The same numbers go to `irisqo.queue.depth{state}` and
 `irisqo.queue.lag`.
 
+`db::stats::queue_waits`: the age of the oldest row of `waiting`, of the flows not paused and of the paused ones, for
+`irisqo.queue.wait{flow.paused}`. Only the scheduler asks, every 15 s: it joins every row of `waiting` to `flows`.
+
 ## Postgres settings
 
 A queue of thousands of jobs a second needs `autovacuum_naptime = 10s` (the default is 1 min). The queue
