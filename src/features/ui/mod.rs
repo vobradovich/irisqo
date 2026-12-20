@@ -220,14 +220,6 @@ pub struct FilterLink {
 /// Rows per page of a list.
 const PAGE_SIZE: u8 = 50;
 
-/// Cuts the rows, read with one more than `size`, to a page: is there a next one.
-#[must_use = "a page with more rows links the next one"]
-fn cut_page<T>(rows: &mut Vec<T>, size: usize) -> bool {
-    let more = rows.len() > size;
-    rows.truncate(size);
-    more
-}
-
 /// The parameters of the query of a list. Without NUL, which a text of Postgres cannot hold.
 fn query_pairs(query: Option<&str>) -> impl Iterator<Item = (Cow<'_, str>, String)> {
     form_urlencoded::parse(query.unwrap_or_default().as_bytes())

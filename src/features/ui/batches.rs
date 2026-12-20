@@ -13,9 +13,10 @@ use chrono::{DateTime, Utc};
 use url::form_urlencoded;
 
 use super::{
-    FilterLink, Live, Nav, PAGE_SIZE, back, cut_page, not_found, query_pairs, server_error,
+    FilterLink, Live, Nav, PAGE_SIZE, back, not_found, query_pairs, server_error,
     views::{CallbackView, JobRowView, filters, relative, utc},
 };
+use crate::models::cut_page;
 use crate::{
     db::jobview::{self, JobStatus, is_number},
     features::batches::{
@@ -74,7 +75,7 @@ impl BatchView {
     }
 }
 
-/// `?state=` filters, `?q=` searches the whole key or the id, `?before=<id>` pages the list,
+/// `?state=` filters, `?q=` searches the whole key or the id, `?cursor=<id>` pages the list,
 /// `?live=0` pauses the updates.
 #[derive(Debug, Clone)]
 struct ListParams {
@@ -95,12 +96,10 @@ impl ListParams {
         for (key, value) in query_pairs(query) {
             match &*key {
                 "state" => {
-                    params.state = [BatchState::Open, BatchState::Finished]
-                        .into_iter()
-                        .find(|s| s.as_str() == value);
+                    params.state = BatchState::ALL.into_iter().find(|s| s.as_str() == value);
                 }
                 "q" => params.q = value.trim().to_owned(),
-                "before" => params.before = value.parse().ok(),
+                "cursor" => params.before = value.parse().ok(),
                 "live" => params.live = value != "0",
                 _ => {}
             }
@@ -117,7 +116,7 @@ impl ListParams {
             query.append_pair("q", &self.q);
         }
         if let Some(before) = self.before {
-            query.append_pair("before", &before.to_string());
+            query.append_pair("cursor", &before.to_string());
         }
         if !self.live {
             query.append_pair("live", "0");
@@ -181,7 +180,6 @@ async fn load(state: &AppState, params: &ListParams) -> Result<BatchesList, Erro
         find: (!q.is_empty()).then(|| id.map_or(Find::Key(q), |id| Find::KeyOrId(q, id))),
         before: params.before,
         limit: i32::from(PAGE_SIZE) + 1,
-        offset: 0,
     };
     let mut batches = batches::db::list(&state.pool, &query).await?;
     let more = cut_page(&mut batches, PAGE_SIZE.into());
@@ -236,7 +234,7 @@ pub async fn batches_page(
     }
 }
 
-/// `?status=` filters the jobs, `?after=<job id>` pages them, `?live=0` pauses the updates.
+/// `?status=` filters the jobs, `?cursor=<job id>` pages them, `?live=0` pauses the updates.
 #[derive(Debug, Clone, Copy)]
 struct PageParams {
     status: Option<JobStatus>,
@@ -254,9 +252,12 @@ impl PageParams {
         for (key, value) in query_pairs(query) {
             match &*key {
                 "status" => {
-                    params.status = JobStatus::KNOWN.into_iter().find(|s| s.as_str() == value);
+                    params.status = JobStatus::KNOWN
+                        .iter()
+                        .copied()
+                        .find(|s| s.as_str() == value);
                 }
-                "after" => params.after = value.parse().ok(),
+                "cursor" => params.after = value.parse().ok(),
                 "live" => params.live = value != "0",
                 _ => {}
             }
@@ -271,7 +272,7 @@ impl PageParams {
             query.push(format!("status={status}"));
         }
         if let Some(after) = self.after {
-            query.push(format!("after={after}"));
+            query.push(format!("cursor={after}"));
         }
         if !self.live {
             query.push("live=0".to_owned());
@@ -333,7 +334,7 @@ async fn load_batch(
     let more = cut_page(&mut jobs, PAGE_SIZE.into());
     let jobs: Vec<_> = jobs.iter().map(|job| JobRowView::new(job, now)).collect();
     let filters = std::iter::once(None)
-        .chain(JobStatus::KNOWN.into_iter().map(Some))
+        .chain(JobStatus::KNOWN.iter().copied().map(Some))
         .map(|status| FilterLink {
             label: status.map_or("All", JobStatus::label),
             href: PageParams {

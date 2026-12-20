@@ -42,20 +42,27 @@ paths:
           format: int32
           maximum: 100
           minimum: 1
-      - name: offset
+      - name: cursor
         in: query
-        description: Rows to skip, 0 when absent.
+        description: The `next_cursor` of the previous page.
         required: false
         schema:
           type: integer
-          format: int32
+          format: int64
+          minimum: 1
       responses:
         '200':
           description: A page of batches
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/PagingResult_Batch'
+                $ref: '#/components/schemas/CursorPage_Batch'
+        '400':
+          description: Invalid parameters
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
     post:
       tags:
       - batches
@@ -162,9 +169,7 @@ paths:
     get:
       tags:
       - batches
-      summary: |-
-        The jobs of a batch with their status, by id. A page with fewer jobs than `limit` is the last
-        one; otherwise the next page is the one `after` the last job of this one.
+      summary: The jobs of a batch as they are now, oldest first, without their `body`.
       operationId: list_batch_jobs
       parameters:
       - name: id
@@ -191,20 +196,21 @@ paths:
           - failed
           - cancelled
           - unknown
-      - name: after
+      - name: cursor
         in: query
-        description: 'The id of the last job of the previous page: the page starts after it.'
+        description: The `next_cursor` of the previous page.
         required: false
         schema:
           type: integer
           format: int64
+          minimum: 1
       - name: limit
         in: query
         description: 'The size of a page: 100 when absent, 1000 at most.'
         required: false
         schema:
           type: integer
-          format: int64
+          format: int32
           maximum: 1000
           minimum: 1
       responses:
@@ -213,9 +219,13 @@ paths:
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/BatchJobRow'
+                $ref: '#/components/schemas/CursorPage_JobRow'
+        '400':
+          description: Invalid parameters
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '404':
           description: No such batch
           content:
@@ -229,27 +239,34 @@ paths:
       summary: A page of the declared flows by name.
       operationId: list_flows
       parameters:
+      - name: cursor
+        in: query
+        description: The `next_cursor` of the previous page.
+        required: false
+        schema:
+          type: string
       - name: limit
         in: query
-        description: 'Page size: 10 when absent, 100 for the history.'
+        description: 'The size of a page: 100 when absent, 1000 at most.'
         required: false
         schema:
           type: integer
           format: int32
-      - name: offset
-        in: query
-        description: Rows to skip, 0 when absent.
-        required: false
-        schema:
-          type: integer
-          format: int32
+          maximum: 1000
+          minimum: 1
       responses:
         '200':
           description: A page of flows
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/PagingResult_FlowRow'
+                $ref: '#/components/schemas/CursorPage_FlowRow'
+        '400':
+          description: Invalid parameters
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/flows/{id}:
     get:
       tags:
@@ -319,7 +336,9 @@ paths:
     delete:
       tags:
       - flows
-      summary: Removes the declaration. The jobs stay; the name goes back to one job at a time.
+      summary: |-
+        Removes the declaration. The jobs stay; the name goes back to one job at a time. `204` also when the
+        flow is not declared.
       operationId: delete_flow
       parameters:
       - name: id
@@ -331,8 +350,6 @@ paths:
       responses:
         '204':
           description: Deleted
-        '404':
-          description: No such flow
   /api/v1/flows/{id}/pause:
     post:
       tags:
@@ -351,6 +368,10 @@ paths:
           description: Paused
         '404':
           description: No such flow
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/flows/{id}/resume:
     post:
       tags:
@@ -369,6 +390,10 @@ paths:
           description: Resumed
         '404':
           description: No such flow
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/instances:
     get:
       tags:
@@ -376,69 +401,125 @@ paths:
       summary: A page of the instances, newest id first.
       operationId: list_instances
       parameters:
-      - name: limit
+      - name: cursor
         in: query
-        description: 'Page size: 10 when absent, 100 for the history.'
+        description: The `next_cursor` of the previous page.
         required: false
         schema:
-          type: integer
-          format: int32
-      - name: offset
-        in: query
-        description: Rows to skip, 0 when absent.
-        required: false
-        schema:
-          type: integer
-          format: int32
-      responses:
-        '200':
-          description: A page of instances
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/PagingResult_InstanceRow'
-  /api/v1/jobs:
-    get:
-      tags:
-      - jobs
-      summary: |-
-        The children of a job (`parent_id`; callbacks today), oldest first, as `GET /jobs/{id}` gives them.
-        A page with fewer jobs than `limit` is the last one; otherwise the next page is the one
-        `after` the last job of this one.
-      operationId: list_jobs
-      parameters:
-      - name: parent_id
-        in: query
-        description: The job whose children are listed (callbacks today).
-        required: true
-        schema:
-          type: integer
-          format: int64
-      - name: after
-        in: query
-        description: 'The id of the last job of the previous page: the page starts after it.'
-        required: false
-        schema:
-          type: integer
-          format: int64
+          type: string
       - name: limit
         in: query
         description: 'The size of a page: 100 when absent, 1000 at most.'
         required: false
         schema:
           type: integer
-          format: int64
+          format: int32
           maximum: 1000
           minimum: 1
       responses:
         '200':
-          description: The children of the job
+          description: A page of instances
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/JobRow'
+                $ref: '#/components/schemas/CursorPage_InstanceRow'
+        '400':
+          description: Invalid parameters
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/jobs:
+    get:
+      tags:
+      - jobs
+      summary: |-
+        The jobs, newest first, without their `body`. A search by a part of the URL among finished jobs
+        reads a window of ids at a time: its page may have fewer jobs than `limit`, even none, and still
+        a `next_cursor`.
+      operationId: list_jobs
+      parameters:
+      - name: status
+        in: query
+        description: The jobs of one status, the `active` ones (not finished yet) or `all`, as when absent.
+        required: false
+        schema:
+          type: string
+          enum:
+          - active
+          - scheduled
+          - retrying
+          - waiting
+          - enqueued
+          - processing
+          - completed
+          - failed
+          - cancelled
+          - all
+      - name: source
+        in: query
+        description: |-
+          The runs of schedules, the callbacks (of jobs and batches), the jobs that are neither
+          (`direct`) or `any`, as when absent. The runs of a deleted schedule are `direct`.
+        required: false
+        schema:
+          type: string
+          description: Where a job comes from.
+          enum:
+          - any
+          - schedule
+          - callbacks
+          - direct
+      - name: key
+        in: query
+        description: 'The whole key: at most one job.'
+        required: false
+        schema:
+          type: string
+      - name: url
+        in: query
+        description: A part of the URL.
+        required: false
+        schema:
+          type: string
+      - name: parent_id
+        in: query
+        description: The callbacks of this job.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+      - name: cursor
+        in: query
+        description: The `next_cursor` of the previous page.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+      - name: limit
+        in: query
+        description: 'The size of a page: 100 when absent, 1000 at most.'
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 1000
+          minimum: 1
+      responses:
+        '200':
+          description: A page of jobs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CursorPage_JobRow'
+        '400':
+          description: 'Invalid parameters, or the list took too long: narrow it'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
     post:
       tags:
       - jobs
@@ -476,7 +557,7 @@ paths:
     get:
       tags:
       - jobs
-      summary: The job as it is stored; the values of the headers meant for the target are hidden.
+      summary: The job as it is stored, with its status; the values of the headers meant for the target are hidden.
       operationId: get_job
       parameters:
       - name: id
@@ -534,8 +615,16 @@ paths:
           description: Cancelled
         '404':
           description: No such job
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '409':
           description: The job is running or already processed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/jobs/{id}/history:
     get:
       tags:
@@ -550,27 +639,36 @@ paths:
         schema:
           type: integer
           format: int64
+      - name: cursor
+        in: query
+        description: The `next_cursor` of the previous page.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
       - name: limit
         in: query
-        description: 'Page size: 10 when absent, 100 for the history.'
+        description: 'The size of a page: 100 when absent, 1000 at most.'
         required: false
         schema:
           type: integer
           format: int32
-      - name: offset
-        in: query
-        description: Rows to skip, 0 when absent.
-        required: false
-        schema:
-          type: integer
-          format: int32
+          maximum: 1000
+          minimum: 1
       responses:
         '200':
-          description: A page of the history (100 rows when `limit` is absent)
+          description: A page of the history
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/PagingResult_JobHistoryRow'
+                $ref: '#/components/schemas/CursorPage_JobHistoryRow'
+        '400':
+          description: Invalid parameters
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/jobs/{id}/result:
     get:
       tags:
@@ -676,36 +774,51 @@ paths:
           description: Queued once more
         '404':
           description: No such job
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '409':
           description: The job is still pending or running
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/schedules:
     get:
       tags:
       - schedules
-      summary: A page of the schedules, by id.
+      summary: A page of the schedules, by id; the cursor is an id.
       operationId: list_schedules
       parameters:
+      - name: cursor
+        in: query
+        description: The `next_cursor` of the previous page.
+        required: false
+        schema:
+          type: string
       - name: limit
         in: query
-        description: 'Page size: 10 when absent, 100 for the history.'
+        description: 'The size of a page: 100 when absent, 1000 at most.'
         required: false
         schema:
           type: integer
           format: int32
-      - name: offset
-        in: query
-        description: Rows to skip, 0 when absent.
-        required: false
-        schema:
-          type: integer
-          format: int32
+          maximum: 1000
+          minimum: 1
       responses:
         '200':
           description: A page of schedules
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/PagingResult_ScheduleRow'
+                $ref: '#/components/schemas/CursorPage_ScheduleRow'
+        '400':
+          description: Invalid parameters
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/schedules/{id}:
     get:
       tags:
@@ -774,7 +887,9 @@ paths:
     delete:
       tags:
       - schedules
-      summary: Deletes the schedule with its pending run (the runs that are done stay).
+      summary: |-
+        Deletes the schedule with its pending run (the runs that are done stay); `204` also when there is
+        no such schedule.
       operationId: delete_schedule
       parameters:
       - name: id
@@ -786,8 +901,6 @@ paths:
       responses:
         '204':
           description: Deleted
-        '404':
-          description: No such schedule
   /api/v1/schedules/{id}/pause:
     post:
       tags:
@@ -806,6 +919,10 @@ paths:
           description: Paused
         '404':
           description: No such schedule
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/schedules/{id}/resume:
     post:
       tags:
@@ -824,6 +941,10 @@ paths:
           description: Resumed
         '404':
           description: No such schedule
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/schedules/{id}/run:
     post:
       tags:
@@ -857,27 +978,34 @@ paths:
       summary: A page, by name, of the names that jobs use without a declaration, with their jobs counted.
       operationId: list_undeclared_flows
       parameters:
+      - name: cursor
+        in: query
+        description: The `next_cursor` of the previous page.
+        required: false
+        schema:
+          type: string
       - name: limit
         in: query
-        description: 'Page size: 10 when absent, 100 for the history.'
+        description: 'The size of a page: 100 when absent, 1000 at most.'
         required: false
         schema:
           type: integer
           format: int32
-      - name: offset
-        in: query
-        description: Rows to skip, 0 when absent.
-        required: false
-        schema:
-          type: integer
-          format: int32
+          maximum: 1000
+          minimum: 1
       responses:
         '200':
           description: A page of names
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/PagingResult_UndeclaredFlowRow'
+                $ref: '#/components/schemas/CursorPage_UndeclaredFlowRow'
+        '400':
+          description: Invalid parameters
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
 components:
   schemas:
     Batch:
@@ -971,22 +1099,6 @@ components:
       description: The type of the event of a batch.
       enum:
       - irisqo.batch.finished
-    BatchJobRow:
-      type: object
-      description: A job of a batch, as it is now.
-      required:
-      - id
-      - status
-      properties:
-        id:
-          type: integer
-          format: int64
-        key:
-          type:
-          - string
-          - 'null'
-        status:
-          $ref: '#/components/schemas/JobStatus'
     BatchRequest:
       type: object
       description: Jobs queued together, with one callback when all of them have ended (docs/batches.md).
@@ -1081,6 +1193,180 @@ components:
           description: When the outcome was recorded.
         type:
           $ref: '#/components/schemas/CallbackType'
+    CursorPage_Batch:
+      type: object
+      description: 'A page by a key of its rows, not by offset: new rows do not shift the next page.'
+      required:
+      - limit
+      - data
+      properties:
+        cursor:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: The `cursor` of this page, null on the first one.
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Batch'
+        limit:
+          type: integer
+          format: int32
+        next_cursor:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: The `cursor` of the next page, null on the last one.
+    CursorPage_FlowRow:
+      type: object
+      description: 'A page by a key of its rows, not by offset: new rows do not shift the next page.'
+      required:
+      - limit
+      - data
+      properties:
+        cursor:
+          type:
+          - string
+          - 'null'
+          description: The `cursor` of this page, null on the first one.
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/FlowRow'
+        limit:
+          type: integer
+          format: int32
+        next_cursor:
+          type:
+          - string
+          - 'null'
+          description: The `cursor` of the next page, null on the last one.
+    CursorPage_InstanceRow:
+      type: object
+      description: 'A page by a key of its rows, not by offset: new rows do not shift the next page.'
+      required:
+      - limit
+      - data
+      properties:
+        cursor:
+          type:
+          - string
+          - 'null'
+          description: The `cursor` of this page, null on the first one.
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/InstanceRow'
+        limit:
+          type: integer
+          format: int32
+        next_cursor:
+          type:
+          - string
+          - 'null'
+          description: The `cursor` of the next page, null on the last one.
+    CursorPage_JobHistoryRow:
+      type: object
+      description: 'A page by a key of its rows, not by offset: new rows do not shift the next page.'
+      required:
+      - limit
+      - data
+      properties:
+        cursor:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: The `cursor` of this page, null on the first one.
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/JobHistoryRow'
+        limit:
+          type: integer
+          format: int32
+        next_cursor:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: The `cursor` of the next page, null on the last one.
+    CursorPage_JobRow:
+      type: object
+      description: 'A page by a key of its rows, not by offset: new rows do not shift the next page.'
+      required:
+      - limit
+      - data
+      properties:
+        cursor:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: The `cursor` of this page, null on the first one.
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/JobRow'
+        limit:
+          type: integer
+          format: int32
+        next_cursor:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: The `cursor` of the next page, null on the last one.
+    CursorPage_ScheduleRow:
+      type: object
+      description: 'A page by a key of its rows, not by offset: new rows do not shift the next page.'
+      required:
+      - limit
+      - data
+      properties:
+        cursor:
+          type:
+          - string
+          - 'null'
+          description: The `cursor` of this page, null on the first one.
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/ScheduleRow'
+        limit:
+          type: integer
+          format: int32
+        next_cursor:
+          type:
+          - string
+          - 'null'
+          description: The `cursor` of the next page, null on the last one.
+    CursorPage_UndeclaredFlowRow:
+      type: object
+      description: 'A page by a key of its rows, not by offset: new rows do not shift the next page.'
+      required:
+      - limit
+      - data
+      properties:
+        cursor:
+          type:
+          - string
+          - 'null'
+          description: The `cursor` of this page, null on the first one.
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/UndeclaredFlowRow'
+        limit:
+          type: integer
+          format: int32
+        next_cursor:
+          type:
+          - string
+          - 'null'
+          description: The `cursor` of the next page, null on the last one.
     FlowKey:
       type: string
       description: 'The key of a flow: 1 to 128 characters of `a-z 0-9 . _ : -`, the first a letter or a digit.'
@@ -1680,10 +1966,17 @@ components:
         a job without one is not retried. Fields that are not known are ignored.
     JobRow:
       type: object
+      description: A job with its state; the values of the headers meant for the target are hidden.
       required:
       - id
       - meta
+      - status
+      - attempt
       properties:
+        attempt:
+          type: integer
+          format: int32
+          description: The attempt of this state, from 0.
         batch_id:
           type:
           - integer
@@ -1698,7 +1991,7 @@ components:
             type: integer
             format: int32
             minimum: 0
-          description: 'The body as it is stored: a list of bytes.'
+          description: 'The body as it is stored: a list of bytes. Absent in the lists.'
         headers:
           type:
           - object
@@ -1731,7 +2024,15 @@ components:
           - string
           - 'null'
           format: date-time
-          description: The time of a schedule run by its rule, sent as `Irisqo-Scheduled-At`.
+          description: The time of a schedule run by its rule, sent as `Irisqo-Scheduled-At`; absent for a run now.
+        status:
+          $ref: '#/components/schemas/JobStatus'
+        status_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: When a `scheduled` or `retrying` job is due; since when the job is in any other status.
     JobSink:
       oneOf:
       - type: object
@@ -1766,108 +2067,6 @@ components:
       - failed
       - cancelled
       - unknown
-    PagingResult_Batch:
-      type: object
-      required:
-      - limit
-      - offset
-      - data
-      properties:
-        data:
-          type: array
-          items:
-            $ref: '#/components/schemas/Batch'
-        limit:
-          type: integer
-          format: int32
-        offset:
-          type: integer
-          format: int32
-    PagingResult_FlowRow:
-      type: object
-      required:
-      - limit
-      - offset
-      - data
-      properties:
-        data:
-          type: array
-          items:
-            $ref: '#/components/schemas/FlowRow'
-        limit:
-          type: integer
-          format: int32
-        offset:
-          type: integer
-          format: int32
-    PagingResult_InstanceRow:
-      type: object
-      required:
-      - limit
-      - offset
-      - data
-      properties:
-        data:
-          type: array
-          items:
-            $ref: '#/components/schemas/InstanceRow'
-        limit:
-          type: integer
-          format: int32
-        offset:
-          type: integer
-          format: int32
-    PagingResult_JobHistoryRow:
-      type: object
-      required:
-      - limit
-      - offset
-      - data
-      properties:
-        data:
-          type: array
-          items:
-            $ref: '#/components/schemas/JobHistoryRow'
-        limit:
-          type: integer
-          format: int32
-        offset:
-          type: integer
-          format: int32
-    PagingResult_ScheduleRow:
-      type: object
-      required:
-      - limit
-      - offset
-      - data
-      properties:
-        data:
-          type: array
-          items:
-            $ref: '#/components/schemas/ScheduleRow'
-        limit:
-          type: integer
-          format: int32
-        offset:
-          type: integer
-          format: int32
-    PagingResult_UndeclaredFlowRow:
-      type: object
-      required:
-      - limit
-      - offset
-      - data
-      properties:
-        data:
-          type: array
-          items:
-            $ref: '#/components/schemas/UndeclaredFlowRow'
-        limit:
-          type: integer
-          format: int32
-        offset:
-          type: integer
-          format: int32
     ParamError:
       type: object
       description: |-

@@ -213,6 +213,37 @@ Errors are named by field, for `/to/` too: `delay`, `retry`, `callback.url`, `ca
 - `retry` is always stored as the object; absent means no retries (for a callback: its default).
 - Absent optional fields are left out.
 - `body`, `headers`, `key`, `schedule_id`, `parent_id`, `batch_id` (the [batch](batches.md) of the job) and `scheduled_at` (the time of a schedule run by its rule) of a job are not in `meta`.
+- Nor is its state: `status` (`scheduled`, `retrying`, `waiting`, `enqueued`, `processing`, `completed`, `failed`,
+  `cancelled`), `attempt` (from 0) and `status_at`: when a `scheduled` or `retrying` job is due, since when the job
+  is in any other status. The list of jobs has them too, and no `body`.
+
+## List of jobs
+
+```http
+GET /api/v1/jobs?status=failed&source=schedule&url=pay.example&limit=50
+```
+
+- `status`: `active`, `scheduled`, `retrying`, `waiting`, `enqueued`, `processing`, `completed`, `failed`,
+  `cancelled` or `all` (default).
+- `source`: `schedule`, `callbacks`, `direct` or `any` (default). The runs of a deleted schedule are `direct`.
+- `key`: the whole key, at most one job. With an id, read `GET /api/v1/jobs/{id}`.
+- `url`: a part of the URL.
+- `parent_id`: the [callbacks](callbacks.md#api) of this job.
+
+All the filters apply: a completed job with this key is not in `status=active`, and the list is empty.
+
+The answer is `{ "limit": 50, "cursor": null, "next_cursor": 1234, "data": […] }`: newest first, without `body`,
+100 jobs per page by default and 1000 at most.
+
+Pass `next_cursor` as `cursor` to get the next page; it is null on the last one. Do not stop at a short page: a search
+by URL among finished jobs reads 200,000 job IDs at a time, so its page may have few jobs, or none, and a `next_cursor`.
+A search by URL, or a `source` among finished jobs, that takes over 3 seconds is a `400`: narrow it by other filters.
+
+`GET /api/v1/batches/{id}/jobs` answers the same, oldest first, with `status`, `limit` and `cursor` only.
+
+Every list of the API pages so: `limit` (100 by default, 1000 at most; for batches 10 and 100) and `cursor` in,
+`{ limit, cursor, next_cursor, data }` out. The cursor is a number for the lists of jobs, batches and the history of a
+job, the last name for schedules, flows and instances; a client passes it back as it came.
 
 ## `/to/`
 

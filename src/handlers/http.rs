@@ -234,15 +234,6 @@ pub(crate) fn parse_body<T: serde::de::DeserializeOwned>(
         .map_err(|err| Error::invalid("body", format!("is not a valid {what}: {err}")))
 }
 
-/// What is wrong with a key that [`is_key`] refuses.
-pub(crate) const KEY_RULE: &str = "must be 1 to 255 visible ASCII characters, no space";
-
-/// An idempotency key: 1 to 255 visible ASCII characters, so a header value (`Irisqo-Job-Key`)
-/// always. `enqueue_v1` checks the same.
-pub(crate) fn is_key(value: &str) -> bool {
-    (1..=255).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

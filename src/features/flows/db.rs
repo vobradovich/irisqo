@@ -10,7 +10,6 @@ pub async fn list(
     pool: &Pool<Postgres>,
     after: Option<&str>,
     limit: i64,
-    offset: i64,
 ) -> Result<Vec<FlowListRow>, Error> {
     const SQL: &str = "
     SELECT flow_id, concurrency, rate, rate_period, paused, next_at,
@@ -22,11 +21,10 @@ pub async fn list(
     FROM flows
     WHERE flow_id > coalesce($1::text, '')
     ORDER BY flow_id
-    LIMIT $2 OFFSET $3";
+    LIMIT $2";
     let rows = sqlx::query_as::<_, FlowListRow>(SQL)
         .bind(after)
         .bind(limit)
-        .bind(offset)
         .fetch_all(pool)
         .await?;
     Ok(rows)
@@ -41,7 +39,6 @@ pub async fn list_undeclared(
     pool: &Pool<Postgres>,
     after: Option<&str>,
     limit: i64,
-    offset: i64,
 ) -> Result<Vec<UndeclaredFlowRow>, Error> {
     const SQL: &str = "
     WITH RECURSIVE names(flow_key) AS (
@@ -64,7 +61,7 @@ pub async fn list_undeclared(
         SELECT flow_key FROM names
         WHERE flow_key IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.flow_id = names.flow_key)
-        LIMIT $2 OFFSET $3
+        LIMIT $2
     )
     SELECT p.flow_key AS flow_id,
            (SELECT count(*) FROM (SELECT 1 FROM waiting w WHERE w.flow_key = p.flow_key
@@ -75,7 +72,6 @@ pub async fn list_undeclared(
     let rows = sqlx::query_as::<_, UndeclaredFlowRow>(SQL)
         .bind(after)
         .bind(limit)
-        .bind(offset)
         .fetch_all(pool)
         .await?;
     Ok(rows)

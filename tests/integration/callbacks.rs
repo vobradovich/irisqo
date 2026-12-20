@@ -736,9 +736,12 @@ async fn callbacks_are_paged_and_outlive_their_parent(pool: PgPool) -> anyhow::R
         async move {
             let response = common::request(state, Method::GET, &url).await;
             assert_eq!(response.status(), StatusCode::OK);
-            let jobs: Vec<serde_json::Value> =
+            let page: serde_json::Value =
                 serde_json::from_str(&common::text(response).await).expect("json");
-            jobs.iter()
+            page["data"]
+                .as_array()
+                .expect("data")
+                .iter()
                 .map(|job| job["id"].as_i64().expect("id"))
                 .collect::<Vec<_>>()
         }
@@ -747,7 +750,7 @@ async fn callbacks_are_paged_and_outlive_their_parent(pool: PgPool) -> anyhow::R
     assert_eq!(all.len(), 3);
     let first = page("&limit=2".into()).await;
     assert_eq!(first, all[..2]);
-    let rest = page(format!("&limit=2&after={}", first[1])).await;
+    let rest = page(format!("&limit=2&cursor={}", first[1])).await;
     assert_eq!(rest, all[2..]);
 
     // the parent is deleted: its callbacks are still callbacks, and not direct jobs

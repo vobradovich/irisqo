@@ -65,7 +65,7 @@ async fn create_enqueue(
         .bind(Json(&job.meta))
         .bind(Json(&job.headers))
         .bind(body)
-        .bind(&job.key)
+        .bind(job.key.as_deref())
         .bind(instance_id)
         .bind(flow_key)
         .bind(priority)
@@ -74,7 +74,7 @@ async fn create_enqueue(
     Ok(JobCreateRow {
         id: job_id,
         schedule_id: None,
-        key: job.key.clone(),
+        key: job.key.clone().map(String::from),
     })
 }
 
@@ -106,7 +106,7 @@ async fn create_at(
         .bind(Json(&job.meta))
         .bind(Json(&job.headers))
         .bind(body)
-        .bind(&job.key)
+        .bind(job.key.as_deref())
         .bind(at)
         .bind(instance_id)
         .bind(flow_key)
@@ -116,7 +116,7 @@ async fn create_at(
     Ok(JobCreateRow {
         id: job_id,
         schedule_id: None,
-        key: job.key.clone(),
+        key: job.key.clone().map(String::from),
     })
 }
 
@@ -127,48 +127,6 @@ pub async fn get_by_id(pool: &Pool<Postgres>, job_id: i64) -> Result<Option<JobR
         .fetch_optional(pool)
         .await?;
     Ok(job)
-}
-
-/// [`get_by_id`] to show the job: a `meta` that cannot be read is empty, not an error.
-pub async fn get_by_id_safe(pool: &Pool<Postgres>, job_id: i64) -> Result<Option<JobRow>, Error> {
-    const SQL: &str = "SELECT * FROM jobs WHERE id = $1";
-    let Some(row) = sqlx::query(SQL).bind(job_id).fetch_optional(pool).await? else {
-        return Ok(None);
-    };
-    Ok(Some(JobRow {
-        id: row.try_get("id")?,
-        meta: row.try_get::<Json<serde_json::Value>, _>("meta")?.into(),
-        headers: row
-            .try_get::<Option<Json<_>>, _>("headers")?
-            .map(|Json(headers)| headers),
-        body: row.try_get("body")?,
-        schedule_id: row.try_get("schedule_id")?,
-        key: row.try_get("key")?,
-        parent_id: row.try_get("parent_id")?,
-        batch_id: row.try_get("batch_id")?,
-        scheduled_at: row.try_get("scheduled_at")?,
-    }))
-}
-
-/// The jobs made by a job (its callbacks), oldest first: a page of `limit` jobs after the job
-/// `after` (the last one of the previous page).
-pub async fn list_by_parent(
-    pool: &Pool<Postgres>,
-    parent_id: i64,
-    after: Option<i64>,
-    limit: i64,
-) -> Result<Vec<JobRow>, Error> {
-    const SQL: &str = "
-    SELECT * FROM jobs
-    WHERE parent_id = $1 AND ($2::bigint IS NULL OR id > $2)
-    ORDER BY id LIMIT $3";
-    let jobs = sqlx::query_as::<_, JobRow>(SQL)
-        .bind(parent_id)
-        .bind(after)
-        .bind(limit)
-        .fetch_all(pool)
-        .await?;
-    Ok(jobs)
 }
 
 pub async fn get_id_by_key(

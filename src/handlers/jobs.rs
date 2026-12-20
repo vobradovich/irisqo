@@ -1,13 +1,22 @@
 use super::{
+    extract::{Path, Query},
     http::{create_job, job_headers, parse_body},
     job_request::JobRequest,
 };
-use crate::models::{Error, JobCreateRow, JobRow, Problem};
-use crate::{db, db::jobqueue::ActionOutcome, models::AppState};
+use crate::{
+    db::{
+        self,
+        jobqueue::ActionOutcome,
+        jobview::{self, JobList, JobQuery, JobRows, JobView, SourceFilter, StatusFilter},
+    },
+    models::{
+        AppState, CursorPage, Error, FromQuery, JobCreateRow, JobKey, PageSize, Params, Problem,
+    },
+};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -54,42 +63,93 @@ pub(crate) async fn create(
     Ok((stored.status(), job_headers(&job), Json(job)))
 }
 
-#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[derive(utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub(crate) struct JobsFilter {
-    /// The job whose children are listed (callbacks today).
-    parent_id: i64,
-    /// The id of the last job of the previous page: the page starts after it.
-    after: Option<i64>,
+    /// The jobs of one status, the `active` ones (not finished yet) or `all`, as when absent.
+    #[param(inline, required = false)]
+    status: StatusFilter,
+    /// The runs of schedules, the callbacks (of jobs and batches), the jobs that are neither
+    /// (`direct`) or `any`, as when absent. The runs of a deleted schedule are `direct`.
+    #[param(inline, required = false)]
+    source: SourceFilter,
+    /// The whole key: at most one job.
+    #[param(value_type = Option<String>)]
+    key: Option<JobKey>,
+    /// A part of the URL.
+    url: Option<String>,
+    /// The callbacks of this job.
+    #[param(minimum = 1)]
+    parent_id: Option<i64>,
+    /// The `next_cursor` of the previous page.
+    #[param(minimum = 1)]
+    cursor: Option<i64>,
     /// The size of a page: 100 when absent, 1000 at most.
-    #[param(minimum = 1, maximum = 1000)]
-    limit: Option<i64>,
+    #[param(value_type = i32, minimum = 1, maximum = 1000, required = false)]
+    limit: PageSize<1000, 100>,
 }
 
-/// The children of a job (`parent_id`; callbacks today), oldest first, as `GET /jobs/{id}` gives them.
-/// A page with fewer jobs than `limit` is the last one; otherwise the next page is the one
-/// `after` the last job of this one.
+impl FromQuery for JobsFilter {
+    fn from_query(p: &mut Params<'_>) -> Self {
+        JobsFilter {
+            status: p
+                .one_of("status", &StatusFilter::ALL, StatusFilter::as_str)
+                .unwrap_or(StatusFilter::All),
+            source: p
+                .one_of("source", &SourceFilter::ALL, SourceFilter::as_str)
+                .unwrap_or_default(),
+            key: JobKey::read(p),
+            url: p.text("url"),
+            parent_id: p.number("parent_id", 1..=i64::MAX),
+            cursor: p.number("cursor", 1..=i64::MAX),
+            limit: PageSize::read(p),
+        }
+    }
+}
+
+/// The jobs, newest first, without their `body`. A search by a part of the URL among finished jobs
+/// reads a window of ids at a time: its page may have fewer jobs than `limit`, even none, and still
+/// a `next_cursor`.
 #[utoipa::path(
     get,
     path = "/api/v1/jobs",
     operation_id = "list_jobs",
     tag = "jobs",
     params(JobsFilter),
-    responses((status = 200, description = "The children of the job", body = Vec<JobRow>))
+    responses(
+        (status = 200, description = "A page of jobs", body = CursorPage<JobView>),
+        (status = 400, description = "Invalid parameters, or the list took too long: narrow it", body = Problem, content_type = "application/problem+json"),
+    )
 )]
 pub(crate) async fn list(
     State(state): State<Arc<AppState>>,
     Query(filter): Query<JobsFilter>,
-) -> Result<Json<Vec<JobRow>>, Problem> {
-    Ok(Json(
-        db::jobqueue::list_by_parent(
-            &state.pool,
-            filter.parent_id,
-            filter.after,
-            filter.limit.unwrap_or(100).clamp(1, 1000),
-        )
-        .await?,
-    ))
+) -> Result<Json<CursorPage<JobView>>, Problem> {
+    let slow = match (&filter.url, &filter.key) {
+        (Some(_), _) => "url",
+        (None, Some(_)) => "key",
+        (None, None) => "source",
+    };
+    let query = JobQuery {
+        status: filter.status,
+        source: filter.source,
+        key: filter.key,
+        url: filter.url,
+        search: None,
+        parent_id: filter.parent_id,
+        before: filter.cursor,
+        limit: filter.limit.with_next(),
+    };
+    let JobList::Page(JobRows {
+        jobs,
+        searched_from,
+    }) = jobview::list(&state.pool, &query).await?
+    else {
+        return Err(Error::invalid(slow, "took too long: narrow it by other filters").into());
+    };
+    let page = CursorPage::new(filter.limit, filter.cursor, jobs);
+    // a search by URL: the next window
+    Ok(Json(page.or_next(searched_from)))
 }
 
 /// Deletes the job with its history and result; `204` also when there is no such job.
@@ -109,7 +169,7 @@ pub(crate) async fn delete_by_id(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The job as it is stored; the values of the headers meant for the target are hidden.
+/// The job as it is stored, with its status; the values of the headers meant for the target are hidden.
 #[utoipa::path(
     get,
     path = "/api/v1/jobs/{id}",
@@ -117,7 +177,7 @@ pub(crate) async fn delete_by_id(
     tag = "jobs",
     params(("id" = i64, Path, description = "The id of the job")),
     responses(
-        (status = 200, description = "The job", body = JobRow),
+        (status = 200, description = "The job", body = JobView),
         (status = 404, description = "No such job", body = Problem, content_type = "application/problem+json"),
     )
 )]
@@ -125,17 +185,24 @@ pub(crate) async fn get_by_id(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> Result<Response, Problem> {
-    let job = db::jobqueue::get_by_id_safe(&state.pool, id)
+    let job = jobview::get(&state.pool, id)
         .await?
         .ok_or(Error::JobNotFound(id))?;
     Ok(Json(job).into_response())
 }
 
-fn action_status(outcome: ActionOutcome) -> StatusCode {
+/// `refused`: why a job is not in the state the action needs.
+fn action_status(
+    id: i64,
+    outcome: ActionOutcome,
+    refused: &'static str,
+) -> Result<StatusCode, Problem> {
     match outcome {
-        ActionOutcome::Done => StatusCode::NO_CONTENT,
-        ActionOutcome::Conflict => StatusCode::CONFLICT,
-        ActionOutcome::NotFound => StatusCode::NOT_FOUND,
+        ActionOutcome::Done => Ok(StatusCode::NO_CONTENT),
+        ActionOutcome::Conflict => {
+            Err(Problem::new(StatusCode::CONFLICT).with_detail(format!("Job {id} {refused}.")))
+        }
+        ActionOutcome::NotFound => Err(Error::JobNotFound(id).into()),
     }
 }
 
@@ -148,8 +215,8 @@ fn action_status(outcome: ActionOutcome) -> StatusCode {
     params(("id" = i64, Path, description = "The id of the job")),
     responses(
         (status = 204, description = "Cancelled"),
-        (status = 409, description = "The job is running or already processed"),
-        (status = 404, description = "No such job"),
+        (status = 409, description = "The job is running or already processed", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such job", body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub(crate) async fn cancel(
@@ -162,7 +229,7 @@ pub(crate) async fn cancel(
         state.wake_workers();
         state.wake_promoter(flows);
     }
-    Ok(action_status(outcome))
+    action_status(id, outcome, "is running or already processed")
 }
 
 /// Runs a processed job once more; 409 when it is still pending or running.
@@ -174,8 +241,8 @@ pub(crate) async fn cancel(
     params(("id" = i64, Path, description = "The id of the job")),
     responses(
         (status = 204, description = "Queued once more"),
-        (status = 409, description = "The job is still pending or running"),
-        (status = 404, description = "No such job"),
+        (status = 409, description = "The job is still pending or running", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such job", body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub(crate) async fn retry(
@@ -187,5 +254,5 @@ pub(crate) async fn retry(
         state.wake_workers();
         state.wake_promoter(flows);
     }
-    Ok(action_status(outcome))
+    action_status(id, outcome, "is still pending or running")
 }

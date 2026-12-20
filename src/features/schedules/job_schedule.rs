@@ -1,4 +1,4 @@
-use std::{fmt::Display, str::FromStr};
+use std::{fmt::Display, num::NonZeroU32, str::FromStr};
 
 use crate::models::ParamError;
 use chrono::{DateTime, Datelike, DurationRound, SubsecRound, TimeDelta, Utc};
@@ -19,7 +19,7 @@ pub struct JobSchedule {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScheduleRule {
     /// Interval in seconds
-    Interval(u32),
+    Interval(NonZeroU32),
     /// Cron string
     Cron(String),
 }
@@ -90,10 +90,7 @@ impl JobSchedule {
         }
         let next = match &self.rule {
             ScheduleRule::Interval(interval) => {
-                let interval = TimeDelta::seconds(i64::from(*interval));
-                if interval.is_zero() {
-                    return None;
-                }
+                let interval = TimeDelta::seconds(i64::from(interval.get()));
                 // the grid of the interval starts at the unix epoch
                 after
                     .duration_trunc(interval)
@@ -123,6 +120,12 @@ impl ScheduleRule {
     /// What is wrong with an interval that does not parse or is 0.
     pub const INTERVAL_RULE: &str = "must be a positive number of seconds";
 
+    pub fn every(secs: u32) -> Result<Self, &'static str> {
+        NonZeroU32::new(secs)
+            .map(ScheduleRule::Interval)
+            .ok_or(Self::INTERVAL_RULE)
+    }
+
     /// A cron expression: an interval written as a number is not one. Errors name `cron`.
     pub fn parse_cron(s: &str) -> Result<Self, ParamError> {
         match s
@@ -145,10 +148,7 @@ impl FromStr for ScheduleRule {
             return Err(ParamError::new("schedule", "is empty"));
         }
         if let Ok(interval) = s.parse::<u32>() {
-            return match interval {
-                0 => Err(ParamError::new("interval", Self::INTERVAL_RULE)),
-                interval => Ok(ScheduleRule::Interval(interval)),
-            };
+            return Self::every(interval).map_err(|rule| ParamError::new("interval", rule));
         }
         let parts: Vec<&str> = s.split(['|', ' ']).filter(|p| !p.is_empty()).collect();
         if !matches!(parts.len(), 5 | 6) {
@@ -218,8 +218,8 @@ mod tests {
     #[test]
     fn a_rule_from_seconds() {
         let rule: ScheduleRule = "300".parse().unwrap();
-        assert_eq!(rule, ScheduleRule::Interval(300));
         assert_eq!(rule.to_string(), "300");
+        assert_eq!(Ok(rule), ScheduleRule::every(300));
         assert!("0".parse::<ScheduleRule>().is_err());
     }
 
@@ -267,22 +267,21 @@ mod tests {
 
     #[test]
     fn the_next_run_is_not_out_of_range() {
-        let interval = utc(ScheduleRule::Interval(60));
+        let interval = utc(ScheduleRule::every(60).expect("rule"));
         let cron = utc("*/5 * * * *".parse().unwrap());
         for schedule in [&interval, &cron] {
             assert_eq!(schedule.next(DateTime::<Utc>::MAX_UTC), None);
             assert_eq!(schedule.next(at(253_402_300_799)), None);
             assert_eq!(schedule.next(at(-1)), None);
         }
-        // a zero interval stored before the validation existed
-        assert_eq!(utc(ScheduleRule::Interval(0)).next(at(1_000)), None);
+        assert_eq!(ScheduleRule::every(0), Err(ScheduleRule::INTERVAL_RULE));
     }
 
     #[test]
     fn the_run_at_until_is_the_last_one() {
         let until = |secs| JobSchedule {
             until: Some(at(secs)),
-            ..utc(ScheduleRule::Interval(60))
+            ..utc(ScheduleRule::every(60).expect("rule"))
         };
         assert_eq!(until(1_020).next(at(1_000)), Some(at(1_020)));
         assert_eq!(until(1_019).next(at(1_000)), None);
@@ -311,7 +310,7 @@ mod tests {
         // an interval ignores the zone
         let hourly = |tz| JobSchedule {
             tz,
-            ..utc(ScheduleRule::Interval(3600))
+            ..utc(ScheduleRule::every(3600).expect("rule"))
         };
         assert_eq!(
             hourly(zone("America/New_York")).next(at(2025, 1, 1, 0)),
@@ -347,7 +346,7 @@ mod tests {
         );
         assert_eq!(
             JobSchedule::from_row("300", "UTC", None).expect("interval"),
-            utc(ScheduleRule::Interval(300))
+            utc(ScheduleRule::every(300).expect("rule"))
         );
         // a zone written by hand that does not exist: UTC
         assert_eq!(

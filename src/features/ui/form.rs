@@ -601,7 +601,7 @@ impl JobForm {
                 .map(|t| tz.to_datetime(t).strftime(DATETIME_FORMATS[1]).to_string())
                 .unwrap_or_else(|_| at.to_rfc3339())
         };
-        form.key = key.clone().unwrap_or_default();
+        form.key = key.clone().map(String::from).unwrap_or_default();
         form.source = FormSource::Edit {
             id: form.key.clone(),
             zone: JobSchedule::zone_name(tz).to_owned(),
@@ -620,7 +620,7 @@ impl JobForm {
         form.until = until.map(local).unwrap_or_default();
         (form.when, form.at, form.delay) = match (start_at, delay) {
             (Some(at), _) => ("at".into(), local(*at), String::new()),
-            (None, Some(secs)) => ("delay".into(), String::new(), secs.to_string()),
+            (None, Some(delay)) => ("delay".into(), String::new(), delay.secs().to_string()),
             (None, None) => ("now".into(), String::new(), String::new()),
         };
         Ok(form)

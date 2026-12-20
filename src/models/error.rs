@@ -1,7 +1,10 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    fmt::Display,
     iter,
+    ops::RangeInclusive,
+    str::FromStr,
 };
 
 use axum::http::StatusCode;
@@ -46,6 +49,12 @@ pub const MILLISECONDS_RULE: &str = "must be a positive number of milliseconds";
 /// What is wrong with a priority that does not parse.
 pub const PRIORITY_RULE: &str = "must be an integer from -2147483648 to 2147483647";
 
+/// What an API request has in its query.
+pub trait FromQuery: Sized {
+    /// Reads every parameter; a wrong one is an error in `params`.
+    fn from_query(params: &mut Params<'_>) -> Self;
+}
+
 /// Parameters as text by name (`/to/` without the `_` of its parameters): each one is parsed
 /// on its own, and each one that does not parse is an error, named `prefix` and its name. One
 /// that is never read is an error too: the list of the names that go to a parser and the
@@ -88,9 +97,52 @@ impl<'a> Params<'a> {
         parsed
     }
 
+    /// A number in `range`.
+    pub fn number<T>(&mut self, name: &'static str, range: RangeInclusive<T>) -> Option<T>
+    where
+        T: FromStr + PartialOrd + Display,
+    {
+        let rule = format!("must be a number from {} to {}", range.start(), range.end());
+        self.parse(name, &rule, |value| {
+            value.parse().ok().filter(|number| range.contains(number))
+        })
+    }
+
+    /// A text without NUL, which Postgres cannot hold; not empty.
+    pub fn text(&mut self, name: &'static str) -> Option<String> {
+        self.parse(name, "must not be empty or have a NUL character", |text| {
+            (!text.is_empty() && !text.contains('\0')).then(|| text.to_owned())
+        })
+    }
+
+    /// One of `values`, by its name.
+    pub fn one_of<T: Copy>(
+        &mut self,
+        name: &'static str,
+        values: &[T],
+        as_str: fn(T) -> &'static str,
+    ) -> Option<T> {
+        let names: Vec<_> = values.iter().map(|&value| as_str(value)).collect();
+        let rule = format!("must be one of: {}", names.join(", "));
+        self.parse(name, &rule, |text| {
+            values.iter().copied().find(|&value| as_str(value) == text)
+        })
+    }
+
     pub fn error(&mut self, name: &str, detail: impl Into<String>) {
         let parameter = format!("{}{name}", self.prefix);
         self.errors.push(ParamError::new(parameter, detail));
+    }
+
+    /// The errors of the parameters that were read, with the ones given `twice`; the others are ignored.
+    #[must_use = "the errors must be reported"]
+    pub fn into_errors_of_read(mut self, twice: &[String]) -> Vec<ParamError> {
+        for name in twice {
+            if self.read.contains(name.as_str()) {
+                self.error(name, "is given twice");
+            }
+        }
+        self.errors
     }
 
     /// The errors of the parameters that did not parse, and of the ones that were not read.

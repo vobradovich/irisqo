@@ -5,7 +5,7 @@ use sqlx::{Connection, PgConnection, PgExecutor, Pool, Postgres, QueryBuilder, t
 use super::webhook::BatchOutcome;
 use crate::{
     db::jobview::JobStatus,
-    models::{Error, JobCallback, JobCreate, ParamError, Stored},
+    models::{Error, JobCallback, JobCreate, JobKey, ParamError, Stored},
 };
 
 /// `batches.meta`: the callback and the trace of the request that made the batch.
@@ -29,7 +29,7 @@ impl From<Json<serde_json::Value>> for BatchMeta {
 /// A batch to create: its jobs are valid.
 #[derive(Debug, Clone)]
 pub struct BatchCreate {
-    pub key: Option<String>,
+    pub key: Option<JobKey>,
     pub meta: BatchMeta,
     pub jobs: Vec<JobCreate>,
 }
@@ -106,20 +106,20 @@ async fn try_create(
     loop {
         let mut tx = conn.begin().await?;
         let id = sqlx::query_scalar::<_, i64>(SQL_BATCH)
-            .bind(&batch.key)
+            .bind(batch.key.as_deref())
             .bind(Json(&batch.meta))
             .bind(total)
             .fetch_optional(&mut *tx)
             .await?;
         let Some(id) = id else {
             let existing = sqlx::query_scalar::<_, i64>(SQL_EXISTING)
-                .bind(&batch.key)
+                .bind(batch.key.as_deref())
                 .fetch_optional(&mut *tx)
                 .await?;
             let Some(id) = existing else { continue };
             let row = BatchCreateRow {
                 id,
-                key: batch.key.clone(),
+                key: batch.key.clone().map(String::from),
                 job_ids: job_ids(&mut *tx, id).await?,
             };
             return Ok((row, Stored::EXISTING));
@@ -146,7 +146,7 @@ async fn try_create(
             .await?;
         if job_ids.len() == jobs.len() {
             tx.commit().await?;
-            let key = batch.key.clone();
+            let key = batch.key.clone().map(String::from);
             return Ok((BatchCreateRow { id, key, job_ids }, Stored::NEW));
         }
         tx.rollback().await?;
@@ -227,6 +227,14 @@ pub struct Batch {
     pub callback_job_id: Option<i64>,
 }
 
+impl crate::models::Cursor for Batch {
+    type Cursor = i64;
+
+    fn cursor(&self) -> i64 {
+        self.id
+    }
+}
+
 /// A row of `batches`, with its jobs counted while it is open.
 #[derive(sqlx::FromRow)]
 struct BatchRow {
@@ -268,8 +276,8 @@ impl From<BatchRow> for Batch {
 }
 
 /// Which batches a list shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, utoipa::ToSchema)]
+#[schema(rename_all = "snake_case")]
 pub enum BatchState {
     /// Some of the jobs have not ended.
     Open,
@@ -277,6 +285,8 @@ pub enum BatchState {
 }
 
 impl BatchState {
+    pub const ALL: [BatchState; 2] = [BatchState::Open, BatchState::Finished];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             BatchState::Open => "open",
@@ -301,7 +311,6 @@ pub struct BatchQuery<'a> {
     /// Keyset paging: the batches with a smaller id.
     pub before: Option<i64>,
     pub limit: i32,
-    pub offset: i32,
 }
 
 /// Newest first; only the open ones of the page are counted.
@@ -335,7 +344,6 @@ pub async fn list(pool: &Pool<Postgres>, query: &BatchQuery<'_>) -> Result<Vec<B
         sql.push(" AND id < ").push_bind(before);
     }
     sql.push(" ORDER BY id DESC LIMIT ").push_bind(query.limit);
-    sql.push(" OFFSET ").push_bind(query.offset);
     sql.push(
         ") AS b CROSS JOIN LATERAL (
             SELECT count(*)::int AS jobs,
@@ -356,7 +364,6 @@ pub async fn get(pool: &Pool<Postgres>, id: i64) -> Result<Option<Batch>, Error>
         find: Some(Find::Id(id)),
         before: None,
         limit: 1,
-        offset: 0,
     };
     Ok(list(pool, &query).await?.pop())
 }

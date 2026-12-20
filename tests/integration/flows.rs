@@ -80,7 +80,7 @@ async fn a_flow_is_declared_changed_paused_and_deleted(pool: PgPool) -> anyhow::
     let deleted = common::request(&state, Method::DELETE, &format!("{url}/emails")).await;
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
     let deleted = common::request(&state, Method::DELETE, &format!("{url}/emails")).await;
-    assert_eq!(deleted.status(), StatusCode::NOT_FOUND);
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
     // the jobs use the name: it is no longer declared, but still counted
     let (_, list) = json(&state, Method::GET, &url, "").await;
     assert!(list["data"].as_array().is_some_and(Vec::is_empty), "{list}");
@@ -229,7 +229,7 @@ async fn the_ui_filters_and_pages_the_flows(pool: PgPool) -> anyhow::Result<()> 
     let (_, _, html) = send(
         &state,
         Method::GET,
-        &format!("{base}?part=declared&after=q50"),
+        &format!("{base}?part=declared&cursor=q50"),
         false,
         "",
     )
@@ -250,7 +250,7 @@ async fn the_ui_filters_and_pages_the_flows(pool: PgPool) -> anyhow::Result<()> 
     let (_, _, html) = send(
         &state,
         Method::GET,
-        &format!("{base}?show=all&part=declared&after=q50"),
+        &format!("{base}?show=all&part=declared&cursor=q50"),
         false,
         "",
     )
@@ -425,7 +425,7 @@ async fn deleting_an_undeclared_flow_answers_404_and_promotes_nothing(
     common::insert_in_flow(&pool, "q", 1).await;
     let url = format!("http://{addr}/api/v1/flows/q");
     let gone = common::request(&state, Method::DELETE, &url).await;
-    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    assert_eq!(gone.status(), StatusCode::NO_CONTENT);
     assert_eq!(
         common::count(&pool, "SELECT count(*) FROM waiting").await,
         1

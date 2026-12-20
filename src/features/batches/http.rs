@@ -3,12 +3,12 @@ use std::{collections::HashMap, sync::Arc};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, State},
     response::IntoResponse,
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
@@ -18,16 +18,16 @@ use super::{
 use crate::{
     db::{
         jobqueue::{self, Freed},
-        jobview::{self, JobStatus},
+        jobview::{self, JobStatus, JobView},
     },
-    features::PagingResult,
     handlers::{
-        http::{Created, KEY_RULE, is_key, parse_body},
+        extract::{Path, Query},
+        http::{Created, parse_body},
         job_request::{Errors, JobRequest, check_callback},
     },
     models::{
-        AppState, Error, JobCallback, JobCreate, JobMeta, NewJob, ParamError, Problem,
-        TargetPolicy, WorkerOptions,
+        AppState, CursorPage, Error, FromQuery, JobCallback, JobCreate, JobKey, JobMeta, NewJob,
+        PageSize, ParamError, Params, Problem, TargetPolicy, WorkerOptions,
     },
 };
 
@@ -71,14 +71,16 @@ impl BatchRequest {
             return Err(Error::TooManyJobs(self.jobs.len()));
         }
         let mut errors = Vec::new();
-        if self.key.as_deref().is_some_and(|key| !is_key(key)) {
-            errors.push(ParamError::new("key", KEY_RULE));
-        }
+        let key = self.key.and_then(|key| {
+            JobKey::try_from(key)
+                .map_err(|rule| errors.push(ParamError::new("key", rule)))
+                .ok()
+        });
         if self.jobs.is_empty() {
             errors.push(ParamError::new("jobs", "must have at least 1 job"));
         }
         let mut jobs = Vec::with_capacity(self.jobs.len());
-        let mut keys: HashMap<String, usize> = HashMap::new();
+        let mut keys: HashMap<JobKey, usize> = HashMap::new();
         for (index, job) in self.jobs.iter().enumerate() {
             let parent = format!("jobs[{index}]");
             match read_job(job, &parent, options, targets, max_body_size, now) {
@@ -116,7 +118,7 @@ impl BatchRequest {
         }
         .normalized(options);
         Ok(BatchCreate {
-            key: self.key,
+            key,
             meta: BatchMeta {
                 callback,
                 traceparent,
@@ -232,19 +234,32 @@ pub(crate) async fn create(
     Ok((stored.status(), location, Json(row)))
 }
 
-#[derive(Deserialize, utoipa::IntoParams)]
+#[derive(utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub(crate) struct BatchesFilter {
     /// `open` or `finished`; both when absent.
     #[param(inline)]
     state: Option<BatchState>,
     /// The whole key: at most one batch.
-    key: Option<String>,
+    #[param(value_type = Option<String>)]
+    key: Option<JobKey>,
     /// The size of a page: 10 when absent, 100 at most.
-    #[param(minimum = 1, maximum = 100)]
-    limit: Option<i32>,
-    /// Rows to skip, 0 when absent.
-    offset: Option<i32>,
+    #[param(value_type = i32, minimum = 1, maximum = 100, required = false)]
+    limit: PageSize<100, 10>,
+    /// The `next_cursor` of the previous page.
+    #[param(minimum = 1)]
+    cursor: Option<i64>,
+}
+
+impl FromQuery for BatchesFilter {
+    fn from_query(p: &mut Params<'_>) -> Self {
+        BatchesFilter {
+            state: p.one_of("state", &BatchState::ALL, BatchState::as_str),
+            key: JobKey::read(p),
+            limit: PageSize::read(p),
+            cursor: p.number("cursor", 1..=i64::MAX),
+        }
+    }
 }
 
 /// A page of the batches, newest first.
@@ -254,27 +269,24 @@ pub(crate) struct BatchesFilter {
     operation_id = "list_batches",
     tag = "batches",
     params(BatchesFilter),
-    responses((status = 200, description = "A page of batches", body = PagingResult<Batch>))
+    responses(
+        (status = 200, description = "A page of batches", body = CursorPage<Batch>),
+        (status = 400, description = "Invalid parameters", body = Problem, content_type = "application/problem+json"),
+    )
 )]
 pub(crate) async fn list(
     State(state): State<Arc<AppState>>,
     Query(filter): Query<BatchesFilter>,
-) -> Result<impl IntoResponse, Problem> {
-    let limit = filter.limit.unwrap_or(10).clamp(1, 100);
-    let offset = filter.offset.unwrap_or(0).max(0);
+) -> Result<Json<CursorPage<Batch>>, Problem> {
     let query = BatchQuery {
         state: filter.state,
         find: filter.key.as_deref().map(Find::Key),
-        before: None,
-        limit,
-        offset,
+        before: filter.cursor,
+        limit: filter.limit.with_next(),
     };
-    let data = db::list(&state.pool, &query).await?;
-    Ok(Json(PagingResult {
-        limit,
-        offset,
-        data,
-    }))
+    let batches = db::list(&state.pool, &query).await?;
+    let page = CursorPage::new(filter.limit, filter.cursor, batches);
+    Ok(Json(page))
 }
 
 /// A batch with its counters: of the moment it finished, or of now while it is open.
@@ -302,30 +314,31 @@ async fn find(state: &AppState, id: i64) -> Result<Batch, Error> {
         .ok_or(Error::BatchNotFound(id))
 }
 
-#[derive(Deserialize, utoipa::IntoParams)]
+#[derive(utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub(crate) struct BatchJobsFilter {
     /// The jobs of one status; all when absent.
     #[param(inline)]
     status: Option<JobStatus>,
-    /// The id of the last job of the previous page: the page starts after it.
-    after: Option<i64>,
+    /// The `next_cursor` of the previous page.
+    #[param(minimum = 1)]
+    cursor: Option<i64>,
     /// The size of a page: 100 when absent, 1000 at most.
-    #[param(minimum = 1, maximum = 1000)]
-    limit: Option<i64>,
+    #[param(value_type = i32, minimum = 1, maximum = 1000, required = false)]
+    limit: PageSize<1000, 100>,
 }
 
-/// A job of a batch, as it is now.
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-pub(crate) struct BatchJobRow {
-    id: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    key: Option<String>,
-    status: JobStatus,
+impl FromQuery for BatchJobsFilter {
+    fn from_query(p: &mut Params<'_>) -> Self {
+        BatchJobsFilter {
+            status: p.one_of("status", &JobStatus::ALL, JobStatus::as_str),
+            cursor: p.number("cursor", 1..=i64::MAX),
+            limit: PageSize::read(p),
+        }
+    }
 }
 
-/// The jobs of a batch with their status, by id. A page with fewer jobs than `limit` is the last
-/// one; otherwise the next page is the one `after` the last job of this one.
+/// The jobs of a batch as they are now, oldest first, without their `body`.
 #[utoipa::path(
     get,
     path = "/api/v1/batches/{id}/jobs",
@@ -333,7 +346,8 @@ pub(crate) struct BatchJobRow {
     tag = "batches",
     params(("id" = i64, Path, description = "The id of the batch"), BatchJobsFilter),
     responses(
-        (status = 200, description = "The jobs of the batch", body = Vec<BatchJobRow>),
+        (status = 200, description = "The jobs of the batch", body = CursorPage<JobView>),
+        (status = 400, description = "Invalid parameters", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such batch", body = Problem, content_type = "application/problem+json"),
     )
 )]
@@ -341,21 +355,19 @@ pub(crate) async fn jobs(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Query(filter): Query<BatchJobsFilter>,
-) -> Result<impl IntoResponse, Problem> {
-    let limit = filter.limit.unwrap_or(100).clamp(1, 1000);
-    let jobs = jobview::batch_jobs(&state.pool, id, filter.status, filter.after, limit).await?;
+) -> Result<Json<CursorPage<JobView>>, Problem> {
+    let jobs = jobview::batch_jobs(
+        &state.pool,
+        id,
+        filter.status,
+        filter.cursor,
+        i64::from(filter.limit.with_next()),
+    )
+    .await?;
     if jobs.is_empty() {
         find(&state, id).await?;
     }
-    let jobs: Vec<_> = jobs
-        .into_iter()
-        .map(|job| BatchJobRow {
-            id: job.id,
-            key: job.key,
-            status: job.status,
-        })
-        .collect();
-    Ok(Json(jobs))
+    Ok(Json(CursorPage::new(filter.limit, filter.cursor, jobs)))
 }
 
 /// Cancels the jobs of the batch that wait, each as `POST /jobs/{id}/cancel` does; a running one

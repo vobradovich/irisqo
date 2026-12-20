@@ -382,7 +382,9 @@ async fn job_between_retries_keeps_batch_open(pool: PgPool) -> anyhow::Result<()
     run_enqueued(&state).await;
     tick(&state).await;
     let jobs_now = get(&state, addr, &format!("/batches/{id}/jobs?status=retrying")).await;
-    assert_eq!(jobs_now, json!([{ "id": jobs[0], "status": "retrying" }]));
+    assert_eq!(jobs_now["data"].as_array().map(Vec::len), Some(1));
+    assert_eq!(jobs_now["data"][0]["id"], jobs[0]);
+    assert_eq!(jobs_now["data"][0]["status"], "retrying");
     assert_eq!(
         get(&state, addr, &format!("/batches/{id}")).await["remaining"],
         1
@@ -549,9 +551,15 @@ async fn list_filters_and_pages_newest_first(pool: PgPool) -> anyhow::Result<()>
         ("?state=finished", vec![ids[0]]),
         ("?key=b1", vec![ids[1]]),
         ("?key=b1&state=finished", vec![]),
-        ("?limit=1&offset=1", vec![ids[1]]),
+        ("?limit=1", vec![ids[2]]),
     ] {
         let page = get(&state, addr, &format!("/batches{query}")).await;
+        let more = query == "?limit=1";
+        assert_eq!(
+            page["next_cursor"],
+            json!(more.then_some(ids[2])),
+            "{query}"
+        );
         let found: Vec<_> = page["data"]
             .as_array()
             .expect("data")
@@ -560,8 +568,15 @@ async fn list_filters_and_pages_newest_first(pool: PgPool) -> anyhow::Result<()>
             .collect();
         assert_eq!(found, expected, "{query}");
     }
-    let page = get(&state, addr, "/batches?limit=1000").await;
+    let page = get(&state, addr, "/batches?limit=100").await;
     assert_eq!(page["limit"], 100);
+    let page = get(&state, addr, &format!("/batches?limit=2&cursor={}", ids[2])).await;
+    assert_eq!(page["cursor"], ids[2]);
+    assert_eq!(page["next_cursor"], json!(null));
+    assert_eq!(
+        [&page["data"][0]["id"], &page["data"][1]["id"]],
+        [ids[1], ids[0]]
+    );
     for path in ["/batches/999", "/batches/999/jobs"] {
         let (status, _) = call(&state, Method::GET, addr, path, &Value::Null).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
@@ -766,7 +781,7 @@ async fn enqueue_v1_queues_job_when_its_key_is_freed_meanwhile(pool: PgPool) -> 
 async fn create_queues_job_when_its_key_is_freed_meanwhile(pool: PgPool) -> anyhow::Result<()> {
     create_while_key_is_freed(&pool, async || {
         let job = irisqo::models::JobCreate {
-            key: Some("k".into()),
+            key: irisqo::models::JobKey::try_from("k".to_owned()).ok(),
             ..Default::default()
         };
         Ok(db::jobqueue::create(&pool, job, "i").await?)

@@ -1,11 +1,13 @@
-//! Read model of the jobs for the UI: a job's state is the table it is in
+//! Read model of the jobs for the UI and the API: a job's state is the table it is in
 //! (`scheduled`, `waiting`, `enqueued`, `claimed`, `processed`), refined by its retry.
+
+use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{Pool, Postgres};
+use sqlx::{PgExecutor, Pool, Postgres};
 
-use crate::models::{Error, JobMeta};
+use crate::models::{Error, JobKey, JobMeta};
 
 /// The state of a job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -23,9 +25,12 @@ pub enum JobStatus {
     Unknown,
 }
 
+// `KNOWN` is `ALL` without its last, `Unknown`: a status added after it breaks the build
+const _: () = assert!(matches!(JobStatus::ALL, [.., JobStatus::Unknown]));
+
 impl JobStatus {
     /// Every state a job can be shown in.
-    pub const KNOWN: [JobStatus; 8] = [
+    pub const ALL: [JobStatus; 9] = [
         JobStatus::Scheduled,
         JobStatus::Retrying,
         JobStatus::Waiting,
@@ -34,7 +39,11 @@ impl JobStatus {
         JobStatus::Completed,
         JobStatus::Failed,
         JobStatus::Cancelled,
+        JobStatus::Unknown,
     ];
+
+    /// Every state a job can be shown in.
+    pub const KNOWN: &[JobStatus] = Self::ALL.split_at(8).0;
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -83,7 +92,7 @@ impl JobStatus {
 
 impl From<String> for JobStatus {
     fn from(value: String) -> Self {
-        Self::KNOWN
+        Self::ALL
             .into_iter()
             .find(|s| s.as_str() == value)
             .unwrap_or(JobStatus::Unknown)
@@ -137,16 +146,14 @@ impl StatusFilter {
         }
     }
 
-    pub fn parse(value: &str) -> Self {
-        Self::ALL
-            .into_iter()
-            .find(|f| f.as_str() == value)
-            .unwrap_or_default()
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.as_str() == value)
     }
 }
 
 /// Where a job comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, utoipa::ToSchema)]
+#[schema(rename_all = "snake_case")]
 pub enum SourceFilter {
     #[default]
     Any,
@@ -185,62 +192,108 @@ impl SourceFilter {
         }
     }
 
-    pub fn parse(value: &str) -> Self {
-        Self::ALL
-            .into_iter()
-            .find(|f| f.as_str() == value)
-            .unwrap_or_default()
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.as_str() == value)
     }
 }
+
+impl utoipa::PartialSchema for StatusFilter {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::Schema> {
+        utoipa::openapi::ObjectBuilder::new()
+            .schema_type(utoipa::openapi::Type::String)
+            .enum_values(Some(Self::ALL.map(Self::as_str)))
+            .into()
+    }
+}
+
+impl utoipa::ToSchema for StatusFilter {}
 
 /// A search by a part of the URL reads this many job ids back from where the page starts: a
 /// match nowhere costs a window, not the whole of `jobs`. The next window is a page away.
 pub const SEARCH_WINDOW: i64 = 200_000;
-/// The deadline of a search by a part of the URL: a scan of its window, never cut short.
-const SEARCH_DEADLINE: &str = "3s";
+/// The deadline of a list that may read much to find little: a search, a source among finished jobs.
+const LIST_DEADLINE: &str = "3s";
 
 #[derive(Debug, Clone, Default)]
 pub struct JobQuery {
     pub status: StatusFilter,
     pub source: SourceFilter,
-    /// A job id, a key or a part of the URL (a number: the id or the key only).
+    pub key: Option<JobKey>,
+    /// A part of the URL.
+    pub url: Option<String>,
+    /// The one field of the UI: a job id, a key or, when no job has it, a part of the URL (a number:
+    /// the id or the key only).
     pub search: Option<String>,
+    /// The jobs made by this one: its callbacks.
+    pub parent_id: Option<i64>,
     /// Keyset paging: jobs with a smaller id.
     pub before: Option<i64>,
     pub limit: i32,
 }
 
-/// A job with its state.
-#[derive(Debug, Clone, sqlx::FromRow)]
+/// A job with its state; the values of the headers meant for the target are hidden.
+#[derive(Debug, Clone, sqlx::FromRow, Serialize, utoipa::ToSchema)]
+#[schema(as = JobRow)]
 pub struct JobView {
     pub id: i64,
     #[sqlx(try_from = "sqlx::types::Json<serde_json::Value>")]
+    #[serde(serialize_with = "crate::models::job::serialize_meta_shown")]
     pub meta: JobMeta,
+    #[sqlx(json(nullable))]
+    #[serde(serialize_with = "crate::models::headers::serialize_shown")]
+    pub headers: Option<HashMap<String, String>>,
+    /// The body as it is stored: a list of bytes. Absent in the lists.
+    // the lists do not read it: it may be megabytes
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<Vec<u8>>,
     pub schedule_id: Option<String>,
     /// The job this one derives from; only callbacks have one today.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<i64>,
     /// The batch the job was created in.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<i64>,
     pub key: Option<String>,
+    #[serde(skip)]
     pub created_at: DateTime<Utc>,
     #[sqlx(try_from = "String")]
     pub status: JobStatus,
+    /// The attempt of this state, from 0.
     pub attempt: i32,
+    /// When a `scheduled` or `retrying` job is due; since when the job is in any other status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_at: Option<DateTime<Utc>>,
     /// When a scheduled job is due.
+    #[serde(skip)]
     pub scheduled_at: Option<DateTime<Utc>>,
     /// Since when a waiting job waits for a place, an enqueued one for a worker.
+    #[serde(skip)]
     pub enqueued_at: Option<DateTime<Utc>>,
+    #[serde(skip)]
     pub claimed_at: Option<DateTime<Utc>>,
+    #[serde(skip)]
     pub instance_id: Option<String>,
+    #[serde(skip)]
     pub processed_at: Option<DateTime<Utc>>,
     /// The start of the attempt that finished: its duration is `processed_at - started_at`.
+    #[serde(skip)]
     pub started_at: Option<DateTime<Utc>>,
-    /// The time of the rule this schedule run is for; `None` for a run now.
+    /// The time of a schedule run by its rule, sent as `Irisqo-Scheduled-At`; absent for a run now.
+    #[serde(rename = "scheduled_at", skip_serializing_if = "Option::is_none")]
     pub rule_at: Option<DateTime<Utc>>,
 }
 
+impl crate::models::Cursor for JobView {
+    type Cursor = i64;
+
+    fn cursor(&self) -> i64 {
+        self.id
+    }
+}
+
 const VIEW: &str = "
-    SELECT j.id, j.meta, j.schedule_id, j.parent_id, j.batch_id, j.key, j.created_at,
+    SELECT j.id, j.meta, j.headers, j.schedule_id, j.parent_id, j.batch_id, j.key, j.created_at,
         CASE
             WHEN s.id IS NOT NULL THEN CASE WHEN s.attempt > 0 THEN 'retrying' ELSE 'scheduled' END
             WHEN w.id IS NOT NULL THEN 'waiting'
@@ -250,6 +303,7 @@ const VIEW: &str = "
             ELSE 'unknown'
         END AS status,
         coalesce(s.attempt, e.attempt, w.attempt, c.attempt, p.attempt, 0) AS attempt,
+        coalesce(s.at, e.at, w.at, c.at, p.at) AS status_at,
         s.at AS scheduled_at, coalesce(e.at, w.at) AS enqueued_at, c.at AS claimed_at,
         c.instance_id::text AS instance_id, p.at AS processed_at, p.started_at, j.scheduled_at AS rule_at
     FROM jobs AS j
@@ -320,9 +374,9 @@ pub struct JobRows {
     pub searched_from: Option<i64>,
 }
 
-/// What the list read: a page, or nothing by its deadline (a search by URL took too long).
+/// What the list read: a page, or nothing by its deadline.
 #[derive(Debug)]
-#[must_use = "a search past its deadline shows no page: say so"]
+#[must_use = "a list past its deadline shows no page: say so"]
 pub enum JobList {
     Page(JobRows),
     PastDeadline,
@@ -330,6 +384,69 @@ pub enum JobList {
 
 /// Newest first, `query.limit` at most.
 pub async fn list(pool: &Pool<Postgres>, query: &JobQuery) -> Result<JobList, Error> {
+    let is_search = query.key.is_some() || query.url.is_some() || query.search.is_some();
+    let reads_much = query.source != SourceFilter::Any && query.status.reads_finished();
+    if !is_search && !reads_much {
+        // one statement, as the poll repeats it
+        return Ok(JobList::Page(JobRows {
+            jobs: page(pool, query, None, None, 0).await?,
+            searched_from: None,
+        }));
+    }
+    match list_by_deadline(pool, query).await {
+        Ok(rows) => Ok(JobList::Page(rows)),
+        Err(err) if super::is_past_deadline(&err) => Ok(JobList::PastDeadline),
+        Err(err) => Err(err.into()),
+    }
+}
+
+async fn list_by_deadline(pool: &Pool<Postgres>, query: &JobQuery) -> Result<JobRows, sqlx::Error> {
+    let mut tx = super::begin_read(pool, LIST_DEADLINE).await?;
+    let search = query.search.as_deref();
+    let mut ids = None;
+    let mut url = query.url.as_deref();
+    if let Some(key) = query.key.as_deref().or(search) {
+        let by_key: Option<i64> = sqlx::query_scalar("SELECT id FROM jobs WHERE key = $1")
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+        // a number is a job id (or a key), not a part of every URL with a port
+        let number = search.filter(|s| is_number(s));
+        if by_key.is_none() && number.is_none() && query.key.is_none() {
+            url = search;
+        } else {
+            let by_id = number.and_then(|s| s.parse().ok());
+            ids = Some(by_id.into_iter().chain(by_key).collect());
+        }
+    }
+    let url = url.map(super::like_pattern);
+    if url.is_none() || ids.is_some() || !query.status.reads_finished() {
+        return Ok(JobRows {
+            jobs: page(&mut *tx, query, ids, url, 0).await?,
+            searched_from: None,
+        });
+    }
+    // two lookups of the primary key: where the window starts, and the oldest job retention left
+    let (newest, oldest): (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT max(id) + 1, min(id) FROM jobs")
+            .fetch_one(&mut *tx)
+            .await?;
+    let window_from = (query.before.or(newest).unwrap_or(1)).saturating_sub(SEARCH_WINDOW);
+    Ok(JobRows {
+        jobs: page(&mut *tx, query, None, url, window_from).await?,
+        // a window reaching the oldest job searched them all
+        searched_from: Some(window_from).filter(|&from| from > oldest.unwrap_or(1)),
+    })
+}
+
+/// The jobs from the id `from` up: of these `ids`, with a URL like `url`.
+async fn page(
+    db: impl PgExecutor<'_>,
+    query: &JobQuery,
+    ids: Option<Vec<i64>>,
+    url: Option<String>,
+    from: i64,
+) -> Result<Vec<JobView>, sqlx::Error> {
     // start from the rows of the status asked for, then the same view as `get`
     let view = match query.status.candidates() {
         Some(ids) => VIEW.replacen(
@@ -339,62 +456,26 @@ pub async fn list(pool: &Pool<Postgres>, query: &JobQuery) -> Result<JobList, Er
         ),
         None => VIEW.to_owned(),
     };
+    // each filter is in the text only when given: one statement for all of them gets one generic
+    // plan, which walks the whole of `jobs` for an id or a parent
     let source = query.source.condition();
+    let by_parent = query.parent_id.map_or("", |_| "AND j.parent_id = $4");
+    let by_id = ids.as_ref().map_or("", |_| "AND j.id = ANY($5)");
+    let by_url = url.as_ref().map_or("", |_| "AND j.meta->>'url' ILIKE $6");
     let sql = format!(
-        "WITH v AS ({view}
-            WHERE j.id < $1
-              AND ($2::text IS NULL OR j.id::text = $2 OR j.key = $2 OR ($3::text IS NOT NULL AND j.meta->>'url' ILIKE $3))
-              AND j.id >= $6
-              {source}
-        )
-        SELECT * FROM v
-        WHERE $4 = 'all'
-           OR ($4 = 'active' AND status IN ('scheduled', 'retrying', 'waiting', 'enqueued', 'processing'))
-           OR status = $4
-        ORDER BY id DESC
-        LIMIT $5"
+        "{view} WHERE j.id < $1 AND j.id >= $2 {source} {by_parent} {by_id} {by_url}
+        ORDER BY j.id DESC LIMIT $3"
     );
-    let search = query
-        .search
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    // a number is a job id (or a key), not a part of every URL with a port
-    let pattern = search.filter(|s| !is_number(s)).map(super::like_pattern);
-    let page = |window_from: Option<i64>| {
-        sqlx::query_as::<_, JobView>(sqlx::AssertSqlSafe(sql.clone()))
-            // a bound always, not `$1 IS NULL OR`: a generic plan would read the index to the page
-            .bind(query.before.unwrap_or(i64::MAX))
-            .bind(search)
-            .bind(pattern.clone())
-            .bind(query.status.as_str())
-            .bind(query.limit)
-            .bind(window_from.unwrap_or(0))
-    };
-    // a page without a search by URL, or of the pending jobs only, reads what it shows: one
-    // statement, as the poll repeats it
-    if pattern.is_none() || !query.status.reads_finished() {
-        return Ok(JobList::Page(JobRows {
-            jobs: page(None).fetch_all(pool).await?,
-            searched_from: None,
-        }));
-    }
-    let mut tx = super::begin_read(pool, SEARCH_DEADLINE).await?;
-    // two lookups of the primary key: where the window starts, and the oldest job retention left
-    let (newest, oldest): (Option<i64>, Option<i64>) =
-        sqlx::query_as("SELECT max(id) + 1, min(id) FROM jobs")
-            .fetch_one(&mut *tx)
-            .await?;
-    let window_from = query.before.or(newest).unwrap_or(1) - SEARCH_WINDOW;
-    match page(Some(window_from)).fetch_all(&mut *tx).await {
-        Ok(jobs) => Ok(JobList::Page(JobRows {
-            jobs,
-            // a window reaching the oldest job searched them all
-            searched_from: Some(window_from).filter(|&from| from > oldest.unwrap_or(1)),
-        })),
-        Err(err) if super::is_past_deadline(&err) => Ok(JobList::PastDeadline),
-        Err(err) => Err(err.into()),
-    }
+    sqlx::query_as::<_, JobView>(sqlx::AssertSqlSafe(sql))
+        // a bound always, not `$1 IS NULL OR`: a generic plan would read the index to the page
+        .bind(query.before.unwrap_or(i64::MAX))
+        .bind(from)
+        .bind(query.limit)
+        .bind(query.parent_id)
+        .bind(ids)
+        .bind(url)
+        .fetch_all(db)
+        .await
 }
 
 /// The runs of a schedule (`j`, `$1`) whose time is from `$2` to `$3` (none: no end): the time of
@@ -470,8 +551,10 @@ pub async fn batch_jobs(
     Ok(rows)
 }
 
+/// A job with its body.
 pub async fn get(pool: &Pool<Postgres>, job_id: i64) -> Result<Option<JobView>, Error> {
-    let sql = format!("{VIEW} WHERE j.id = $1");
+    let view = VIEW.replacen("SELECT ", "SELECT j.body, ", 1);
+    let sql = format!("{view} WHERE j.id = $1");
     let row = sqlx::query_as::<_, JobView>(sqlx::AssertSqlSafe(sql))
         .bind(job_id)
         .fetch_optional(pool)

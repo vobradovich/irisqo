@@ -13,7 +13,7 @@ use crate::{
         results::{JobResult, JobResultType},
     },
     models::headers::{HIDDEN, shown_value},
-    models::{CallbackMode, JobCallback, JobMeta, JobRetry, JobRow, JobSink},
+    models::{CallbackMode, JobCallback, JobMeta, JobRetry, JobSink},
 };
 
 /// A header of the target's answer: the value is hidden when the name looks like a
@@ -425,8 +425,7 @@ pub struct JobDetailView {
 
 impl JobDetailView {
     pub fn new(
-        view: &JobView,
-        job: &JobRow,
+        job: &JobView,
         result: Option<&JobResult>,
         history: Vec<JobHistoryRow>,
         trace_url: Option<&str>,
@@ -434,7 +433,7 @@ impl JobDetailView {
         now: DateTime<Utc>,
     ) -> Self {
         let result = result.map(ResultView::new);
-        let callback = view.meta.callback.as_ref().map(|callback| {
+        let callback = job.meta.callback.as_ref().map(|callback| {
             let types = callback.effective_types().iter().map(|t| t.as_str());
             CallbackView::new(
                 callback,
@@ -444,7 +443,7 @@ impl JobDetailView {
             )
         });
         // a callback knows the mode it is sent in, also when its parent was deleted
-        let callback_of = view.meta.callback_as.map(CallbackMode::as_str);
+        let callback_of = job.meta.callback_as.map(CallbackMode::as_str);
         let trace_href = result
             .as_ref()
             .and_then(|r| r.trace_id.as_deref())
@@ -452,18 +451,18 @@ impl JobDetailView {
             .map(|(id, template)| template.replace("{trace_id}", id));
         let body = job.body.as_deref().unwrap_or_default();
         JobDetailView {
-            row: JobRowView::new(view, now),
+            row: JobRowView::new(job, now),
             callback_of,
             callback,
-            created: utc(view.created_at),
-            key: view.key.clone().unwrap_or_else(|| "-".into()),
-            request: RequestView::new(&view.meta, job.headers.as_ref(), body, body.len()),
+            created: utc(job.created_at),
+            key: job.key.clone().unwrap_or_else(|| "-".into()),
+            request: RequestView::new(&job.meta, job.headers.as_ref(), body, body.len()),
             result,
             trace_href,
             history,
             // the time of the rule outlives its schedule; "run now" needs the schedule to tell
-            rule_at: (view.rule_at.is_some() || view.schedule_id.is_some())
-                .then(|| rule_time(view.rule_at, now)),
+            rule_at: (job.rule_at.is_some() || job.schedule_id.is_some())
+                .then(|| rule_time(job.rule_at, now)),
             notice: None,
         }
     }
@@ -631,6 +630,8 @@ fn a_waiting_job_reads_how_long_it_waits() {
         let job = JobView {
             id: 1,
             meta: crate::models::JobMeta::default(),
+            headers: None,
+            body: None,
             schedule_id: None,
             parent_id: None,
             batch_id: None,
@@ -638,6 +639,7 @@ fn a_waiting_job_reads_how_long_it_waits() {
             created_at: now,
             status: JobStatus::Waiting,
             attempt: 0,
+            status_at: Some(at),
             scheduled_at: None,
             enqueued_at: Some(at),
             claimed_at: None,

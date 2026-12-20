@@ -13,10 +13,10 @@ use chrono::Utc;
 use url::form_urlencoded;
 
 use super::{
-    FilterLink, Live, Nav, PAGE_SIZE, cut_page, is_htmx, not_found, query_pairs, redirect,
-    server_error,
+    FilterLink, Live, Nav, PAGE_SIZE, is_htmx, not_found, query_pairs, redirect, server_error,
     views::{JobDetailView, JobRowView, filters, relative},
 };
+use crate::models::cut_page;
 use crate::{
     db::{
         self,
@@ -61,7 +61,8 @@ impl Empty {
             Empty::NoOlder => "No older jobs.".to_owned(),
             Empty::NoMatchFrom(from) => format!("No match among the jobs from #{from} on."),
             Empty::PastDeadline => {
-                "The search took too long: narrow it by the status or the source.".to_owned()
+                "The list took too long: narrow it by the status, the source or a search."
+                    .to_owned()
             }
         }
     }
@@ -127,10 +128,10 @@ impl ListParams {
         let mut params = ListParams::default();
         for (key, value) in query_pairs(query) {
             match key.as_ref() {
-                "status" => params.status = StatusFilter::parse(&value),
-                "source" => params.source = SourceFilter::parse(&value),
+                "status" => params.status = StatusFilter::parse(&value).unwrap_or_default(),
+                "source" => params.source = SourceFilter::parse(&value).unwrap_or_default(),
                 "q" => params.q = value.trim().to_owned(),
-                "before" => params.before = value.parse().ok(),
+                "cursor" => params.before = value.parse().ok(),
                 "live" => params.live = value != "0",
                 _ => {}
             }
@@ -155,7 +156,7 @@ impl ListParams {
             out.append_pair("q", &self.q);
         }
         if let Some(before) = before {
-            out.append_pair("before", &before.to_string());
+            out.append_pair("cursor", &before.to_string());
         }
         if !live {
             out.append_pair("live", "0");
@@ -196,7 +197,11 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
     let query = JobQuery {
         status: params.status,
         source: params.source,
+        // the one field of the UI: none of the API's own
+        key: None,
+        url: None,
         search: search.map(str::to_owned),
+        parent_id: None,
         before: params.before,
         limit: i32::from(PAGE_SIZE) + 1,
     };
@@ -340,26 +345,24 @@ pub async fn jobs_page(State(state): State<Arc<AppState>>, RawQuery(query): RawQ
 }
 
 pub async fn job_history(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> Response {
-    match history::get_by_id(&state.pool, id, 200, 0).await {
+    match history::get_by_id(&state.pool, id, None, 200).await {
         Ok(history) => JobHistoryPartial { id, history }.into_response(),
         Err(err) => server_error(&err),
     }
 }
 
 async fn load_job(state: &AppState, id: i64) -> Result<Option<JobDetailView>, Error> {
-    let (view, job, result, history, callbacks) = tokio::try_join!(
+    let (job, result, history, callbacks) = tokio::try_join!(
         db::jobview::get(&state.pool, id),
-        db::jobqueue::get_by_id_safe(&state.pool, id),
         results::get_by_id(&state.pool, id),
-        history::get_by_id(&state.pool, id, 500, 0),
+        history::get_by_id(&state.pool, id, None, 500),
         db::jobview::callbacks(&state.pool, id),
     )?;
-    let (Some(view), Some(job)) = (view, job) else {
+    let Some(job) = job else {
         return Ok(None);
     };
     let result = result.map(results::JobResult::from);
     Ok(Some(JobDetailView::new(
-        &view,
         &job,
         result.as_ref(),
         history,

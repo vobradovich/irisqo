@@ -1,8 +1,9 @@
+use crate::handlers::extract::Path;
 use crate::models::AppState;
 use crate::models::{Error, Problem};
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::State,
     response::{IntoResponse, Response},
     routing::get,
 };
