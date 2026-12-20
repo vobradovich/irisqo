@@ -6,7 +6,7 @@ use std::time::Duration;
 use irisqo::{
     AppState,
     cli::Command,
-    db::{self, setup},
+    db::{self, pool::Operation, setup},
     handlers::openapi,
     models::{DbOptions, Options, Role, new_instance_id},
     otel::{self, Telemetry},
@@ -106,9 +106,11 @@ async fn serve(options: Options) {
         .inspect_err(|err| tracing::error!("heartbeat error {:?}", err));
 
     // All workers have finished their jobs: release whatever is still locked by this instance.
-    let killed = state.service_pool.run_within(KILL_TIMEOUT, async |conn| {
-        db::instances::kill(conn, &state.instance_id).await
-    });
+    let killed = state
+        .service_pool
+        .run_within(Operation::Release, KILL_TIMEOUT, async |conn| {
+            db::instances::kill(conn, &state.instance_id).await
+        });
     if let Err(err) = killed.await {
         tracing::error!("db::instances::kill error {:?}", err);
     }

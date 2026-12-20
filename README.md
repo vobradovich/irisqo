@@ -458,27 +458,8 @@ Jobs continue the trace of the request that created them (W3C `traceparent`/`tra
 - the result (`/api/v1/jobs/{id}/result`) has the `trace_id` and `span_id` of its attempt.
 
 #### Metrics
-| Metric | Type | Attributes |
-|---|---|---|
-| `http.server.request.duration` | histogram, s | `http.request.method`, `http.route`, `http.response.status_code` |
-| `http.server.active_requests` | up-down counter | `http.request.method` |
-| `http.client.request.duration` | histogram, s | `http.request.method`, `server.address`, `server.port`, `http.response.status_code`, `error.type` |
-| `db.client.connection.count` | gauge | `db.client.connection.pool.name` (`http`, `services`), `db.client.connection.state` (`idle`, `used`) |
-| `db.client.connection.max` | gauge | `db.client.connection.pool.name` |
-| `irisqo.jobs.created` | counter | `job.type` (`immediate`, `delayed`, `scheduled`): jobs created by requests, not the ones that create none |
-| `irisqo.job.attempt.duration` | histogram, s | `job.outcome` (`completed`, `failed`, `retry`) |
-| `irisqo.job.queue.duration` | histogram, s | `job.flow` (`none`, `declared`, `undeclared`): from due (a job of a flow: promoted) to claimed |
-| `irisqo.schedule.lateness` | histogram, s | how late the first attempt of a schedule run is claimed after the time of its rule (a run now has none) |
-| `irisqo.jobs.in_flight` | up-down counter | attempts running on the instance |
-| `irisqo.queue.depth` | gauge | `state` (`scheduled`, `waiting`, `enqueued`, `processing`), the whole queue, every 15 s |
-| `irisqo.queue.lag` | gauge, s | how long the oldest job ready for a worker has waited (`waiting` is no lag) |
-| `irisqo.queue.wait` | gauge, s | `flow.paused` (`true`, `false`): how long the oldest `waiting` job has waited for a place in its flow, since it last entered `waiting` |
-| `irisqo.locks.expired` | counter | jobs released by the lock reaper |
-| `irisqo.instances.expired` | counter | instances declared dead |
-| `irisqo.retention.deleted` | counter | `kind` (`completed`, `cancelled`, `failed`, `schedules`, `instances`) |
-
-Each scheduler reports `irisqo.queue.*` for the whole queue, and nothing while it cannot count it (the database is
-down). Aggregate across schedulers with `max` to avoid double counting.
+HTTP requests in and out, job attempts, the queue (depth, lag, wait for a flow), the background database calls and the
+connection pools: [the list with its attributes, and the alerts](docs/deploy.md#metrics).
 
 With `OTEL_METRICS_EXPORTER=prometheus` (or `otlp,prometheus`) every instance serves the same
 metrics at `GET /metrics` in the Prometheus text format; otherwise `/metrics` is a 404. Names follow

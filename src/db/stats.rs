@@ -49,14 +49,14 @@ pub struct QueueWaits {
     pub paused: f64,
 }
 
-/// Apart from [`queue_stats`], which a live page of the UI repeats: this reads `flows` for every
-/// row of `waiting`.
+/// Apart from [`queue_stats`], which a live page of the UI repeats: this joins every row of
+/// `waiting` to the paused flows.
 pub async fn queue_waits(db: impl PgExecutor<'_>) -> Result<QueueWaits, Error> {
     const SQL: &str = "
     SELECT
-        greatest(0, coalesce(extract(epoch FROM now() - min(w.at) FILTER (WHERE f.paused IS NOT TRUE)), 0))::float8 AS active,
-        greatest(0, coalesce(extract(epoch FROM now() - min(w.at) FILTER (WHERE f.paused)), 0))::float8 AS paused
-    FROM waiting AS w LEFT JOIN flows AS f ON f.flow_id = w.flow_key";
+        greatest(0, coalesce(extract(epoch FROM now() - min(w.at) FILTER (WHERE f.flow_id IS NULL)), 0))::float8 AS active,
+        greatest(0, coalesce(extract(epoch FROM now() - min(w.at) FILTER (WHERE f.flow_id IS NOT NULL)), 0))::float8 AS paused
+    FROM waiting AS w LEFT JOIN flows AS f ON f.flow_id = w.flow_key AND f.paused";
     let waits = sqlx::query_as::<_, QueueWaits>(SQL).fetch_one(db).await?;
     Ok(waits)
 }

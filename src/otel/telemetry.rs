@@ -14,7 +14,7 @@ use tracing_subscriber::{
     EnvFilter, Layer, filter::Targets, layer::SubscriberExt, util::SubscriberInitExt,
 };
 
-use super::{TRACING_TARGET, prometheus};
+use super::{TRACING_TARGET, metrics::limit_targets, prometheus};
 use crate::models::Environment;
 
 /// Logs of these crates are never exported as OTel logs: the exporter itself uses them,
@@ -149,7 +149,9 @@ impl Telemetry {
         }
 
         let metrics = with_metric_readers(
-            SdkMeterProvider::builder().with_resource(resource.clone()),
+            SdkMeterProvider::builder()
+                .with_resource(resource.clone())
+                .with_view(limit_targets),
             &MetricsExporter::parse_list(&exporter_kind("METRICS")),
         );
 

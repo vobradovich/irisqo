@@ -11,10 +11,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::{Held, Options, TargetPolicy, targets::GuardedResolver};
-use crate::db::{
-    setup::{self, ServicePool},
-    stats,
-};
+use crate::db::{pool::ServicePool, setup, stats};
 
 #[cfg(not(any(feature = "rustls", feature = "native-tls")))]
 compile_error!("enable a TLS backend: feature `rustls` (default) or `native-tls`");

@@ -1,6 +1,6 @@
 use crate::models::{CallbackMode, SigningKeys};
 use crate::{
-    db,
+    db::{self, pool::Operation},
     features::{
         self,
         callbacks::JobOutcome,
@@ -10,7 +10,10 @@ use crate::{
         AppState, Error, JobCreate, JobEntry, JobMeta, JobRetry, JobRow, JobSink, JobWithAttempt,
         LARGE_RESPONSE, targets,
     },
-    otel::{self, HeaderInjector, metrics::metrics},
+    otel::{
+        self, HeaderInjector,
+        metrics::{Active, metrics},
+    },
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -138,12 +141,12 @@ pub async fn job_execute(app_state: &AppState, job_with_attempt: JobWithAttempt)
         .set_parent(parent)
         .inspect_err(|err| debug!("job.run set_parent error {:?}", err));
     let metrics = metrics();
-    metrics.jobs_in_flight.add(1, &[]);
+    let in_flight = Active::new(&metrics.jobs_in_flight, Vec::new());
     let start = Instant::now();
     let outcome = job_attempt(app_state, job_with_attempt)
         .instrument(span.clone())
         .await;
-    metrics.jobs_in_flight.add(-1, &[]);
+    drop(in_flight);
     let status = match &outcome {
         Outcome::Done(completion) => completion.result.processed_status(),
         Outcome::Retry(_) => "retry",
@@ -275,7 +278,7 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
     if !retries.is_empty() {
         let total = retries.len() as u64;
         _ = write_with_retry(write_pauses(), || {
-            pool.run(async |conn| {
+            pool.run(Operation::WriteRetries, async |conn| {
                 db::jobqueue::retry_many(conn, instance_id, &retries).await
             })
         })
@@ -297,7 +300,7 @@ pub async fn complete(app_state: &AppState, outcomes: Vec<Outcome>) {
     for completion in &scheduled {
         let job_id = completion.job_id;
         _ = write_with_retry(write_pauses(), || {
-            pool.run(async |conn| {
+            pool.run(Operation::WriteScheduledResult, async |conn| {
                 let written = processed_scheduled(&mut *conn, instance_id, completion).await;
                 shrink_after(conn, completion.result.body.len());
                 written
@@ -335,7 +338,7 @@ async fn write_results(app_state: &AppState, plain: &[Completion]) {
     let total = plain.len() as u64;
     let body_bytes = plain.iter().map(|c| c.result.body.len()).sum();
     _ = write_with_retry(write_pauses(), || {
-        app_state.service_pool.run(async |conn| {
+        app_state.service_pool.run(Operation::WriteResults, async |conn| {
             let written =
                 results::processed_many(&mut *conn, plain.iter().map(Completion::row), instance_id)
                     .await;
@@ -401,7 +404,7 @@ async fn job_run_http(
     let span = tracing::info_span!(
         target: otel::TRACING_TARGET,
         "HTTP request",
-        otel.name = %req.method(),
+        otel.name = otel::method_label(req.method()),
         otel.kind = ?SpanKind::Client,
         otel.status_code = Empty,
         http.request.method = %req.method(),
@@ -631,7 +634,7 @@ fn client_attrs(method: &hyper::Method, uri: &hyper::Uri) -> Vec<KeyValue> {
             80
         });
     vec![
-        KeyValue::new("http.request.method", method.as_str().to_owned()),
+        KeyValue::new("http.request.method", otel::method_label(method)),
         KeyValue::new("server.address", uri.host().unwrap_or_default().to_owned()),
         KeyValue::new("server.port", i64::from(port)),
     ]

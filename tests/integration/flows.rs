@@ -335,9 +335,7 @@ async fn the_waiting_jobs_of_a_flow_count_apart_and_are_no_lag(pool: PgPool) -> 
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
-async fn the_wait_is_of_the_oldest_waiting_job_paused_flows_apart(
-    pool: PgPool,
-) -> anyhow::Result<()> {
+async fn queue_waits_split_active_and_paused_flows(pool: PgPool) -> anyhow::Result<()> {
     let waits = irisqo::db::stats::queue_waits(&pool).await?;
     assert_eq!((waits.active, waits.paused), (0.0, 0.0));
 
@@ -361,12 +359,9 @@ async fn the_wait_is_of_the_oldest_waiting_job_paused_flows_apart(
     );
 
     // a declared flow that is not paused counts as well
-    sqlx::query(
-        "UPDATE waiting SET at = now() - interval '3 hours'
-         WHERE id = (SELECT min(id) FROM waiting WHERE flow_key = 'declared')",
-    )
-    .execute(&pool)
-    .await?;
+    sqlx::query("UPDATE waiting SET at = now() - interval '3 hours' WHERE flow_key = 'declared'")
+        .execute(&pool)
+        .await?;
     let waits = irisqo::db::stats::queue_waits(&pool).await?;
     let hours = waits.active / 3600.0;
     assert!((3.0..3.1).contains(&hours), "{hours}");

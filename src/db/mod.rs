@@ -1,6 +1,7 @@
 pub mod instances;
 pub mod jobqueue;
 pub mod jobview;
+pub mod pool;
 pub mod retention;
 pub mod setup;
 pub mod stats;

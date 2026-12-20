@@ -188,7 +188,7 @@ async fn a_database_call_past_its_deadline_closes_its_connection(
     let one = db::setup::connect(&db, 1, "test").await;
     const PID: &str = "SELECT pg_backend_pid()";
     let before: i32 = sqlx::query_scalar(PID).fetch_one(&one).await?;
-    let err = db::setup::bounded(&one, Duration::from_millis(100), async |conn| {
+    let err = db::pool::bounded(&one, Duration::from_millis(100), async |conn| {
         Ok(sqlx::query("SELECT pg_sleep(5)").execute(conn).await?)
     })
     .await

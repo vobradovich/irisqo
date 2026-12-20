@@ -3,7 +3,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
 use crate::{
-    db, features,
+    db::{self, pool::Operation},
+    features,
     models::{AppState, HEARTBEAT_INTERVAL},
 };
 
@@ -26,7 +27,7 @@ pub async fn run(app_state: &AppState, stop: CancellationToken) {
             _ = interval.tick() => {},
         );
         _ = pool
-            .run_within(HEARTBEAT_INTERVAL, async |conn| {
+            .run_within(Operation::Heartbeat, HEARTBEAT_INTERVAL, async |conn| {
                 features::instances::live(conn, instance_id, &roles).await
             })
             .await
@@ -34,7 +35,7 @@ pub async fn run(app_state: &AppState, stop: CancellationToken) {
         let (ids, attempts) = app_state.held.columns();
         if !ids.is_empty() {
             _ = pool
-                .run_within(HEARTBEAT_INTERVAL, async |conn| {
+                .run_within(Operation::RenewLeases, HEARTBEAT_INTERVAL, async |conn| {
                     db::jobqueue::renew_leases(conn, instance_id, &ids, &attempts).await
                 })
                 .await
