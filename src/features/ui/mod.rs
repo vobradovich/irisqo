@@ -3,6 +3,7 @@
 //! and endpoints would serve another hypermedia library (Datastar) as well.
 
 mod assets;
+mod batches;
 mod csrf;
 mod flows;
 pub mod form;
@@ -132,6 +133,9 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/ui/jobs/{id}/cancel", post(jobs::job_cancel))
         .route("/ui/jobs/{id}/delete", post(jobs::job_delete))
         .route("/ui/jobs/{id}/clone", get(job_clone))
+        .route("/ui/batches", get(batches::batches_page))
+        .route("/ui/batches/{id}", get(batches::batch_page))
+        .route("/ui/batches/{id}/cancel", post(batches::batch_cancel))
         .route("/ui/schedules", get(schedules::schedules_page))
         .route("/ui/settings", get(settings::settings_page))
         .route("/ui/stats", get(stats::stats_page))
@@ -285,6 +289,14 @@ async fn job_clone(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> R
     let job = match db::jobqueue::get_by_id(&state.pool, id).await {
         Ok(Some(job)) => job,
         Ok(None) => return not_found(&state, format!("Job {id}")),
+        Err(Error::DbError(sqlx::Error::ColumnDecode { .. })) => {
+            let error = format!("job {id} has a request that cannot be read.");
+            let form = JobForm {
+                errors: BTreeMap::from([("form", error)]),
+                ..JobForm::default()
+            };
+            return filled(&state, Ok(form), "");
+        }
         Err(err) => return server_error(&err),
     };
     let body = job.body.as_deref().unwrap_or_default();

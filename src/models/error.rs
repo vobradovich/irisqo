@@ -18,7 +18,7 @@ pub const INVALID_PARAMS_TYPE: &str =
 /// at once (RFC 9457 `errors` extension), the UI form shows each one next to its field.
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct ParamError {
-    /// The field, as JSON names it (`delay`, `callback.url`), however the job came.
+    /// The field, as JSON names it (`delay`, `callback.url`, `jobs[3].url`), however the job came.
     #[schema(value_type = String)]
     pub parameter: Cow<'static, str>,
     /// What is wrong, for a human: "must be a number of seconds".
@@ -31,6 +31,12 @@ impl ParamError {
             parameter: parameter.into(),
             detail: detail.into(),
         }
+    }
+
+    /// The error of a field of `parent`: `callback.url` of `jobs[3]` is `jobs[3].callback.url`.
+    #[must_use]
+    pub fn under(self, parent: &str) -> Self {
+        Self::new(format!("{parent}.{}", self.parameter), self.detail)
     }
 }
 
@@ -135,6 +141,20 @@ pub enum Error {
     #[error("Flow Not Found - {0}")]
     FlowNotFound(String),
 
+    #[error("Batch Not Found - {0}")]
+    BatchNotFound(i64),
+
+    /// The batch has ended: there is nothing to cancel.
+    #[error("Batch Finished - {0}")]
+    BatchFinished(i64),
+
+    /// Keys of the jobs of a new batch that other jobs have: every one of them, for a 409.
+    #[error("Keys taken: {}", describe(.0))]
+    KeysTaken(Vec<ParamError>),
+
+    #[error("Too many jobs in a batch: {0}")]
+    TooManyJobs(usize),
+
     /// The target did not answer within the timeout of the job.
     #[error(transparent)]
     Timeout(#[from] Elapsed),
@@ -197,6 +217,10 @@ impl Error {
             | Error::ResultNotFound(_)
             | Error::ScheduleNotFound(_)
             | Error::FlowNotFound(_)
+            | Error::BatchNotFound(_)
+            | Error::BatchFinished(_)
+            | Error::KeysTaken(_)
+            | Error::TooManyJobs(_)
             | Error::Timeout(_)
             | Error::IoError(_)
             | Error::HttpError(_)
@@ -211,10 +235,7 @@ impl Error {
 }
 
 fn not_found(detail: String) -> Problem {
-    Problem {
-        detail: Some(detail),
-        ..Problem::new(StatusCode::NOT_FOUND)
-    }
+    Problem::new(StatusCode::NOT_FOUND).with_detail(detail)
 }
 
 /// RFC 9457 problem details. Only the invalid parameters are explained; any other
@@ -227,13 +248,10 @@ impl From<Error> for Problem {
                     1 => "1 parameter is invalid.".to_owned(),
                     n => format!("{n} parameters are invalid."),
                 };
-                Problem {
-                    kind: Some(INVALID_PARAMS_TYPE),
-                    title: "Invalid parameters",
-                    detail: Some(detail),
-                    errors: Some(errors),
-                    ..Problem::new(StatusCode::BAD_REQUEST)
-                }
+                Problem::new(StatusCode::BAD_REQUEST)
+                    .with_type(INVALID_PARAMS_TYPE, "Invalid parameters")
+                    .with_detail(detail)
+                    .with_errors(errors)
             }
             Error::JobNotFound(id) => not_found(format!("Job {id} does not exist.")),
             Error::ResultNotFound(id) => not_found(format!(
@@ -241,6 +259,19 @@ impl From<Error> for Problem {
             )),
             Error::ScheduleNotFound(id) => not_found(format!("Schedule {id} does not exist.")),
             Error::FlowNotFound(name) => not_found(format!("Flow {name} does not exist.")),
+            Error::BatchNotFound(id) => not_found(format!("Batch {id} does not exist.")),
+            Error::BatchFinished(id) => {
+                Problem::new(StatusCode::CONFLICT).with_detail(format!("Batch {id} is finished."))
+            }
+            Error::KeysTaken(errors) => Problem::new(StatusCode::CONFLICT)
+                .with_detail("Other jobs have keys of this batch.")
+                .with_errors(errors),
+            Error::TooManyJobs(jobs) => {
+                Problem::new(StatusCode::PAYLOAD_TOO_LARGE).with_detail(format!(
+                    "A batch has up to {} jobs, not {jobs}.",
+                    crate::features::batches::MAX_JOBS
+                ))
+            }
             Error::DbError(sqlx::Error::RowNotFound) => Problem::new(StatusCode::NOT_FOUND),
             Error::Timeout(_)
             | Error::DbDeadline
@@ -252,12 +283,8 @@ impl From<Error> for Problem {
             | Error::ServerError(_)
             | Error::ClientError(_)
             | Error::BlockedTarget(_) => {
-                let problem = Problem {
-                    detail: Some(
-                        "The request could not be processed, see the server logs.".to_owned(),
-                    ),
-                    ..Problem::new(StatusCode::INTERNAL_SERVER_ERROR)
-                };
+                let problem = Problem::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_detail("The request could not be processed, see the server logs.");
                 tracing::error!(trace_id = problem.trace_id, "request failed: {:?}", item);
                 problem
             }

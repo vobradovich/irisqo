@@ -23,6 +23,7 @@ pub enum Operation {
     EnqueueScheduled,
     Promote,
     PromoteSweep,
+    FinishBatches,
     ExpireLocks,
     ExpireInstances,
     CountQueue,
@@ -30,6 +31,7 @@ pub enum Operation {
     PurgeJobs,
     PurgeSchedules,
     PurgeInstances,
+    PurgeBatches,
     Ready,
     Release,
 }
@@ -46,6 +48,7 @@ impl Operation {
             Self::EnqueueScheduled => "enqueue_scheduled",
             Self::Promote => "promote",
             Self::PromoteSweep => "promote_sweep",
+            Self::FinishBatches => "finish_batches",
             Self::ExpireLocks => "expire_locks",
             Self::ExpireInstances => "expire_instances",
             Self::CountQueue => "count_queue",
@@ -53,6 +56,7 @@ impl Operation {
             Self::PurgeJobs => "purge_jobs",
             Self::PurgeSchedules => "purge_schedules",
             Self::PurgeInstances => "purge_instances",
+            Self::PurgeBatches => "purge_batches",
             Self::Ready => "ready",
             Self::Release => "release",
         }

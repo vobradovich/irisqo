@@ -8,7 +8,8 @@ or relays the job's response to the next service as it is.
 A callback is a job itself: it has its own retries, timeout, history, trace and page in the UI,
 and it is linked to the job that made it (`parent_id`).
 
-Event types are `irisqo.job.completed`, `irisqo.job.failed` and `irisqo.job.cancelled`.
+Event types are `irisqo.job.completed`, `irisqo.job.failed` and `irisqo.job.cancelled`. A batch has a callback of
+its own, `irisqo.batch.finished`, with another body: [Batches](batches.md#callback).
 
 ## Modes
 
@@ -449,7 +450,7 @@ Other cases:
   most) and `after`, the id of the last job of the previous page. A page with fewer jobs than
   `limit` is the last one.
 - OpenAPI: the `callback_*` fields of the job request; the body of a `webhook` is the
-  `CallbackWebhook` schema, for receivers in the SDKs.
+  `CallbackWebhook` schema, of a batch `BatchWebhook`, for receivers in the SDKs.
 - [`webhook.yaml`](webhook.yaml): the endpoint of a receiver (OpenAPI 3.1), its headers and its
   body, for a server generator (`openapi-generator`, `oapi-codegen`...): put the path of your
   `callback.url` in place of `/irisqo-webhook`. A test keeps it up to date
@@ -467,6 +468,7 @@ column holds either:
 |---|---|
 | a run of a schedule | the schedule id, short (`01J…`), the whole id in its title |
 | a callback | `↳ #42`, a link to the job that made it; title `callback of #42` |
+| the callback of a batch | `↳ batch 7`, a link to the batch |
 | neither | nothing |
 
 The **Source** filter: `Any`, `Schedule runs`, `Callbacks`, `Direct` (neither). `Direct` hides

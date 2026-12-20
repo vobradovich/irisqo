@@ -41,10 +41,8 @@ fn bearer(value: &str) -> Option<&str> {
 }
 
 fn unauthorized(challenge: &'static str) -> Response {
-    let problem = Problem {
-        detail: Some("Send a valid API token: Authorization: Bearer <token>.".to_owned()),
-        ..Problem::new(StatusCode::UNAUTHORIZED)
-    };
+    let problem = Problem::new(StatusCode::UNAUTHORIZED)
+        .with_detail("Send a valid API token: Authorization: Bearer <token>.");
     let mut response = problem.into_response();
     response.headers_mut().insert(
         header::WWW_AUTHENTICATE,

@@ -13,26 +13,32 @@ pub async fn create(
     job: JobCreate,
     instance_id: &str,
 ) -> Result<(JobCreateRow, Stored), Error> {
-    let key = job.key.clone();
-    let res = if let Some(at) = job.at {
-        create_at(pool, job, at, instance_id).await
-    } else {
-        create_enqueue(pool, job, instance_id).await
-    };
-    // Check existing Job for idempotency
-    if let Err(Error::DbError(sqlx::Error::Database(ref err))) = res
-        && err.code().unwrap_or_default() == "23505"
-        && let Some(key) = key
-        && let Some(job) = get_id_by_key(pool, &key).await?
-    {
-        return Ok((job, Stored::EXISTING));
+    loop {
+        let res = if let Some(at) = job.at {
+            create_at(pool, &job, at, instance_id).await
+        } else {
+            create_enqueue(pool, &job, instance_id).await
+        };
+        let Some(key) = &job.key else {
+            return res.map(|job| (job, Stored::NEW));
+        };
+        match res {
+            // the key is taken; the job of it may be deleted before it is found: once more
+            Err(Error::DbError(sqlx::Error::Database(err)))
+                if err.constraint() == Some("ux_jobs_key") =>
+            {
+                if let Some(job) = get_id_by_key(pool, key).await? {
+                    return Ok((job, Stored::EXISTING));
+                }
+            }
+            res => return res.map(|job| (job, Stored::NEW)),
+        }
     }
-    res.map(|job| (job, Stored::NEW))
 }
 
 async fn create_enqueue(
     pool: &Pool<Postgres>,
-    job: JobCreate,
+    job: &JobCreate,
     instance_id: &str,
 ) -> Result<JobCreateRow, Error> {
     const SQL: &str = "
@@ -68,13 +74,13 @@ async fn create_enqueue(
     Ok(JobCreateRow {
         id: job_id,
         schedule_id: None,
-        key: job.key,
+        key: job.key.clone(),
     })
 }
 
 async fn create_at(
     pool: &Pool<Postgres>,
-    job: JobCreate,
+    job: &JobCreate,
     at: DateTime<Utc>,
     instance_id: &str,
 ) -> Result<JobCreateRow, Error> {
@@ -110,7 +116,7 @@ async fn create_at(
     Ok(JobCreateRow {
         id: job_id,
         schedule_id: None,
-        key: job.key,
+        key: job.key.clone(),
     })
 }
 
@@ -121,6 +127,27 @@ pub async fn get_by_id(pool: &Pool<Postgres>, job_id: i64) -> Result<Option<JobR
         .fetch_optional(pool)
         .await?;
     Ok(job)
+}
+
+/// [`get_by_id`] to show the job: a `meta` that cannot be read is empty, not an error.
+pub async fn get_by_id_safe(pool: &Pool<Postgres>, job_id: i64) -> Result<Option<JobRow>, Error> {
+    const SQL: &str = "SELECT * FROM jobs WHERE id = $1";
+    let Some(row) = sqlx::query(SQL).bind(job_id).fetch_optional(pool).await? else {
+        return Ok(None);
+    };
+    Ok(Some(JobRow {
+        id: row.try_get("id")?,
+        meta: row.try_get::<Json<serde_json::Value>, _>("meta")?.into(),
+        headers: row
+            .try_get::<Option<Json<_>>, _>("headers")?
+            .map(|Json(headers)| headers),
+        body: row.try_get("body")?,
+        schedule_id: row.try_get("schedule_id")?,
+        key: row.try_get("key")?,
+        parent_id: row.try_get("parent_id")?,
+        batch_id: row.try_get("batch_id")?,
+        scheduled_at: row.try_get("scheduled_at")?,
+    }))
 }
 
 /// The jobs made by a job (its callbacks), oldest first: a page of `limit` jobs after the job

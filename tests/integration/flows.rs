@@ -1,26 +1,10 @@
 use hyper::{Method, StatusCode};
 use sqlx::PgPool;
 
-use crate::{common, ui::send};
-
-async fn json(
-    state: &irisqo::AppState,
-    method: Method,
-    uri: &str,
-    body: &str,
-) -> (StatusCode, serde_json::Value) {
-    let response = common::send(
-        state,
-        method,
-        uri,
-        &[("content-type", "application/json")],
-        body,
-    )
-    .await;
-    let status = response.status();
-    let text = common::text(response).await;
-    (status, serde_json::from_str(&text).unwrap_or_default())
-}
+use crate::{
+    common::{self, send_json as json},
+    ui::send,
+};
 
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn a_flow_is_declared_changed_paused_and_deleted(pool: PgPool) -> anyhow::Result<()> {

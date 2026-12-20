@@ -19,7 +19,7 @@ use super::{
 use crate::{
     db::jobview::JobStatus,
     db::stats::{self, FailedSchedule, SlotRow, TopBy, TopJob},
-    models::{AppState, Error},
+    models::{AppState, Error, JobMeta},
 };
 
 /// The period of the page: an hour by the minute, 6 hours by 5 minutes, 24 hours by the hour,
@@ -467,7 +467,7 @@ pub struct TopJobView {
 }
 
 impl TopJobView {
-    fn new(job: &TopJob) -> Self {
+    fn new(job: TopJob) -> Self {
         let TopJob {
             id,
             duration,
@@ -475,19 +475,20 @@ impl TopJobView {
             status,
             meta,
         } = job;
+        let meta = meta.map(JobMeta::from);
         let (method, url) = meta
             .as_ref()
             .map(|meta| method_url(&meta.sink))
             .unwrap_or_default();
         // a job deleted since its run has no retry policy left: its attempt alone
         let max = meta.as_ref().map(|meta| max_attempts(meta.retry));
-        let (attempt, segments) = attempts(*attempt, max);
+        let (attempt, segments) = attempts(attempt, max);
         TopJobView {
-            id: *id,
-            took: elapsed(*duration),
+            id,
+            took: elapsed(duration),
             attempt,
             segments,
-            status: JobStatus::from(status.clone()),
+            status: JobStatus::from(status),
             method,
             url,
         }
@@ -547,9 +548,9 @@ async fn load(
             stats::top_jobs(&state.pool, since, until, TopBy::Attempt),
         )?;
         Ok::<_, Error>(Some(Tops {
-            slowest: slowest.iter().map(TopJobView::new).collect(),
+            slowest: slowest.into_iter().map(TopJobView::new).collect(),
             retried: retried
-                .iter()
+                .into_iter()
                 .filter(|job| job.attempt > 0)
                 .map(TopJobView::new)
                 .collect(),

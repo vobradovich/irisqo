@@ -30,6 +30,7 @@ const DEFAULT_DB_CONNECTIONS: u32 = 32;
 pub const DEFAULT_SCHEMA: &str = "irisqo";
 const DEFAULT_PORT: u16 = 8102;
 const DEFAULT_MAX_BODY_SIZE: usize = 64 * 1024;
+const DEFAULT_MAX_BATCH_BODY_SIZE: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_RESPONSE_SIZE: usize = 64 * 1024;
 /// A response body above this is written by its worker on its own, not in a batch of the completer.
 pub const LARGE_RESPONSE: usize = 1024 * 1024;
@@ -61,6 +62,8 @@ pub struct Options {
     pub environment: Environment,
     /// The longest HTTP request body, in bytes.
     pub max_body_size: usize,
+    /// The longest body of `POST /api/v1/batches`, in bytes; each job in it is held to `max_body_size`.
+    pub max_batch_body_size: usize,
     /// Open the API (`/to/*`, `/api/v1/*`) and the UI; `None`: both are open.
     pub api_tokens: Option<ApiTokens>,
     /// Link to a trace in the UI: `{trace_id}` is replaced, e.g.
@@ -91,6 +94,7 @@ impl Options {
             port: DEFAULT_PORT,
             environment: Environment::default(),
             max_body_size: DEFAULT_MAX_BODY_SIZE,
+            max_batch_body_size: DEFAULT_MAX_BATCH_BODY_SIZE,
             api_tokens: None,
             trace_url: None,
             public_url: None,

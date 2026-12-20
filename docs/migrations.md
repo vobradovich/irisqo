@@ -76,6 +76,35 @@ repeated.
 | `0003_schedule_declaration` | 0.5.0 | adds the declaration to `schedules` (`start_at`, `delay`, `meta`, `headers`, `body`) and moves the state of the runs to `schedule_runs` (`next_id`, `next_at`, `last_id`, `paused`; the old columns stay unused); fills them from the `next_id` job, deletes the schedules whose job is gone, finishes the ones whose `until` has passed or whose last run is done; builds `ix_jobs_schedule_runs` on `jobs` in place of `ix_jobs_schedule_id`; see [Upgrading to the schedule declaration](#upgrading-to-the-schedule-declaration) | not compatible: see below |
 | `0004_history_retried` | 0.5.0 | builds `ix_history_retried` on `history` (the retries and releases of the Stats page): a write lock on `history` while it reads the table once, about 1 s per 10 million rows, and the queue waits. On a big `history`, build it first by hand, `CREATE INDEX CONCURRENTLY ix_history_retried ON history (at) WHERE kind IN ('retried', 'released');` (outside a transaction; the writes go on), and the migration skips it (`IF NOT EXISTS`). An interrupted `CONCURRENTLY` leaves an invalid index that `IF NOT EXISTS` would skip too: `DROP INDEX ix_history_retried;` and build it again | works |
 | `0005_stats` | 0.5.0 | adds `processed.started_at` (metadata only) and the tables of the statistics, `stats` and `stats_top` ([sql.md](sql.md#stats)). The statistics start at the upgrade: for its first 24 hours the 24 h counters of the Jobs page and the Stats page count only the jobs since then | works; the jobs it finishes have no duration, and it closes no bucket |
+| `0006_batches` | next | adds the table `batches`, the column `jobs.batch_id` (metadata only) and `enqueue_batch_v1` ([batches.md](batches.md#schema)); `enqueue_v1` keeps its arguments, no longer loses a job whose `key` is freed during the call, and **refuses a `key` that is empty, is not a string, or has a space or a character that is not ASCII**, as the API does: before the upgrade, change the services that queue such keys (their transaction would fail) | works; the batches it ends jobs of are finished by a scheduler of the new version, and its retention does not know the open batches: a job it deletes from one counts as `deleted` |
+| `0007_jobs_indexes` | next | builds `ix_jobs_batch_id` and `ix_jobs_callbacks` on `jobs`: the inserts, the enqueue, wait while it reads the table twice. On a big `jobs`, [build them first](#building-the-indexes-of-jobs-first) | works |
+
+## Building the indexes of jobs first
+
+`0007_jobs_indexes` builds two indexes by a plain `CREATE INDEX`, which holds the inserts into `jobs`, the enqueue, until
+both are done. The first took 0.2 s for 3 million jobs in memory on Postgres 17; the second reads `meta` too, and both
+take longer from a disk. On a big `jobs`, build them by hand before the upgrade, outside a transaction (the inserts go
+on), and the migrations skip what is there:
+
+```sql
+ALTER TABLE irisqo.jobs ADD COLUMN IF NOT EXISTS batch_id bigint NULL;
+CREATE INDEX CONCURRENTLY ix_jobs_batch_id ON irisqo.jobs (batch_id, id) WHERE batch_id IS NOT NULL;
+CREATE INDEX CONCURRENTLY ix_jobs_callbacks ON irisqo.jobs (id) WHERE meta ? 'callback_as';
+```
+
+An interrupted `CONCURRENTLY` leaves an invalid index, which the migration would skip too: drop it
+(`DROP INDEX irisqo.ix_jobs_batch_id;`) and build it again. Before the upgrade this must give `t` for both:
+
+```sql
+SELECT indexrelid::regclass, indisvalid FROM pg_index
+WHERE indexrelid IN ('irisqo.ix_jobs_batch_id'::regclass, 'irisqo.ix_jobs_callbacks'::regclass);
+```
+
+An instance with an invalid `ix_jobs_batch_id` is not ready (`/ready` is 503); the log says why, also once at the start.
+Without a valid `ix_jobs_callbacks` only the `Callbacks` filter of the job list is slow.
+
+The migration does not use `CONCURRENTLY` itself: with a second instance starting, it deadlocks on the
+`pg_advisory_lock` of the migrator and leaves an invalid index (seen on Postgres 17).
 
 ## Upgrading to the schedule declaration
 

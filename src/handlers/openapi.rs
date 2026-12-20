@@ -3,7 +3,11 @@
 //! `docs/openapi-3.0.yaml` for the generators that do not read 3.1 (see `compat`).
 
 use super::{job_request::JobRequest, jobs};
-use crate::features::{callbacks::CallbackWebhook, flows, history, instances, results, schedules};
+use crate::features::{
+    batches::{self, BatchWebhook},
+    callbacks::CallbackWebhook,
+    flows, history, instances, results, schedules,
+};
 use crate::models::{JobCreateRow, ParamError, Problem};
 use axum::{Json, Router, routing::get};
 use utoipa::{Modify, OpenApi};
@@ -25,6 +29,11 @@ mod compat;
         jobs::delete_by_id,
         jobs::cancel,
         jobs::retry,
+        batches::http::create,
+        batches::http::list,
+        batches::http::get_by_id,
+        batches::http::jobs,
+        batches::http::cancel_by_id,
         schedules::http::upsert,
         schedules::http::get_all,
         schedules::http::get_by_id,
@@ -44,7 +53,14 @@ mod compat;
         results::http::result_by_id,
         results::http::result_by_id_raw,
     ),
-    components(schemas(JobRequest, JobCreateRow, ParamError, Problem, CallbackWebhook)),
+    components(schemas(
+        JobRequest,
+        JobCreateRow,
+        ParamError,
+        Problem,
+        CallbackWebhook,
+        BatchWebhook
+    )),
     modifiers(&ApiToken),
     // `()`: no token is needed without --api-token
     security((), ("api_token" = []))
@@ -78,11 +94,12 @@ impl Modify for ApiToken {
         contact(name = "irisqo", url = "https://irisqo.dev")
     ),
     paths(receive_webhook),
-    components(schemas(CallbackWebhook))
+    components(schemas(CallbackWebhook, BatchWebhook))
 )]
 pub struct WebhookDoc;
 
 /// A webhook of irisqo: `irisqo.job.completed`, `irisqo.job.failed` or `irisqo.job.cancelled`.
+/// The one of a batch, `irisqo.batch.finished`, has the body `BatchWebhook`: tell them by `type`.
 #[utoipa::path(
     post,
     path = "/irisqo-webhook",
@@ -198,6 +215,7 @@ mod tests {
         let doc = serde_json::to_value(ApiDoc::openapi()).expect("json");
         for path in [
             "/api/v1/jobs",
+            "/api/v1/batches",
             "/api/v1/schedules/{id}",
             "/api/v1/flows/{id}",
             "/api/v1/instances",
@@ -216,7 +234,7 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), operations, "{ids:?}");
-        assert_eq!(operations, 24);
+        assert_eq!(operations, 29);
         let schemas = &doc["components"]["schemas"];
         let job = schemas["JobRequest"]["properties"]
             .as_object()

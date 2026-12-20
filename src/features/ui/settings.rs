@@ -166,6 +166,8 @@ impl SettingsView {
                     .hint(kib(worker.max_response_size)),
                 Field::new("Max body size", bytes(options.max_body_size))
                     .hint(kib(options.max_body_size)),
+                Field::new("Max batch body size", bytes(options.max_batch_body_size))
+                    .hint(kib(options.max_batch_body_size)),
                 retention("Retention", options.retention.jobs),
                 retention("Retention of failed", options.retention.failed),
                 Field::new(

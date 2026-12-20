@@ -1,0 +1,14 @@
+{#- What a callback (`callback`, a `CallbackView`) sends and how -#}
+<p class="request"><span class="method mono">{{ callback.method }}</span> <span class="mono url-full">{{ callback.url }}</span></p>
+<dl class="facts">
+  <div><dt>Mode</dt><dd>{{ callback.mode }}</dd></div>
+  <div><dt>Types</dt><dd class="mono">{{ callback.types }}</dd></div>
+  <div><dt>Retry policy</dt><dd>{{ callback.retry_policy }}</dd></div>
+  <div><dt>Timeout</dt><dd>{{ callback.timeout }}</dd></div>
+</dl>
+{% if !callback.headers.is_empty() %}
+<h3>Headers</h3>
+<dl class="headers mono">
+  {% for (name, value) in callback.headers %}<dt>{{ name }}</dt><dd>{{ value }}</dd>{% endfor %}
+</dl>
+{% endif %}

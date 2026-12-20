@@ -9,3 +9,8 @@
 {%- else if name == "delete" %}<path d="M5.5 1.5h5l.5 1.5H14v1.5H2V3h3zM3.2 6h9.6l-.7 8.1a1 1 0 0 1-1 .9H4.9a1 1 0 0 1-1-.9z"/>
 {%- endif %}</svg>
 {%- endmacro %}
+
+{#- A batch: the menu, and a callback of one in the job list #}
+{% macro batch(size) -%}
+<svg aria-hidden="true" width="{{ size }}" height="{{ size }}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 10 5-10 5L2 7z"></path><path d="m2 12 10 5 10-5"></path><path d="m2 17 10 5 10-5"></path></svg>
+{%- endmacro %}

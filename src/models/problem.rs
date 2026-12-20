@@ -20,7 +20,8 @@ pub struct Problem {
     pub status: StatusCode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// Every invalid parameter, with the `type` of invalid parameters (docs/problems.md).
+    /// Every invalid parameter, with the `type` of invalid parameters (docs/problems.md), or every
+    /// key of a new batch that is taken (409).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub errors: Option<Vec<ParamError>>,
     /// To find the request in traces and logs.
@@ -39,6 +40,27 @@ impl Problem {
             errors: None,
             trace_id: crate::otel::current_trace_id(),
         }
+    }
+
+    /// What is wrong, for a human.
+    #[must_use]
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    /// A problem of its own (docs/problems.md), not `about:blank`: its `type` and the `title` of it.
+    #[must_use]
+    pub fn with_type(mut self, kind: &'static str, title: &'static str) -> Self {
+        self.kind = Some(kind);
+        self.title = title;
+        self
+    }
+
+    #[must_use]
+    pub fn with_errors(mut self, errors: Vec<ParamError>) -> Self {
+        self.errors = Some(errors);
+        self
     }
 }
 

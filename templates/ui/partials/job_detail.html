@@ -41,7 +41,9 @@
     {% if let Some((at, title)) = job.rule_at %}<div><dt>Rule time</dt><dd title="{{ title }}">{{ at }}</dd></div>{% endif %}
     <div><dt>Duration</dt><dd title="Duration of the last attempt">{% if let Some(took) = job.row.took %}{{ took }}{% else %}-{% endif %}</dd></div>
     {% if let Some(f) = job.request.flow_key %}<div><dt>Flow</dt><dd class="copyable"><span class="trunc mono" title="{{ f }}">{{ f }}</span>{{ c::copy(f, "flow key") }}</dd></div>{% endif %}
-    {% if let Some(parent) = job.row.parent_id %}<div><dt>Callback of</dt><dd class="mono"><a href="/ui/jobs/{{ parent }}">#{{ parent }}</a>{% if let Some(callback) = job.callback_of %} · {{ callback }}{% endif %}</dd></div>{% else %}{% if let Some(callback) = job.callback_of %}<div><dt>Callback of</dt><dd class="muted">a deleted job · {{ callback }}</dd></div>{% endif %}{% endif %}
+    {% if let Some(batch) = job.row.batch_id %}<div><dt>Batch</dt><dd class="mono"><a href="/ui/batches/{{ batch }}">{{ batch }}</a></dd></div>{% endif %}
+    {% if let Some(batch) = job.row.callback_batch_id %}<div><dt>Callback of</dt><dd><a href="/ui/batches/{{ batch }}">batch <span class="mono">{{ batch }}</span></a>{% if let Some(callback) = job.callback_of %} · {{ callback }}{% endif %}</dd></div>
+    {% else if let Some(parent) = job.row.parent_id %}<div><dt>Callback of</dt><dd class="mono"><a href="/ui/jobs/{{ parent }}">#{{ parent }}</a>{% if let Some(callback) = job.callback_of %} · {{ callback }}{% endif %}</dd></div>{% else %}{% if let Some(callback) = job.callback_of %}<div><dt>Callback of</dt><dd class="muted">a deleted job · {{ callback }}</dd></div>{% endif %}{% endif %}
     <div><dt>Trace</dt><dd class="copyable mono">
       {%- if let Some(href) = job.trace_href %}<a href="{{ href }}" rel="noreferrer" target="_blank">open ↗</a>
       {%- else if let Some(r) = job.result %}{% if let Some(t) = r.trace_id %}<span class="trunc" title="{{ t }}">{{ t }}</span>{{ c::copy(t, "trace id") }}{% else %}-{% endif %}
@@ -72,19 +74,7 @@
   {% if let Some(callback) = job.callback %}
   <article class="card">
     <h2>Callback</h2>
-    <p class="request"><span class="method mono">{{ callback.method }}</span> <span class="mono url-full">{{ callback.url }}</span></p>
-    <dl class="facts">
-      <div><dt>Mode</dt><dd>{{ callback.mode }}</dd></div>
-      <div><dt>Types</dt><dd class="mono">{{ callback.types }}</dd></div>
-      <div><dt>Retry policy</dt><dd>{{ callback.retry_policy }}</dd></div>
-      <div><dt>Timeout</dt><dd>{{ callback.timeout }}</dd></div>
-    </dl>
-    {% if !callback.headers.is_empty() %}
-    <h3>Headers</h3>
-    <dl class="headers mono">
-      {% for (name, value) in callback.headers %}<dt>{{ name }}</dt><dd>{{ value }}</dd>{% endfor %}
-    </dl>
-    {% endif %}
+    {% include "ui/partials/callback_card.html" %}
     <h3>Callback jobs</h3>
     {% if callback.jobs.is_empty() %}<p class="muted">none yet</p>{% else %}
     <ul>

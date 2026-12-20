@@ -1,5 +1,6 @@
 {% import "ui/partials/copy.html" as c -%}
 {% import "ui/partials/history_toggle.html" as h -%}
+{% import "ui/partials/icons.html" as i -%}
 {% import "ui/partials/links.html" as l -%}
 <div id="jobs-live"{% if list.live %} hx-get="{{ list.resume_href }}" hx-select="#jobs-live" hx-trigger="every {{ list.every }}s" hx-sync="drop" hx-swap="outerMorph"{% endif %}>
   <p class="sr-only" role="status">{{ list.summary }}</p>
@@ -21,14 +22,11 @@
       {% for job in list.rows %}
       <li>
         <div class="job-cols job-row">
-          <span><span class="sr-only">Job </span><a href="/ui/jobs/{{ job.id }}" class="mono">{{ job.id }}</a></span>
-          <span><span class="status {{ job.status }}"><span>{{ job.status.label() }}</span></span></span>
-          <span class="request"><span class="method mono">{{ job.method }}</span><span class="url mono">{{ job.url }}</span></span>
-          {% let status = job.status %}{% let segments = job.segments %}{% let attempt = job.attempt %}{% include "ui/partials/attempts.html" %}
-          <span class="muted" title="{{ job.due_title }}"><span class="sr-only">When </span>{{ job.due }}{% if let Some(took) = job.took %} · <span title="Duration of the last attempt">{{ took }}</span>{% endif %}</span>
-          <span class="cell-copy"><span class="sr-only">Key </span><span class="mono muted key" title="{{ job.key|or_empty }}">{{ job.key|or_empty }}</span>{% if let Some(k) = job.key %}{{ c::copy(k, "key") }}{% endif %}</span>
+          {% include "ui/partials/job_row.html" %}
           {%- if let Some(parent) = job.parent_id %}
           <span class="mono muted" title="callback of #{{ parent }}"><span class="sr-only">Callback of </span><a href="/ui/jobs/{{ parent }}"><span aria-hidden="true">↳ </span>#{{ parent }}</a></span>
+          {%- else if let Some(batch) = job.callback_batch_id %}
+          <span class="mono muted" title="callback of batch {{ batch }}"><span class="sr-only">Callback of </span><a href="/ui/batches/{{ batch }}">{{ i::batch(14) }} batch {{ batch }}</a></span>
           {%- else %}
           <span class="cell-copy"><span class="sr-only">Schedule </span>{% if let Some(s) = job.schedule_id %}<span class="mono muted trunc" title="{{ s }}">{{ s }}</span>{{ c::copy(s, "schedule id") }}{% else %}<span class="muted">-</span>{% endif %}</span>
           {%- endif %}

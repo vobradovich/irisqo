@@ -6,7 +6,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use sqlx::{Acquire, PgConnection, PgExecutor, PgPool, types::Json};
 
-use crate::models::{Error, JobMeta};
+use crate::models::Error;
 
 /// The whole queue (all instances).
 #[derive(Debug, Clone, Copy, sqlx::FromRow)]
@@ -351,7 +351,7 @@ pub struct TopJob {
     pub duration: f64,
     pub attempt: i32,
     pub status: String,
-    pub meta: Option<Json<JobMeta>>,
+    pub meta: Option<Json<serde_json::Value>>,
 }
 
 /// The 20 jobs of the closed buckets in `[since, until)` that ran longest or most often, each

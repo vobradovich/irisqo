@@ -12,7 +12,8 @@ The request parameters are invalid: all of them are reported at once, in the `er
 Each error has:
 
 - `parameter`: the field, as JSON names it (`delay`, `cron`, `callback.url`), however the job
-  came: a `/to/` parameter `_delay` is the field `delay`, `_callback_url` is `callback.url`;
+  came: a `/to/` parameter `_delay` is the field `delay`, `_callback_url` is `callback.url`. A field of a job
+  of a [batch](batches.md#answer) has its place, from 0: `jobs[3].callback.url`;
 - `detail`: what is wrong, for a human.
 
 ```http
@@ -32,12 +33,12 @@ Content-Type: application/problem+json
 }
 ```
 
-Fix the listed parameters and send the request again. Clients must ignore members they do not know:
-an error of a JSON request body may carry a JSON `pointer` instead of `parameter` in the future.
+Fix the listed parameters and send the request again. Clients must ignore members they do not know.
 
 ## Other errors
 
 No `type` (`about:blank`): the problem is what the HTTP status says, with its reason as `title`
 (`Not Found`, `Internal Server Error`). A `404` says what is missing in `detail`
-(`Job 42 does not exist.`). A server error carries no details of the implementation;
+(`Job 42 does not exist.`). The `409` of a new batch whose jobs have keys of other jobs
+lists them in `errors`. A server error carries no details of the implementation;
 the server logs it with the `trace_id` of the response.

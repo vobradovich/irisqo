@@ -149,6 +149,10 @@ impl JobResult {
             | Error::ResultNotFound(_)
             | Error::ScheduleNotFound(_)
             | Error::FlowNotFound(_)
+            | Error::BatchNotFound(_)
+            | Error::BatchFinished(_)
+            | Error::KeysTaken(_)
+            | Error::TooManyJobs(_)
             | Error::DbDeadline
             | Error::DbError(_)
             | Error::IoError(_)
