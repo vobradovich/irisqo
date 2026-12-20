@@ -3,7 +3,10 @@ use tokio::{select, time::Instant};
 #[allow(unused_imports)]
 use tracing::{debug, error, info, trace, warn};
 
-use crate::{db, models::AppState};
+use crate::{
+    db::{self, pool::Operation},
+    models::AppState,
+};
 
 /// Calls per pass: a stream of new keys lets the loop back to the retry of the locked flows.
 const PASS_BATCHES: usize = 10;
@@ -48,9 +51,9 @@ pub async fn promote_pending(state: &AppState) -> (i32, Vec<String>) {
         if keys.is_empty() {
             return (total, locked);
         }
-        let promoted = state
-            .service_pool
-            .run(async |conn| db::jobqueue::promote_flows(conn, &keys).await);
+        let promoted = state.service_pool.run(Operation::Promote, async |conn| {
+            db::jobqueue::promote_flows(conn, &keys).await
+        });
         match promoted.await {
             Ok((moved, skipped)) => {
                 total += moved;

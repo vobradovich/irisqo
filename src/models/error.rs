@@ -139,7 +139,7 @@ pub enum Error {
     #[error(transparent)]
     Timeout(#[from] Elapsed),
 
-    /// A database call past its deadline (`db::setup::bounded`): its connection is closed.
+    /// A database call past its deadline (`db::pool::bounded`): its connection is closed.
     #[error("database call past its deadline")]
     DbDeadline,
 

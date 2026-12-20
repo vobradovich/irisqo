@@ -148,6 +148,6 @@ Each of them frees the place of the job's flow.
   flow name.
 - Stats: `waiting` and `enqueued` count their tables. `lag_seconds` is the age of the oldest row of `enqueued` or due
   row of `scheduled`; `waiting` is left out.
-- Gauges: `irisqo.queue.depth{state=waiting|enqueued}`, `irisqo.queue.lag`, and `irisqo.queue.wait{flow.paused}`: the
+- Gauges: `irisqo.queue.depth{job.state=waiting|enqueued}`, `irisqo.queue.lag`, and `irisqo.queue.wait{flow.paused}`: the
   age of the oldest row of `waiting`, the paused flows apart.
 - The Flows page and `GET /api/v1/flows` show waiting and processing jobs per flow and `rate_left`.

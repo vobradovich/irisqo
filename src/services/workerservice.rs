@@ -9,7 +9,7 @@ use tokio::{
 use tracing::{error, info, warn};
 
 use crate::{
-    db,
+    db::{self, pool::Operation},
     models::{AppState, JobEntry, JobWithAttempt, LARGE_RESPONSE},
     services::jobrunner::{self, Outcome},
 };
@@ -89,7 +89,7 @@ impl WorkerService {
             // a claim that timed out after its commit is not held: the reaper releases it
             let jobs = app_state
                 .service_pool
-                .run(async |conn| {
+                .run(Operation::Claim, async |conn| {
                     let prefetch = i32::try_from(batch).unwrap_or(i32::MAX);
                     db::jobqueue::fetch_job_with_attempt(conn, instance_id, prefetch).await
                 })

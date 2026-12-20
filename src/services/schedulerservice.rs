@@ -3,7 +3,7 @@ use tokio::{select, time};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::{
-    db,
+    db::{self, pool::Operation},
     models::{AppState, INSTANCE_EXPIRE},
     otel::metrics::metrics,
     services::drain_batches,
@@ -48,7 +48,9 @@ impl SchedulerService {
         let pool = &self.app_state.service_pool;
         trace!({ instance_id }, "tick");
         _ = pool
-            .run(async |conn| db::instances::kill_expired(conn, INSTANCE_EXPIRE, instance_id).await)
+            .run(Operation::ExpireInstances, async |conn| {
+                db::instances::kill_expired(conn, INSTANCE_EXPIRE, instance_id).await
+            })
             .await
             .inspect(|&expired| {
                 if expired > 0 {
@@ -60,7 +62,9 @@ impl SchedulerService {
             })
             .inspect_err(|err| error!({ instance_id }, "kill_expired error {:?}", err));
         _ = pool
-            .run(async |conn| db::jobqueue::reap_expired_locks(conn, instance_id, REAP_LIMIT).await)
+            .run(Operation::ExpireLocks, async |conn| {
+                db::jobqueue::reap_expired_locks(conn, instance_id, REAP_LIMIT).await
+            })
             .await
             .inspect(|&reaped| {
                 if reaped > 0 {
@@ -83,7 +87,9 @@ impl SchedulerService {
             // each pass commits on its own: its jobs are claimable at once
             state
                 .service_pool
-                .run(async |conn| db::jobqueue::promote_sweep(conn, &state.instance_id).await)
+                .run(Operation::PromoteSweep, async |conn| {
+                    db::jobqueue::promote_sweep(conn, &state.instance_id).await
+                })
                 .await
                 .map(|moved| {
                     if moved > 0 {
@@ -109,7 +115,7 @@ impl SchedulerService {
             // each batch is committed on its own: its jobs are claimable before the next one
             state
                 .service_pool
-                .run(async |conn| {
+                .run(Operation::EnqueueScheduled, async |conn| {
                     db::jobqueue::enqueue_scheduled(conn, &state.instance_id, rows).await
                 })
                 .await

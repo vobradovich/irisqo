@@ -7,9 +7,12 @@ use sqlx::{
     migrate::Migrator,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
-use tokio::time::{self, Instant};
+use tokio::time;
 
-use crate::models::{DB_DEADLINE, DbOptions, Error};
+use crate::{
+    db::pool::ServicePool,
+    models::{DbOptions, Error},
+};
 
 /// The migrations of `sql/migrations`, embedded in the binary; a const, so that each run can
 /// add its schema.
@@ -30,7 +33,7 @@ pub(crate) async fn connect_services(
     let timeout = db
         .statement_timeout
         .map(|t| ("statement_timeout", format!("{}ms", t.as_millis())));
-    ServicePool(open(connect_options(db, app_name).options(timeout), connections).await)
+    ServicePool::new(open(connect_options(db, app_name).options(timeout), connections).await)
 }
 
 fn connect_options(db: &DbOptions, app_name: &str) -> PgConnectOptions {
@@ -116,59 +119,6 @@ pub async fn require_schema(conn: &mut PgConnection) -> Result<(), sqlx::Error> 
         ));
     }
     Ok(())
-}
-
-/// The pool of the background services, which reach it only through [`bounded`]: a call they
-/// add cannot wait without a deadline.
-#[derive(Debug, Clone)]
-pub struct ServicePool(Pool<Postgres>);
-
-impl ServicePool {
-    #[must_use]
-    pub(crate) fn new(pool: Pool<Postgres>) -> Self {
-        Self(pool)
-    }
-
-    /// Runs `query` within [`DB_DEADLINE`].
-    pub async fn run<T>(
-        &self,
-        query: impl AsyncFnOnce(&mut PgConnection) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        bounded(&self.0, DB_DEADLINE, query).await
-    }
-
-    /// Runs `query` within `limit`: the heartbeat, the probe and the shutdown have their own.
-    pub async fn run_within<T>(
-        &self,
-        limit: Duration,
-        query: impl AsyncFnOnce(&mut PgConnection) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        bounded(&self.0, limit, query).await
-    }
-
-    /// The pool itself, without a deadline: for its metrics and for tests.
-    #[must_use]
-    pub fn pool(&self) -> &Pool<Postgres> {
-        &self.0
-    }
-}
-
-/// Runs `query` within `limit`, the wait for a connection included: a frozen server would hold it
-/// for ever. A timed-out connection is closed: sqlx would ping it back into the pool and hang.
-pub async fn bounded<T>(
-    pool: &Pool<Postgres>,
-    limit: Duration,
-    query: impl AsyncFnOnce(&mut PgConnection) -> Result<T, Error>,
-) -> Result<T, Error> {
-    let deadline = Instant::now() + limit;
-    let mut conn = time::timeout_at(deadline, pool.acquire())
-        .await
-        .map_err(|_| Error::DbDeadline)??;
-    let res = time::timeout_at(deadline, query(&mut conn)).await;
-    if res.is_err() {
-        conn.close_on_drop();
-    }
-    res.map_err(|_| Error::DbDeadline)?
 }
 
 /// Drops the schema with everything in it. The caller checks the environment: this is for

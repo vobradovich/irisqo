@@ -9,7 +9,10 @@ use axum::{
 };
 use sqlx::PgConnection;
 
-use crate::db::setup;
+use crate::db::{
+    pool::{self, Operation},
+    setup,
+};
 use crate::models::{AppState, Error, Role};
 use crate::otel::prometheus;
 
@@ -68,9 +71,13 @@ const READY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 200 when both pools reach a writable server with the current schema, else 503.
 async fn ready(State(state): State<Arc<AppState>>) -> StatusCode {
-    let http = setup::bounded(&state.pool, READY_TIMEOUT, check);
-    let services = state.service_pool.run_within(READY_TIMEOUT, check);
-    match tokio::try_join!(http, services) {
+    let http = pool::bounded(&state.pool, READY_TIMEOUT, check);
+    let services = state
+        .service_pool
+        .run_within(Operation::Ready, READY_TIMEOUT, check);
+    // not `try_join!`: the first error would drop the other check, and it would not be timed
+    let (http, services) = tokio::join!(http, services);
+    match http.and(services) {
         Ok(_) => StatusCode::OK,
         Err(err) => {
             tracing::warn!("/ready: not ready: {err}");

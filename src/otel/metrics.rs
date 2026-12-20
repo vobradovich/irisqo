@@ -11,9 +11,13 @@ use opentelemetry::{
     KeyValue, global,
     metrics::{Counter, Histogram, Meter, UpDownCounter},
 };
+use opentelemetry_sdk::metrics::{Instrument, Stream};
 use sqlx::{Pool, Postgres};
 
-use crate::db::stats::{QueueStats, QueueWaits};
+use crate::{
+    db::stats::{QueueStats, QueueWaits},
+    otel::method_label,
+};
 
 /// Seconds; the semantic conventions buckets for HTTP durations.
 const HTTP_BUCKETS: [f64; 14] = [
@@ -26,6 +30,10 @@ const JOB_BUCKETS: [f64; 14] = [
 /// Seconds; a job of a rate-limited flow may wait for minutes or hours.
 const WAIT_BUCKETS: [f64; 16] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0, 900.0, 3600.0,
+];
+/// Seconds; a claim takes about a millisecond, the deadline of a call is 10 s (`DB_DEADLINE`).
+const OPERATION_BUCKETS: [f64; 13] = [
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
 #[derive(Debug)]
@@ -51,10 +59,50 @@ pub struct Metrics {
     pub locks_expired: Counter<u64>,
     /// `irisqo.instances.expired`: instances declared dead (their jobs released)
     pub instances_expired: Counter<u64>,
-    /// `irisqo.retention.deleted` {kind: completed | cancelled | failed | schedules | instances}
+    /// `irisqo.retention.deleted` {retention.kind: completed | cancelled | failed | schedules | instances}
     pub retention_deleted: Counter<u64>,
+    /// `irisqo.db.operation.duration` {operation.name: [`crate::db::pool::Operation`], error.type}: a
+    /// database call of the background services, the wait for a connection included
+    pub db_operation_duration: Histogram<f64>,
     /// `irisqo.queue.*`
     pub queue: QueueGauges,
+}
+
+/// The sets of attributes of `http.client.request.duration`: the clients choose the targets. A new set
+/// past the limit is counted in one series, `otel.metric.overflow`.
+const TARGET_SETS_LIMIT: usize = 500;
+
+/// The view with [`TARGET_SETS_LIMIT`]; the default of the SDK is 2000 sets.
+pub fn limit_targets(instrument: &Instrument) -> Option<Stream> {
+    if instrument.name() != "http.client.request.duration" {
+        return None;
+    }
+    Stream::builder()
+        .with_cardinality_limit(TARGET_SETS_LIMIT)
+        .build()
+        .ok()
+}
+
+/// One more in an up-down counter until it is dropped: a future dropped midway (a client gone, a
+/// worker aborted) is counted out as well.
+#[derive(Debug)]
+#[must_use = "counted out when dropped"]
+pub struct Active<'a> {
+    counter: &'a UpDownCounter<i64>,
+    attrs: Vec<KeyValue>,
+}
+
+impl<'a> Active<'a> {
+    pub fn new(counter: &'a UpDownCounter<i64>, attrs: Vec<KeyValue>) -> Self {
+        counter.add(1, &attrs);
+        Self { counter, attrs }
+    }
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.counter.add(-1, &self.attrs);
+    }
 }
 
 /// The instruments, created on first use from the global meter provider
@@ -131,6 +179,14 @@ impl Metrics {
                 .with_unit("{row}")
                 .with_description("Rows deleted by the retention")
                 .build(),
+            db_operation_duration: meter
+                .f64_histogram("irisqo.db.operation.duration")
+                .with_unit("s")
+                .with_description(
+                    "Duration of the database calls of the background services, by operation",
+                )
+                .with_boundaries(OPERATION_BUCKETS.to_vec())
+                .build(),
             queue: QueueGauges::new(meter),
         }
     }
@@ -139,7 +195,7 @@ impl Metrics {
 /// The gauges of the whole queue, observed at every export from the last count of it. Without
 /// one they export nothing: a plain gauge repeats its last number for as long as the database is lost.
 ///
-/// - `irisqo.queue.depth` {state: scheduled | waiting | enqueued | processing}
+/// - `irisqo.queue.depth` {job.state: scheduled | waiting | enqueued | processing}
 /// - `irisqo.queue.lag`: seconds the oldest job ready for a worker has waited
 /// - `irisqo.queue.wait` {flow.paused}: seconds the oldest job of `waiting` has waited for its flow
 #[derive(Debug, Clone, Default)]
@@ -162,7 +218,7 @@ impl QueueGauges {
                     ("processing", stats.processing),
                 ] {
                     let count = u64::try_from(count).unwrap_or_default();
-                    observer.observe(count, &[KeyValue::new("state", state)]);
+                    observer.observe(count, &[KeyValue::new("job.state", state)]);
                 }
             })
             .build();
@@ -251,16 +307,15 @@ fn state_attr(state: &'static str) -> KeyValue {
 /// Axum middleware for the HTTP server metrics.
 pub async fn track_http_server(req: Request, next: Next) -> Response {
     let metrics = metrics();
-    let method = KeyValue::new("http.request.method", req.method().as_str().to_owned());
+    let method = KeyValue::new("http.request.method", method_label(req.method()));
     let route = req
         .extensions()
         .get::<MatchedPath>()
         .map(|path| KeyValue::new("http.route", path.as_str().to_owned()));
-    let active = [method.clone()];
-    metrics.http_server_active.add(1, &active);
+    let active = Active::new(&metrics.http_server_active, vec![method.clone()]);
     let start = Instant::now();
     let response = next.run(req).await;
-    metrics.http_server_active.add(-1, &active);
+    drop(active);
     let mut attrs = vec![
         method,
         KeyValue::new(
@@ -273,4 +328,76 @@ pub async fn track_http_server(req: Request, next: Next) -> Response {
         .http_server_duration
         .record(start.elapsed().as_secs_f64(), &attrs);
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::otel::prometheus;
+    use ::prometheus::Registry;
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry_sdk::metrics::SdkMeterProvider;
+
+    /// The text of `/metrics` after `record`, on a meter of its own: the global instruments are
+    /// shared by the tests of the process.
+    fn rendered(record: impl FnOnce(&Metrics)) -> String {
+        let registry = Registry::new();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(prometheus::reader(&registry).expect("reader"))
+            .with_view(limit_targets)
+            .build();
+        record(&Metrics::new(&provider.meter("test")));
+        prometheus::render(&registry).expect("text")
+    }
+
+    #[test]
+    fn targets_past_the_limit_share_one_series_with_the_same_buckets() {
+        let text = rendered(|metrics| {
+            for port in 0..600 {
+                let attrs = [KeyValue::new("server.port", port)];
+                metrics.http_client_duration.record(0.06, &attrs);
+            }
+        });
+        let counts: Vec<_> = text
+            .lines()
+            .filter(|l| l.starts_with("http_client_request_duration_seconds_count{"))
+            .collect();
+        assert_eq!(counts.len(), TARGET_SETS_LIMIT + 1);
+        let shared = counts
+            .iter()
+            .find(|l| l.contains("overflow"))
+            .expect("overflow");
+        assert!(shared.ends_with(" 100"), "{shared}");
+        assert!(
+            text.contains(r#"le="0.075""#),
+            "the buckets of HTTP_BUCKETS"
+        );
+    }
+
+    #[test]
+    fn queue_gauges_export_each_number_in_its_own_series() {
+        let stats = QueueStats {
+            scheduled: 1,
+            waiting: 2,
+            enqueued: 3,
+            processing: 4,
+            lag: 5.0,
+        };
+        let waits = QueueWaits {
+            active: 6.0,
+            paused: 7.0,
+        };
+        let text = rendered(|metrics| metrics.queue.set(Some((stats, waits))));
+        for line in [
+            r#"irisqo_queue_depth{job_state="scheduled",otel_scope_name="test"} 1"#,
+            r#"irisqo_queue_depth{job_state="waiting",otel_scope_name="test"} 2"#,
+            r#"irisqo_queue_depth{job_state="enqueued",otel_scope_name="test"} 3"#,
+            r#"irisqo_queue_depth{job_state="processing",otel_scope_name="test"} 4"#,
+            r#"irisqo_queue_lag_seconds{otel_scope_name="test"} 5"#,
+            r#"irisqo_queue_wait_seconds{flow_paused="false",otel_scope_name="test"} 6"#,
+            r#"irisqo_queue_wait_seconds{flow_paused="true",otel_scope_name="test"} 7"#,
+        ] {
+            assert!(text.lines().any(|l| l == line), "no {line:?} in\n{text}");
+        }
+    }
 }

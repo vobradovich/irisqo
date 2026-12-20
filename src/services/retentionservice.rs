@@ -6,7 +6,7 @@ use tracing::{debug, error, info};
 use opentelemetry::KeyValue;
 
 use crate::{
-    db,
+    db::{self, pool::Operation},
     models::{AppState, CallbackType},
     otel::metrics::metrics,
     services::drain_batches,
@@ -71,7 +71,7 @@ impl RetentionService {
             if let Some(period) = period {
                 let count =
                     drain_batches(state, "purge_processed", PURGE_BATCH, CLASS_BUDGET, || {
-                        pool.run(async move |conn| {
+                        pool.run(Operation::PurgeJobs, async move |conn| {
                             db::retention::purge_processed(conn, end, period, batch).await
                         })
                     })
@@ -83,7 +83,9 @@ impl RetentionService {
         // schedules lose their last jobs only when jobs are purged
         if jobs > 0 {
             let count = pool
-                .run(async |conn| db::retention::purge_schedules(conn).await)
+                .run(Operation::PurgeSchedules, async |conn| {
+                    db::retention::purge_schedules(conn).await
+                })
                 .await
                 .inspect_err(|err| error!({ instance_id }, "purge_schedules error {:?}", err))
                 .unwrap_or_default();
@@ -91,7 +93,9 @@ impl RetentionService {
         }
         if let Some(period) = retention.jobs {
             let count = pool
-                .run(async |conn| db::retention::purge_instances(conn, period).await)
+                .run(Operation::PurgeInstances, async |conn| {
+                    db::retention::purge_instances(conn, period).await
+                })
                 .await
                 .inspect_err(|err| error!({ instance_id }, "purge_instances error {:?}", err))
                 .unwrap_or_default();
@@ -100,7 +104,7 @@ impl RetentionService {
         let deleted = &metrics().retention_deleted;
         counts.retain(|&(_, count)| count > 0);
         for &(kind, count) in &counts {
-            deleted.add(count, &[KeyValue::new("kind", kind)]);
+            deleted.add(count, &[KeyValue::new("retention.kind", kind)]);
         }
         if !counts.is_empty() {
             debug!({ instance_id, ?counts }, "purged");

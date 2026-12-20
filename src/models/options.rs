@@ -14,7 +14,7 @@ pub const INSTANCE_EXPIRE: Duration = Duration::from_secs(30);
 /// job, the lock reaper releases a job whose lease has ended.
 pub const CLAIM_LEASE: Duration = Duration::from_secs(30);
 
-/// The longest a background service waits for a database call ([`crate::db::setup::bounded`]).
+/// The longest a background service waits for a database call ([`crate::db::pool::bounded`]).
 pub const DB_DEADLINE: Duration = Duration::from_secs(10);
 
 // an instance and a lease outlive at least three missed heartbeats

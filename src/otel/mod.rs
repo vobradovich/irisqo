@@ -86,6 +86,16 @@ pub fn current_trace_id() -> Option<String> {
     span_ids(&tracing::Span::current()).map(|(trace_id, _)| trace_id)
 }
 
+/// The method for a label or a span name: a client can send any word, OTel has `_OTHER` for it.
+#[must_use]
+pub fn method_label(method: &http::Method) -> &'static str {
+    const KNOWN: [&str; 10] = [
+        "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE", "QUERY",
+    ];
+    let known = KNOWN.into_iter().find(|known| *known == method.as_str());
+    known.unwrap_or("_OTHER")
+}
+
 pub fn make_span_from_request<B>(request: &http::Request<B>) -> tracing::Span {
     let parent = extract_context(request.headers());
     let http_method = request.method().as_str();
@@ -105,7 +115,7 @@ pub fn make_span_from_request<B>(request: &http::Request<B>) -> tracing::Span {
         http.response.status_code = Empty, // to set on response
         url.path = path,
         url.scheme = ?url_scheme(request.uri()),
-        otel.name = format!("{} {}", http_method, route),
+        otel.name = format!("{} {}", method_label(request.method()), route),
         otel.kind = ?opentelemetry::trace::SpanKind::Server,
         otel.status_code = Empty, // to set on response
         trace_id = Empty, // to set on response

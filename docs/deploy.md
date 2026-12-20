@@ -130,6 +130,48 @@ spec:
 - With `127.0.0.1` every worker of the queue must be a sidecar of this service. For a mixed queue use the name of the
   Service.
 
+## Metrics
+
+Over OTLP or at `/metrics`, where `irisqo.jobs.created` is `irisqo_jobs_created_total` and `job.state` is `job_state`
+([how to turn them on](../README.md#metrics)).
+
+| Metric | Type | Attributes |
+|---|---|---|
+| `http.server.request.duration` | histogram, s | `http.request.method`, `http.route`, `http.response.status_code` |
+| `http.server.active_requests` | up-down counter | `http.request.method` |
+| `http.client.request.duration` | histogram, s | `http.request.method`, `server.address`, `server.port`, `http.response.status_code`, `error.type` |
+| `db.client.connection.count` | gauge | `db.client.connection.pool.name` (`http`, `services`), `db.client.connection.state` (`idle`, `used`) |
+| `db.client.connection.max` | gauge | `db.client.connection.pool.name` |
+| `irisqo.jobs.created` | counter | `job.type` (`immediate`, `delayed`, `scheduled`): jobs created by requests, not the ones that create none |
+| `irisqo.job.attempt.duration` | histogram, s | `job.outcome` (`completed`, `failed`, `retry`) |
+| `irisqo.job.queue.duration` | histogram, s | `job.flow` (`none`, `declared`, `undeclared`): from due (a job of a flow: promoted) to claimed |
+| `irisqo.schedule.lateness` | histogram, s | how late the first attempt of a schedule run is claimed after the time of its rule (a run now has none) |
+| `irisqo.jobs.in_flight` | up-down counter | attempts running on the instance |
+| `irisqo.db.operation.duration` | histogram, s | `operation.name` (below), `error.type` (`timeout`, `connection`, the SQLSTATE or `_OTHER`) when it failed: the database calls of the background services, the wait for a connection included |
+| `irisqo.queue.depth` | gauge | `job.state` (`scheduled`, `waiting`, `enqueued`, `processing`), the whole queue, every 15 s |
+| `irisqo.queue.lag` | gauge, s | how long the oldest job ready for a worker has waited (`waiting` is no lag) |
+| `irisqo.queue.wait` | gauge, s | `flow.paused` (`true`, `false`): how long the oldest `waiting` job has waited for a place in its flow, since it last entered `waiting` |
+| `irisqo.locks.expired` | counter | jobs released by the lock reaper |
+| `irisqo.instances.expired` | counter | instances declared dead |
+| `irisqo.retention.deleted` | counter | `retention.kind` (`completed`, `cancelled`, `failed`, `schedules`, `instances`) |
+
+`operation.name`, by role; each instance counts its own calls, so add them up with `sum`:
+
+- `worker`: `claim` (the empty polls too), `write_results`, `write_scheduled_result` (of a schedule run, with its next run), `write_retries`;
+- `scheduler`: `enqueue_scheduled`, `promote_sweep`, `expire_locks`, `expire_instances`, `count_queue`, `close_stats`;
+- `retention`: `purge_jobs`, `purge_schedules`, `purge_instances`;
+- `worker`, `api` or `ui`: `promote`;
+- every instance: `heartbeat`, `renew_leases`, `ready` (the half of the probe that asks the pool `services`),
+  `release` (its jobs, at shutdown: over OTLP only, `/metrics` is closed by then).
+
+`http.request.method` is `_OTHER` for a method that is not a standard one; the span has it as it was sent.
+
+`http.client.request.duration` keeps 500 sets of attributes per instance, a set being a target with a method, a status
+and an error: a new one past them is counted in one series, `otel.metric.overflow`, without its target.
+
+Each scheduler reports `irisqo.queue.*` for the whole queue, and nothing while it cannot count it (the database is
+down). Aggregate across schedulers with `max` to avoid double counting.
+
 ## Alerts
 
 From `/metrics` (`OTEL_METRICS_EXPORTER=prometheus`) or OTLP. Starting points, not limits: fit them to your load.
@@ -140,9 +182,11 @@ From `/metrics` (`OTEL_METRICS_EXPORTER=prometheus`) or OTLP. Starting points, n
 | No queue metrics | `absent(irisqo_queue_lag_seconds)` for 5 min: no scheduler runs, or none reaches the database | [Delayed jobs do not start](#delayed-jobs-and-retries-do-not-start), [The database is down](#the-database-is-down) |
 | A flow is stuck | `max(irisqo_queue_wait_seconds{flow_paused="false"}) > 600` for 5 min; higher with a slow `rate` | [Jobs wait](#jobs-wait), 4 |
 | Old jobs wait in a paused flow | `max(irisqo_queue_wait_seconds{flow_paused="true"}) > 14400` | [Jobs wait](#jobs-wait), 4 |
-| The queue grows | `sum(max by (state) (irisqo_queue_depth)) > 10000 and sum(max by (state) (irisqo_queue_depth)) > 1.2 * sum(max by (state) (irisqo_queue_depth offset 30m))` for 30 min; the delayed jobs count too | [Jobs wait](#jobs-wait) |
+| The queue grows | `sum(max by (job_state) (irisqo_queue_depth)) > 10000 and sum(max by (job_state) (irisqo_queue_depth)) > 1.2 * sum(max by (job_state) (irisqo_queue_depth offset 30m))` for 30 min; the delayed jobs count too | [Jobs wait](#jobs-wait) |
 | Many retries | `sum(rate(irisqo_job_attempt_duration_seconds_count{job_outcome="retry"}[10m])) / sum(rate(irisqo_job_attempt_duration_seconds_count[10m])) > 0.2` for 10 min | [Jobs are retried](#jobs-are-retried) |
 | Jobs fail | `sum(rate(irisqo_job_attempt_duration_seconds_count{job_outcome="failed"}[10m])) > 0` | [Jobs fail](#jobs-fail) |
+| Claims are slow | `histogram_quantile(0.95, sum by (le) (rate(irisqo_db_operation_duration_seconds_bucket{operation_name="claim"}[5m]))) > 0.1` for 10 min | [Jobs wait](#jobs-wait), 2 |
+| An operation keeps failing | `sum by (operation_name) (rate(irisqo_db_operation_duration_seconds_count{error_type!=""}[5m])) > 0` for 10 min | [An operation keeps failing](#an-operation-keeps-failing) |
 | Instances die | `sum(increase(irisqo_instances_expired_total[10m])) > 0` | [Jobs run twice](#jobs-run-twice) |
 | Leases expire | `sum(increase(irisqo_locks_expired_total[10m])) > 0` | [Jobs run twice](#jobs-run-twice) |
 | Pods are not ready | `kube_deployment_status_replicas_unavailable > 0` for 5 min | [Pods are not ready](#pods-are-not-ready), [The database is down](#the-database-is-down) |
@@ -169,8 +213,8 @@ UNION ALL SELECT 'enqueued', count(*) FROM enqueued UNION ALL SELECT 'claimed', 
 
 1. `claimed` is near replicas × workers × prefetch (64 per replica): the workers are full. The targets are slow, or
    there are too few workers: add replicas, counting the [connections](#connections-run-out).
-2. `claimed` is near zero: no worker runs (the Instances page shows the roles), or the claims are slow: check the
-   [long transactions](#long-transactions).
+2. `claimed` is near zero: no worker runs (the Instances page shows the roles), or the claims are slow
+   (`irisqo_db_operation_duration_seconds` of `claim`, about 1 ms): check the [long transactions](#long-transactions).
 3. After a bulk insert the plans are stale until autovacuum comes: `ANALYZE jobs, enqueued, scheduled, waiting;`.
    See [Postgres settings](sql.md#postgres-settings).
 4. `waiting` grows and `enqueued` does not: the jobs wait for their flow, paused or at its limit. See the Flows page.
@@ -191,7 +235,14 @@ SELECT message, count(*) FROM history
 WHERE kind = 'retried' AND at > now() - interval '10 minutes' GROUP BY message ORDER BY 2 DESC LIMIT 20;
 ```
 
-`http_client_request_duration_seconds_count` by `server_address` and `error_type` shows the target.
+`http_client_request_duration_seconds_count` by `server_address` and `error_type` shows the target. Past the
+[limit of the metric](#metrics) a new target has no series of its own (`otel_metric_overflow`); then:
+
+```sql
+SELECT substring(j.meta->>'url' FROM '//(?:[^@/?#]*@)?([^/?#]+)') AS target, count(*)
+FROM history AS h INNER JOIN jobs AS j ON j.id = h.id
+WHERE h.kind = 'retried' AND h.at > now() - interval '10 minutes' GROUP BY target ORDER BY 2 DESC LIMIT 20;
+```
 
 ## Jobs fail
 
@@ -230,6 +281,9 @@ A pod that restarts in a loop stopped at the start: the last lines of `kubectl l
 option, password or database name. A pod that starts while the database is down waits for it (`waiting for the database`
 in the log), for up to an hour before Kubernetes restarts it; a wrong host looks the same.
 
+A readiness probe of your own, without the chart, needs `timeoutSeconds: 3`: `/ready` waits for the database for up to 2 s,
+and the default of Kubernetes is 1 s. A probe that gives up first is not in the log or in the `ready` operation.
+
 ## The database is down
 
 irisqo recovers by itself: there is nothing to restart. Bring Postgres back, or finish the failover.
@@ -241,6 +295,19 @@ irisqo recovers by itself: there is nothing to restart. Bring Postgres back, or 
   lost the commit: use a synchronous standby when that matters.
 - **Past 30 s** the jobs that were running may be delivered again ([Jobs run twice](#jobs-run-twice)), and the due
   schedules and delayed jobs start at once: expect a burst on the targets.
+
+## An operation keeps failing
+
+A database call of a background service fails again and again. `error_type` says why: `timeout` (no free connection or no
+answer in time: 2 s for `ready`, 3 s for `release`, 5 s for `heartbeat` and `renew_leases`, 10 s for the others),
+`connection`, the [SQLSTATE](https://www.postgresql.org/docs/current/errcodes-appendix.html) of Postgres, or `_OTHER`.
+The log has the whole error: `ERROR`, or `WARN` for `ready` and for a write that is tried again.
+
+- Every operation fails with `timeout` or `connection`: [The database is down](#the-database-is-down).
+- One operation fails with `timeout`: its query is slow, see [Long transactions](#long-transactions), or the pool is
+  busy: `db_client_connection_count` of the pool `services`, `used` against `db_client_connection_max`.
+- `57014`: Postgres ended a slow query at `--db-statement-timeout`, see [Long transactions](#long-transactions).
+- `42501`: the role lacks a privilege ([migrations](migrations.md)). `42P01`, `42883`: the schema is older than the binary.
 
 ## The upgrade fails
 

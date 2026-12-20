@@ -403,11 +403,11 @@ The counters of the queue are counted on request (`db::stats::queue_stats`): row
 oldest due job), `instances`; `processed_24h` and `failed_24h` are the sums of the buckets of `stats` of the last
 24 hours, a few minutes behind.
 `waiting` and `enqueued` count the rows of their tables. `lag_seconds` is the age of the oldest row of `enqueued` or
-due row of `scheduled`; `waiting` is left out. The same numbers go to `irisqo.queue.depth{state}` and
+due row of `scheduled`; `waiting` is left out. The same numbers go to `irisqo.queue.depth{job.state}` and
 `irisqo.queue.lag`.
 
 `db::stats::queue_waits`: the age of the oldest row of `waiting`, of the flows not paused and of the paused ones, for
-`irisqo.queue.wait{flow.paused}`. Only the scheduler asks, every 15 s: it joins every row of `waiting` to `flows`.
+`irisqo.queue.wait{flow.paused}`. Only the scheduler asks, every 15 s: it joins every row of `waiting` to the paused flows.
 
 ## Postgres settings
 

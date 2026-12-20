@@ -3,7 +3,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::StatusCode;
-use irisqo::otel::metrics::{Metrics, metrics};
+use irisqo::{
+    db::pool::Operation,
+    otel::metrics::{Metrics, metrics},
+};
 use opentelemetry::{KeyValue, Value, metrics::MeterProvider as _, trace::SpanId};
 use opentelemetry_sdk::{
     metrics::{
@@ -327,7 +330,7 @@ async fn http_and_queue_metrics(pool: PgPool) -> anyhow::Result<()> {
         assert!(has_point(
             &metrics,
             "irisqo.queue.depth",
-            &[KeyValue::new("state", state)]
+            &[KeyValue::new("job.state", state)]
         ));
     }
     for name in [
@@ -389,11 +392,115 @@ async fn the_prometheus_exporter_serves_the_metrics(pool: PgPool) -> anyhow::Res
     Ok(())
 }
 
+/// What `/metrics` answers now.
+fn scrape() -> String {
+    let registry = irisqo::otel::prometheus::registry().expect("registry");
+    irisqo::otel::prometheus::render(registry).expect("text")
+}
+
+/// `TRACE`: no other test of the process counts in its series.
+#[tokio::test]
+async fn dropped_request_leaves_active_requests() -> anyhow::Result<()> {
+    telemetry();
+    let active = || {
+        let text = scrape();
+        let series = "http_server_active_requests{http_request_method=\"TRACE\"";
+        let line = text.lines().find(|line| line.starts_with(series));
+        let value = line.and_then(|line| line.rsplit(' ').next());
+        value.expect("a TRACE series").to_owned()
+    };
+    let mut app = axum::Router::new()
+        .fallback(std::future::pending::<StatusCode>)
+        .layer(axum::middleware::from_fn(
+            irisqo::otel::metrics::track_http_server,
+        ));
+    let request = hyper::Request::trace("/").body(axum::body::Body::empty())?;
+    let mut response = Box::pin(tower_service::Service::call(&mut app, request));
+    assert!(futures::poll!(&mut response).is_pending());
+    assert_eq!(active(), "1");
+    drop(response);
+    assert_eq!(active(), "0");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn unknown_method_is_reported_as_other(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool);
+    let addr = common::spawn_app(&state).await;
+    let trace_id = random_trace_id();
+    let target = format!("http://{addr}/echo");
+    let url = format!("http://{addr}/api/v1/jobs");
+    let traceparent = format!("00-{trace_id}-00f067aa0ba902b7-01");
+    let headers = [
+        ("traceparent", traceparent.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let body = format!(r#"{{"url": "{target}", "method": "PURGE"}}"#);
+    let response = common::send(&state, hyper::Method::POST, &url, &headers, &body).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    common::run_enqueued(&state).await;
+
+    // the delivery, then the same request as the receiver got it
+    wait_spans(&trace_id, "_OTHER", 1).await;
+    wait_spans(&trace_id, "_OTHER /echo", 1).await;
+    let text = scrape();
+    for name in [
+        "http_client_request_duration",
+        "http_server_active_requests",
+    ] {
+        let other = |line: &str| line.starts_with(name) && line.contains("\"_OTHER\"");
+        assert!(text.lines().any(other), "{name}");
+    }
+    assert!(!text.contains("PURGE"), "{text}");
+    Ok(())
+}
+
+/// `release` is asked for only by the binary, and no other test fails with `TT001`: the counts of
+/// these series are of this test alone.
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn service_pool_records_each_call_once(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool);
+    let run = async |limit, sql: &'static str| {
+        let query = async |conn: &mut sqlx::PgConnection| {
+            sqlx::query(sql).execute(conn).await?;
+            Ok(())
+        };
+        let services = &state.service_pool;
+        services.run_within(Operation::Release, limit, query).await
+    };
+    let long = Duration::from_secs(10);
+    run(long, "SELECT 1").await?;
+    let raise = "DO $$ BEGIN RAISE SQLSTATE 'TT001'; END $$";
+    assert!(run(long, raise).await.is_err());
+    let short = Duration::from_millis(100);
+    assert!(run(short, "SELECT pg_sleep(5)").await.is_err());
+
+    let text = scrape();
+    let counts: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("irisqo_db_operation_duration_seconds_count{"))
+        .filter(|line| line.contains(r#"operation_name="release""#))
+        .collect();
+    assert_eq!(counts.len(), 3, "{counts:?}");
+    assert!(counts.iter().all(|line| line.ends_with(" 1")), "{counts:?}");
+    for error in [r#"error_type="TT001""#, r#"error_type="timeout""#] {
+        assert!(counts.iter().any(|line| line.contains(error)), "{counts:?}");
+    }
+    let seconds = text
+        .lines()
+        .filter(|line| line.starts_with("irisqo_db_operation_duration_seconds_sum{"))
+        .filter(|line| line.contains(r#"operation_name="release""#))
+        .find(|line| line.contains(r#"error_type="timeout""#))
+        .and_then(|line| line.rsplit(' ').next())
+        .expect("the timed-out call");
+    // the limit of the call, 100 ms
+    assert!(seconds.parse::<f64>()? >= 0.1, "{seconds}");
+    Ok(())
+}
+
 /// On a meter of its own: the global gauges are shared by the tests of the process.
 #[sqlx::test(migrations = "./sql/migrations")]
-async fn the_queue_gauges_stop_when_the_queue_cannot_be_counted_and_come_back(
-    pool: PgPool,
-) -> anyhow::Result<()> {
+async fn queue_gauges_stop_while_count_fails(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state(pool.clone());
     let exporter = InMemoryMetricExporter::default();
     let provider = SdkMeterProvider::builder()
@@ -425,18 +532,14 @@ async fn the_queue_gauges_stop_when_the_queue_cannot_be_counted_and_come_back(
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
-async fn a_scheduler_exports_its_expiry_counters_before_anything_expires(
-    pool: PgPool,
-) -> anyhow::Result<()> {
+async fn scheduler_exports_zero_expiry_counters(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state(pool);
-    let addr = common::spawn_app(&state).await;
     // stopped before its first tick: nothing has expired
     state.shutdown_token.cancel();
     irisqo::services::schedulerservice::SchedulerService::new(state.clone())
         .run()
         .await;
-    let url = format!("http://{addr}/metrics");
-    let text = common::text(common::request(&state, hyper::Method::GET, &url).await).await;
+    let text = scrape();
     for name in [
         "irisqo_locks_expired_total{",
         "irisqo_instances_expired_total{",

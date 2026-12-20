@@ -64,7 +64,7 @@ mod tests {
             .u64_gauge("irisqo.queue.depth")
             .with_unit("{job}")
             .build()
-            .record(7, &[KeyValue::new("state", "a \"b\" \\ c\nd")]);
+            .record(7, &[KeyValue::new("job.state", "a \"b\" \\ c\nd")]);
         meter
             .i64_up_down_counter("irisqo.jobs.in_flight")
             .build()
