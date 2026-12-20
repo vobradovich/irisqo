@@ -1,6 +1,6 @@
 use crate::{
     db,
-    models::{Error, JobCreateRow, JobMeta, ScheduleCreate, Stored, new_ulid},
+    models::{Delay, Error, JobCreateRow, JobKey, JobMeta, ScheduleCreate, Stored, new_ulid},
 };
 
 use chrono::{DateTime, Utc};
@@ -27,15 +27,18 @@ pub async fn get_by_id(
     Ok(row)
 }
 
+/// By id, after the id `after`.
 pub async fn get_all(
     pool: &Pool<Postgres>,
+    after: Option<&str>,
     limit: i32,
-    offset: i32,
 ) -> Result<Vec<ScheduleRow>, Error> {
-    let sql = format!("SELECT {ROW} FROM {FROM} ORDER BY s.schedule_id LIMIT $1 OFFSET $2");
+    let sql = format!(
+        "SELECT {ROW} FROM {FROM} WHERE s.schedule_id > coalesce($1, '') ORDER BY s.schedule_id LIMIT $2"
+    );
     let res = sqlx::query_as::<_, ScheduleRow>(sqlx::AssertSqlSafe(sql))
+        .bind(after)
         .bind(limit)
-        .bind(offset)
         .fetch_all(pool)
         .await?;
     Ok(res)
@@ -95,7 +98,7 @@ pub async fn upsert(
         body,
         expected_version,
     } = &declaration;
-    let schedule_id = key.clone().unwrap_or_else(new_ulid);
+    let schedule_id = key.clone().map_or_else(new_ulid, String::from);
     let now = Utc::now();
 
     let mut tx = pool.begin().await?;
@@ -124,7 +127,7 @@ pub async fn upsert(
         .bind(JobSchedule::zone_name(tz))
         .bind(until)
         .bind(start_at)
-        .bind(delay)
+        .bind(delay.map(Delay::secs))
         .bind(Json(meta))
         .bind(headers.as_ref().map(Json))
         .bind(body.as_deref())
@@ -614,8 +617,14 @@ pub async fn get_declaration(
     };
     let schedule = JobSchedule::from_row(&rule, &tz, until)
         .map_err(|e| Error::invalid(e.parameter, e.detail))?;
+    let key =
+        JobKey::try_from(schedule_id.to_owned()).map_err(|rule| Error::invalid("id", rule))?;
+    let delay = delay
+        .map(|secs| Delay::try_from(i64::from(secs)))
+        .transpose()
+        .map_err(|rule| Error::invalid("delay", rule))?;
     let declaration = ScheduleCreate {
-        key: Some(schedule_id.to_owned()),
+        key: Some(key),
         schedule,
         start_at,
         delay,

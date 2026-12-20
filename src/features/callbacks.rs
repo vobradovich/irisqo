@@ -12,8 +12,8 @@ use serde::Serialize;
 use crate::{
     features::results::{JobResult, JobResultMeta},
     models::{
-        CallbackMode, CallbackType, HttpMeta, JobCallback, JobCreate, JobMeta, JobRetry, JobRow,
-        JobSink, headers::is_reserved_callback_header, new_ulid,
+        CallbackMode, CallbackType, HttpMeta, JobCallback, JobCreate, JobKey, JobMeta, JobRetry,
+        JobRow, JobSink, headers::is_reserved_callback_header,
     },
 };
 
@@ -174,7 +174,7 @@ pub(super) fn callback_job(
         meta,
         headers: Some(headers),
         body,
-        key: Some(format!("cb_{}", new_ulid())),
+        key: Some(JobKey::of_callback()),
         // a callback runs as soon as it is made, and is not a schedule
         at: None,
     }

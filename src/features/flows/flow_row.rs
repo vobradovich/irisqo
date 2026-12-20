@@ -16,6 +16,14 @@ pub struct FlowRow {
     pub next_at: Option<DateTime<Utc>>,
 }
 
+impl crate::models::Cursor for FlowRow {
+    type Cursor = String;
+
+    fn cursor(&self) -> String {
+        self.flow_id.clone()
+    }
+}
+
 /// A declared flow of the list, with its jobs counted.
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, utoipa::ToSchema)]
 pub struct FlowListRow {
@@ -31,6 +39,14 @@ pub struct FlowListRow {
     pub rate_left: Option<i32>,
 }
 
+impl crate::models::Cursor for FlowListRow {
+    type Cursor = String;
+
+    fn cursor(&self) -> String {
+        self.flow.flow_id.clone()
+    }
+}
+
 /// A name that jobs use but nobody declared: it runs one job at a time. Only the names
 /// with jobs in `waiting`, `enqueued` or `claimed` are listed.
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, utoipa::ToSchema)]
@@ -40,4 +56,12 @@ pub struct UndeclaredFlowRow {
     pub waiting: i64,
     /// Claimed by an instance.
     pub processing: i64,
+}
+
+impl crate::models::Cursor for UndeclaredFlowRow {
+    type Cursor = String;
+
+    fn cursor(&self) -> String {
+        self.flow_id.clone()
+    }
 }

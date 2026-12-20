@@ -269,9 +269,24 @@ mod tests {
         );
         // a page refers to its row: one class of it
         assert_eq!(
-            schemas["PagingResult_FlowRow"]["properties"]["data"]["items"],
+            schemas["CursorPage_FlowRow"]["properties"]["data"]["items"],
             serde_json::json!({ "$ref": "#/components/schemas/FlowRow" })
         );
+        // a cursor is null on the first and the last page: a generated client must accept it
+        for (page, kind) in [
+            ("CursorPage_JobRow", "integer"),
+            ("CursorPage_FlowRow", "string"),
+        ] {
+            for field in ["cursor", "next_cursor"] {
+                let schema = &schemas[page]["properties"][field];
+                assert_eq!(
+                    schema["type"],
+                    serde_json::json!([kind, "null"]),
+                    "{page}.{field}"
+                );
+                assert!(schema["description"].is_string(), "{page}.{field}");
+            }
+        }
         // a job repeats with the fields of a schedule
         for field in ["cron", "interval", "tz", "until"] {
             assert!(job.get(field).is_some(), "{field}");

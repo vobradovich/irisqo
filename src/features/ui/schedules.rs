@@ -13,7 +13,7 @@ use chrono::{DateTime, Duration, Utc};
 use url::form_urlencoded;
 
 use super::{
-    FilterLink, Live, Nav, PAGE_SIZE, back, cut_page, is_htmx, not_found, query_pairs, redirect,
+    FilterLink, Live, Nav, PAGE_SIZE, back, is_htmx, not_found, query_pairs, redirect,
     server_error,
     stats::{Chart, ChartOf, Period, Step, Totals, fill, steps, when},
     views::{
@@ -21,6 +21,7 @@ use super::{
         utc,
     },
 };
+use crate::models::cut_page;
 use crate::{
     db::{
         self,
@@ -106,7 +107,7 @@ fn rule_hint(rule: &str, tz: &str, until: Option<DateTime<Utc>>) -> String {
         Ok(JobSchedule {
             rule: ScheduleRule::Interval(interval),
             ..
-        }) => match interval {
+        }) => match interval.get() {
             i if i % 86_400 == 0 => format!("every {} d", i / 86_400),
             i if i % 3600 == 0 => format!("every {} h", i / 3600),
             i if i % 60 == 0 => format!("every {} min", i / 60),
@@ -220,7 +221,7 @@ impl ScheduleRowView {
     }
 }
 
-/// `?q=` searches the id and the URL, `?after=<schedule id>` pages the list, `?live=0` pauses
+/// `?q=` searches the id and the URL, `?cursor=<schedule id>` pages the list, `?live=0` pauses
 /// the updates.
 #[derive(Debug, Clone)]
 struct ListParams {
@@ -239,7 +240,7 @@ impl ListParams {
         for (key, value) in query_pairs(query) {
             match &*key {
                 "q" => params.q = value.trim().to_owned(),
-                "after" if !value.is_empty() => params.after = Some(value),
+                "cursor" if !value.is_empty() => params.after = Some(value),
                 "live" => params.live = value != "0",
                 _ => {}
             }
@@ -253,7 +254,7 @@ impl ListParams {
             query.append_pair("q", &self.q);
         }
         if let Some(after) = &self.after {
-            query.append_pair("after", after);
+            query.append_pair("cursor", after);
         }
         if !self.live {
             query.append_pair("live", "0");
@@ -380,7 +381,7 @@ pub struct ScheduleDetailView {
     pub newest_href: Option<String>,
 }
 
-/// `?period=&at=` the range of the history and of the runs, `?before=<job id>` pages the
+/// `?period=&at=` the range of the history and of the runs, `?cursor=<job id>` pages the
 /// runs, `?live=0` pauses the updates.
 #[derive(Clone, Copy)]
 struct PageParams {
@@ -401,7 +402,7 @@ impl PageParams {
         };
         for (key, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
             match &*key {
-                "before" => params.before = value.parse().ok(),
+                "cursor" => params.before = value.parse().ok(),
                 "live" => params.live = value != "0",
                 _ => {}
             }
@@ -458,7 +459,7 @@ impl PageParams {
             query.push(format!("at={}", at.format("%Y-%m-%dT%H:%M:%SZ")));
         }
         if let Some(before) = before {
-            query.push(format!("before={before}"));
+            query.push(format!("cursor={before}"));
         }
         if !live {
             query.push("live=0".to_owned());
@@ -753,7 +754,7 @@ mod tests {
         assert_eq!((later, newest), (None, None), "the latest has no later");
         assert_eq!(h.range, "last 24 hours");
 
-        let past = PageParams::parse(Some("period=1h&at=2026-12-16T11:00:00Z&before=7"));
+        let past = PageParams::parse(Some("period=1h&at=2026-12-16T11:00:00Z&cursor=7"));
         let since = past.period.since(now, past.at);
         let h = HistoryView::new("s", &[], &past, since, now);
         let [_, later, newest] = hrefs(&h);

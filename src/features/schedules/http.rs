@@ -1,17 +1,18 @@
 use super::ScheduleRow;
 use crate::handlers::{
+    extract::{Path, Query},
     http::{Created, create_job, job_headers, parse_body},
     job_request::JobRequest,
 };
 use crate::models::{Error, JobCreateRow, Problem};
 use crate::{
-    features::{Paging, PagingResult},
     models::AppState,
+    models::{CursorPage, NamePaging},
 };
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, State},
     http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -81,30 +82,29 @@ pub(crate) async fn upsert(
     Ok((stored.status(), headers, Json(run)))
 }
 
-/// A page of the schedules, by id.
+/// A page of the schedules, by id; the cursor is an id.
 #[utoipa::path(
     get,
     path = "/api/v1/schedules",
     operation_id = "list_schedules",
     tag = "schedules",
-    params(Paging),
-    responses((status = 200, description = "A page of schedules", body = PagingResult<ScheduleRow>))
+    params(NamePaging),
+    responses(
+        (status = 200, description = "A page of schedules", body = CursorPage<ScheduleRow>),
+        (status = 400, description = "Invalid parameters", body = Problem, content_type = "application/problem+json"),
+    )
 )]
 pub(crate) async fn get_all(
     State(state): State<Arc<AppState>>,
-    Query(pagination): Query<Paging>,
+    Query(paging): Query<NamePaging>,
 ) -> Result<impl IntoResponse, Problem> {
-    let result = super::db::get_all(
+    let rows = super::db::get_all(
         &state.pool,
-        pagination.limit.unwrap_or(10),
-        pagination.offset.unwrap_or(0),
+        paging.cursor.as_deref(),
+        paging.limit.with_next(),
     )
     .await?;
-    Ok(Json(PagingResult {
-        limit: pagination.limit.unwrap_or(10),
-        offset: pagination.offset.unwrap_or(0),
-        data: result,
-    }))
+    Ok(Json(paging.page(rows)))
 }
 
 /// A schedule with its rule and the run that is next.
@@ -138,22 +138,22 @@ pub(crate) async fn get_by_id(
     params(("id" = String, Path, description = "The id of the schedule")),
     responses(
         (status = 204, description = "Paused"),
-        (status = 404, description = "No such schedule"),
+        (status = 404, description = "No such schedule", body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub(crate) async fn pause(
     State(state): State<Arc<AppState>>,
     Path(schedule_id): Path<String>,
-) -> Result<Response, Problem> {
+) -> Result<StatusCode, Problem> {
     let found = super::db::pause(&state.pool, &schedule_id, &state.instance_id).await?;
-    Ok(found_status(found).into_response())
+    found_status(found, schedule_id)
 }
 
-fn found_status(found: bool) -> StatusCode {
+fn found_status(found: bool, schedule_id: String) -> Result<StatusCode, Problem> {
     if found {
-        StatusCode::NO_CONTENT
+        Ok(StatusCode::NO_CONTENT)
     } else {
-        StatusCode::NOT_FOUND
+        Err(Error::ScheduleNotFound(schedule_id).into())
     }
 }
 
@@ -166,13 +166,13 @@ fn found_status(found: bool) -> StatusCode {
     params(("id" = String, Path, description = "The id of the schedule")),
     responses(
         (status = 204, description = "Resumed"),
-        (status = 404, description = "No such schedule"),
+        (status = 404, description = "No such schedule", body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub(crate) async fn resume(
     State(state): State<Arc<AppState>>,
     Path(schedule_id): Path<String>,
-) -> Result<Response, Problem> {
+) -> Result<StatusCode, Problem> {
     let found = super::db::resume(
         &state.pool,
         &schedule_id,
@@ -180,7 +180,7 @@ pub(crate) async fn resume(
         &state.instance_id,
     )
     .await?;
-    Ok(found_status(found).into_response())
+    found_status(found, schedule_id)
 }
 
 /// Runs the schedule now as a new job, also when paused or finished. The next run keeps its time.
@@ -219,7 +219,8 @@ pub(crate) async fn run_now(
     Ok(Some(run))
 }
 
-/// Deletes the schedule with its pending run (the runs that are done stay).
+/// Deletes the schedule with its pending run (the runs that are done stay); `204` also when there is
+/// no such schedule.
 #[utoipa::path(
     delete,
     path = "/api/v1/schedules/{id}",
@@ -228,16 +229,12 @@ pub(crate) async fn run_now(
     params(("id" = String, Path, description = "The id of the schedule")),
     responses(
         (status = 204, description = "Deleted"),
-        (status = 404, description = "No such schedule"),
     )
 )]
 pub(crate) async fn delete(
     State(state): State<Arc<AppState>>,
     Path(schedule_id): Path<String>,
-) -> Result<Response, Problem> {
-    let rows = super::db::delete(&state.pool, &schedule_id).await?;
-    match rows {
-        0 => Ok(StatusCode::NOT_FOUND.into_response()),
-        _ => Ok(StatusCode::NO_CONTENT.into_response()),
-    }
+) -> Result<StatusCode, Problem> {
+    super::db::delete(&state.pool, &schedule_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

@@ -21,19 +21,19 @@ pub async fn live(
     Ok(())
 }
 
-/// Fetch a page of instances ordered by newest id first.
+/// A page of instances, newest id first, before the id `before`.
 pub(crate) async fn get_all(
     pool: &Pool<Postgres>,
+    before: Option<&str>,
     limit: i32,
-    offset: i32,
 ) -> Result<Vec<InstanceRow>, Error> {
     const SQL: &str = "
     SELECT instance_id, stopped_at, seen_at
-    FROM instances ORDER BY instance_id DESC LIMIT $1 OFFSET $2
+    FROM instances WHERE $1::text IS NULL OR instance_id < $1 ORDER BY instance_id DESC LIMIT $2
     ";
     let res = sqlx::query_as::<_, InstanceRow>(SQL)
+        .bind(before)
         .bind(limit)
-        .bind(offset)
         .fetch_all(pool)
         .await?;
     Ok(res)
@@ -45,6 +45,14 @@ pub struct InstanceRow {
     pub instance_id: String,
     pub stopped_at: Option<chrono::DateTime<chrono::Utc>>,
     pub seen_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl crate::models::Cursor for InstanceRow {
+    type Cursor = String;
+
+    fn cursor(&self) -> String {
+        self.instance_id.clone()
+    }
 }
 
 /// An instance with its work: jobs it holds now and its results of the last 24 hours.

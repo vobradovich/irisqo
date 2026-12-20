@@ -111,14 +111,15 @@ An open batch is counted on request. A finished one has the counters of the mome
 when the retention deletes its jobs or a job is retried. `callback` is as in the `meta` of a job: of its
 `headers` only the values of the open ones are shown.
 
-`GET /api/v1/batches/{id}/jobs` gives `id`, `key` and `status` of each job, by `id`: `status` filters (the states of the
+`GET /api/v1/batches/{id}/jobs` gives its jobs, oldest first, as a [list of jobs](json-v1.md#list-of-jobs): `status` filters (the states of the
 UI: `scheduled`, `retrying`, `waiting`, `enqueued`, `processing`, `completed`, `failed`, `cancelled`), `limit` and
-`after` page as in `GET /api/v1/jobs`. It shows the jobs as they are now, so after a manual retry it may differ from
+`cursor` page as there. It shows the jobs as they are now, so after a manual retry it may differ from
 the counters. `GET /api/v1/jobs/{id}` of a job of a batch has its `batch_id`.
 
 ### The list
 
-`GET /api/v1/batches?state=open&limit=10&offset=0` answers `{ "limit", "offset", "data" }`, as the list of schedules;
+`GET /api/v1/batches?state=open&limit=10` answers `{ "limit", "cursor", "next_cursor", "data" }`, as the
+[list of jobs](json-v1.md#list-of-jobs);
 each item of `data` is the batch as above. Newest first, by `id`.
 
 | Parameter | Rules |
@@ -126,7 +127,7 @@ each item of `data` is the batch as above. Newest first, by `id`.
 | `state` | `open` or `finished`; both when absent. |
 | `key` | The whole key: at most one batch. |
 | `limit` | 1 to 100, 10 when absent: each open batch of the page is counted, about 0.5 ms for 1000 jobs. |
-| `offset` | Batches to skip, 0 when absent. A batch created between two pages moves the next one by one. |
+| `cursor` | The `next_cursor` of the previous page; it is null on the last one. |
 
 ## When a batch is finished
 

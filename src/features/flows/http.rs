@@ -1,11 +1,12 @@
 use super::{FlowRequest, FlowRow, UndeclaredFlowRow};
-use crate::features::{Paging, PagingResult};
+use crate::handlers::extract::{Path, Query};
 use crate::handlers::http::parse_body;
 use crate::models::{AppState, Error, Problem};
+use crate::models::{CursorPage, NamePaging};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -28,20 +29,23 @@ pub fn routes(state: Arc<AppState>) -> Router {
     path = "/api/v1/flows",
     operation_id = "list_flows",
     tag = "flows",
-    params(Paging),
-    responses((status = 200, description = "A page of flows", body = PagingResult<FlowRow>))
+    params(NamePaging),
+    responses(
+        (status = 200, description = "A page of flows", body = CursorPage<FlowRow>),
+        (status = 400, description = "Invalid parameters", body = Problem, content_type = "application/problem+json"),
+    )
 )]
 pub(crate) async fn get_all(
     State(state): State<Arc<AppState>>,
-    Query(pagination): Query<Paging>,
+    Query(paging): Query<NamePaging>,
 ) -> Result<impl IntoResponse, Problem> {
-    let (limit, offset) = pagination.or_default();
-    let data = super::db::list(&state.pool, None, limit.into(), offset.into()).await?;
-    Ok(Json(PagingResult {
-        limit,
-        offset,
-        data,
-    }))
+    let rows = super::db::list(
+        &state.pool,
+        paging.cursor.as_deref(),
+        paging.limit.with_next().into(),
+    )
+    .await?;
+    Ok(Json(paging.page(rows)))
 }
 
 /// A page, by name, of the names that jobs use without a declaration, with their jobs counted.
@@ -50,20 +54,23 @@ pub(crate) async fn get_all(
     path = "/api/v1/undeclared-flows",
     operation_id = "list_undeclared_flows",
     tag = "flows",
-    params(Paging),
-    responses((status = 200, description = "A page of names", body = PagingResult<UndeclaredFlowRow>))
+    params(NamePaging),
+    responses(
+        (status = 200, description = "A page of names", body = CursorPage<UndeclaredFlowRow>),
+        (status = 400, description = "Invalid parameters", body = Problem, content_type = "application/problem+json"),
+    )
 )]
 pub(crate) async fn get_undeclared(
     State(state): State<Arc<AppState>>,
-    Query(pagination): Query<Paging>,
+    Query(paging): Query<NamePaging>,
 ) -> Result<impl IntoResponse, Problem> {
-    let (limit, offset) = pagination.or_default();
-    let data = super::db::list_undeclared(&state.pool, None, limit.into(), offset.into()).await?;
-    Ok(Json(PagingResult {
-        limit,
-        offset,
-        data,
-    }))
+    let rows = super::db::list_undeclared(
+        &state.pool,
+        paging.cursor.as_deref(),
+        paging.limit.with_next().into(),
+    )
+    .await?;
+    Ok(Json(paging.page(rows)))
 }
 
 /// A declared flow.
@@ -128,15 +135,15 @@ pub(crate) async fn upsert(
     params(("id" = String, Path, description = "The name of the flow")),
     responses(
         (status = 204, description = "Paused"),
-        (status = 404, description = "No such flow"),
+        (status = 404, description = "No such flow", body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub(crate) async fn pause(
     State(state): State<Arc<AppState>>,
     Path(flow_id): Path<String>,
-) -> Result<Response, Problem> {
+) -> Result<StatusCode, Problem> {
     let done = super::db::pause(&state.pool, &flow_id).await?;
-    Ok(found_status(done).into_response())
+    found_status(done, flow_id)
 }
 
 /// Resumes the flow.
@@ -148,18 +155,19 @@ pub(crate) async fn pause(
     params(("id" = String, Path, description = "The name of the flow")),
     responses(
         (status = 204, description = "Resumed"),
-        (status = 404, description = "No such flow"),
+        (status = 404, description = "No such flow", body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub(crate) async fn resume(
     State(state): State<Arc<AppState>>,
     Path(flow_id): Path<String>,
-) -> Result<Response, Problem> {
+) -> Result<StatusCode, Problem> {
     let done = super::db::resume(&state.pool, &flow_id).await?;
-    Ok(found_status(done).into_response())
+    found_status(done, flow_id)
 }
 
-/// Removes the declaration. The jobs stay; the name goes back to one job at a time.
+/// Removes the declaration. The jobs stay; the name goes back to one job at a time. `204` also when the
+/// flow is not declared.
 #[utoipa::path(
     delete,
     path = "/api/v1/flows/{id}",
@@ -168,15 +176,14 @@ pub(crate) async fn resume(
     params(("id" = String, Path, description = "The name of the flow")),
     responses(
         (status = 204, description = "Deleted"),
-        (status = 404, description = "No such flow"),
     )
 )]
 pub(crate) async fn delete(
     State(state): State<Arc<AppState>>,
     Path(flow_id): Path<String>,
-) -> Result<Response, Problem> {
-    let done = super::db::delete(&state.pool, &flow_id).await?;
-    Ok(found_status(done).into_response())
+) -> Result<StatusCode, Problem> {
+    super::db::delete(&state.pool, &flow_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The limits of the body; no body is all the defaults.
@@ -192,10 +199,10 @@ fn found(row: Option<FlowRow>, flow_id: &str) -> Result<FlowRow, Error> {
     row.ok_or_else(|| Error::FlowNotFound(flow_id.to_owned()))
 }
 
-fn found_status(found: bool) -> StatusCode {
+fn found_status(found: bool, flow_id: String) -> Result<StatusCode, Problem> {
     if found {
-        StatusCode::NO_CONTENT
+        Ok(StatusCode::NO_CONTENT)
     } else {
-        StatusCode::NOT_FOUND
+        Err(Error::FlowNotFound(flow_id).into())
     }
 }

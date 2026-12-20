@@ -1,5 +1,9 @@
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize, utoipa::ToSchema)]
 pub struct JobHistoryRow {
+    /// The order of the steps, the cursor of the pages.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub seq: i64,
     pub id: i64,
     pub attempt: i32,
     pub instance_id: String,
@@ -7,6 +11,14 @@ pub struct JobHistoryRow {
     #[sqlx(try_from = "String")]
     pub kind: HistoryKind,
     pub message: Option<String>,
+}
+
+impl crate::models::Cursor for JobHistoryRow {
+    type Cursor = i64;
+
+    fn cursor(&self) -> i64 {
+        self.seq
+    }
 }
 
 /// A step in the history of a job (`history.kind` in the database).

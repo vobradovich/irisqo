@@ -14,7 +14,8 @@ use axum::{
 use chrono::Duration;
 use url::form_urlencoded;
 
-use super::{FilterLink, Live, Nav, PAGE_SIZE, back, cut_page, query_pairs, server_error};
+use super::{FilterLink, Live, Nav, PAGE_SIZE, back, query_pairs, server_error};
+use crate::models::cut_page;
 use crate::{
     features::flows::{self, FlowCreate, FlowListRow, FlowRequest, FlowRow, UndeclaredFlowRow},
     models::{AppState, Error, ParamError},
@@ -117,7 +118,7 @@ impl ListParams {
                 "show" => show = Show::parse(&value),
                 "live" => live = value != "0",
                 "part" => part = Part::ALL.into_iter().find(|p| p.as_str() == value),
-                "after" if !value.is_empty() => after = Some(value),
+                "cursor" if !value.is_empty() => after = Some(value),
                 _ => {}
             }
         }
@@ -144,7 +145,7 @@ impl ListParams {
         if let Some((part, after)) = cursor {
             out.append_pair("part", part.as_str());
             if let Some(after) = after {
-                out.append_pair("after", after);
+                out.append_pair("cursor", after);
             }
         }
         out.finish()
@@ -375,7 +376,7 @@ async fn load_page(state: &AppState, params: &ListParams) -> Result<Page, Error>
     let size = usize::from(PAGE_SIZE);
     let mut rows = Vec::new();
     if start == Part::Declared && params.show != Show::Undeclared {
-        let mut found = flows::db::list(pool, after, i64::from(PAGE_SIZE) + 1, 0).await?;
+        let mut found = flows::db::list(pool, after, i64::from(PAGE_SIZE) + 1).await?;
         let more = cut_page(&mut found, size);
         rows.extend(found.iter().map(FlowRowView::declared));
         if more {
@@ -391,7 +392,7 @@ async fn load_page(state: &AppState, params: &ListParams) -> Result<Page, Error>
     // the room left on the page after the declared ones
     let room = size - rows.len();
     let after = after.filter(|_| start == Part::Undeclared);
-    let mut found = flows::db::list_undeclared(pool, after, room as i64 + 1, 0).await?;
+    let mut found = flows::db::list_undeclared(pool, after, room as i64 + 1).await?;
     let more = cut_page(&mut found, room);
     rows.extend(found.iter().map(FlowRowView::undeclared));
     let next = more.then(|| {

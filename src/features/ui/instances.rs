@@ -12,9 +12,10 @@ use chrono::{DateTime, Utc};
 use url::form_urlencoded;
 
 use super::{
-    FilterLink, Live, Nav, PAGE_SIZE, cut_page, query_pairs, server_error,
+    FilterLink, Live, Nav, PAGE_SIZE, query_pairs, server_error,
     views::{filters, relative},
 };
+use crate::models::cut_page;
 use crate::{
     features::instances::{self, InstanceFilter, InstanceView},
     models::{AppState, Error},
@@ -106,7 +107,7 @@ impl ListParams {
         for (key, value) in query_pairs(query) {
             match key.as_ref() {
                 "show" => params.filter = InstanceFilter::parse(&value),
-                "before" if !value.is_empty() => params.before = Some(value),
+                "cursor" if !value.is_empty() => params.before = Some(value),
                 "live" => params.live = value != "0",
                 _ => {}
             }
@@ -118,7 +119,7 @@ impl ListParams {
         let mut out = form_urlencoded::Serializer::new(String::new());
         out.append_pair("show", filter.as_str());
         if let Some(before) = before {
-            out.append_pair("before", before);
+            out.append_pair("cursor", before);
         }
         if !live {
             out.append_pair("live", "0");

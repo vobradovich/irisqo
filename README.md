@@ -220,7 +220,7 @@ All paths below start with `/api/v1`. See [JSON v1](docs/json-v1.md) for fields 
 
 | Request | Action |
 |---|---|
-| `GET /jobs`, `GET /jobs/{id}` | List jobs or read one |
+| `GET /jobs`, `GET /jobs/{id}` | List jobs with their status ([filters and pages](docs/json-v1.md#list-of-jobs)) or read one |
 | `POST /jobs` | Submit a JSON job. The method defaults to POST. Use HTTP, HTTPS or `noop://…` for a job that completes without a request |
 | `GET /jobs/{id}/result`, `GET /jobs/{id}/result/raw` | Read the result or raw response body |
 | `GET /jobs/{id}/history` | Read job history |
@@ -321,7 +321,7 @@ The UI checks `Sec-Fetch-Site` on writes and falls back to comparing `Origin` wi
 - **Jobs** shows queue totals and filters by state and source. Expand a row for its history.
   A six-segment bar shows attempts. Finished jobs show the last attempt's duration.
   Search updates as you type. Numbers match IDs or keys. Other searches need at least three
-  characters and match keys or parts of URLs. When results can include finished jobs, URL search
+  characters and match a key, else parts of URLs. When results can include finished jobs, URL search
   scans the newest 200,000 job IDs with a 3-second deadline. Choose **Search older jobs** for the next window.
 - **Job** shows the request, result, history and scheduled time. Retry, clone, cancel or delete the job.
   Copy keys, trace IDs and bodies. Set `--trace-url` to link to a trace viewer.

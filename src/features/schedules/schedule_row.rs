@@ -18,6 +18,14 @@ pub struct ScheduleRow {
     pub paused: bool,
 }
 
+impl crate::models::Cursor for ScheduleRow {
+    type Cursor = String;
+
+    fn cursor(&self) -> String {
+        self.schedule_id.clone()
+    }
+}
+
 impl ScheduleRow {
     /// The rule of the schedule, parsed from its columns.
     pub fn schedule(&self) -> Result<JobSchedule, ParamError> {

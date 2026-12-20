@@ -1,10 +1,10 @@
-use super::http::{KEY_RULE, TIME_RULE, TZ_RULE, is_key};
+use super::http::{TIME_RULE, TZ_RULE};
 use crate::features::schedules::{JobSchedule, ScheduleRule};
 use crate::models::headers::{is_reserved_callback_header, is_reserved_header};
 use crate::models::{
-    FlowKey, HttpMeta, JobCallback, JobCreate, JobMeta, JobRetry, JobSink, MILLISECONDS_RULE,
-    NewJob, PRIORITY_RULE, ParamError, Params, ScheduleCreate, TargetPolicy, WorkerOptions,
-    deserialize_method_of, deserialize_uri_of,
+    Delay, FlowKey, HttpMeta, JobCallback, JobCreate, JobKey, JobMeta, JobRetry, JobSink,
+    MILLISECONDS_RULE, NewJob, PRIORITY_RULE, ParamError, Params, ScheduleCreate, TargetPolicy,
+    WorkerOptions, deserialize_method_of, deserialize_uri_of,
 };
 use axum::body::Bytes;
 use base64::Engine as _;
@@ -21,9 +21,6 @@ use utoipa::{
     ToSchema,
     openapi::schema::{KnownFormat, ObjectBuilder, OneOfBuilder, SchemaFormat, Type},
 };
-
-/// The most seconds of `delay`: what `schedules.delay` (an `int`) and `enqueue_v1` take.
-const MAX_DELAY: i32 = 999_999_999;
 
 /// A job, JSON format v1 (docs/json-v1.md): a request to `url`, repeated with `cron` or
 /// `interval`. No retries without `retry`; fields that are not known are ignored.
@@ -286,16 +283,13 @@ impl JobRequest {
         }
         let delay = self
             .delay
-            .map(|secs| i32::try_from(secs).ok().filter(|&secs| secs <= MAX_DELAY));
-        if delay == Some(None) {
-            errors.add("delay", format!("must be at most {MAX_DELAY}"));
-        }
-        let delay = delay.flatten();
+            .and_then(|secs| errors.check("delay", Delay::try_from(i64::from(secs))));
         // a schedule with no run is refused by its upsert: an unchanged declaration is not
         let schedule = self.schedule(&mut errors);
-        if self.key.as_deref().is_some_and(|key| !is_key(key)) {
-            errors.add("key", KEY_RULE);
-        }
+        let key = self
+            .key
+            .take()
+            .and_then(|key| errors.check("key", JobKey::try_from(key)));
 
         if !errors.0.is_empty() {
             return Err(errors.0);
@@ -315,7 +309,7 @@ impl JobRequest {
         // a schedule keeps `at` and `delay` as they came: it is compared with them
         if let Some(schedule) = schedule {
             return Ok(NewJob::Schedule(ScheduleCreate {
-                key: self.key,
+                key,
                 schedule,
                 start_at: self.at,
                 delay,
@@ -325,16 +319,14 @@ impl JobRequest {
                 expected_version: None,
             }));
         }
-        let at = self
-            .at
-            .or_else(|| delay.map(|secs| now + chrono::Duration::seconds(i64::from(secs))));
+        let at = self.at.or_else(|| delay.map(|delay| delay.after(now)));
         Ok(NewJob::Job(
             JobCreate {
                 meta,
                 headers: Some(headers),
                 body,
                 at,
-                key: self.key,
+                key,
             }
             .normalized(options, now),
         ))
@@ -361,11 +353,7 @@ impl JobRequest {
             (Some(cron), None) => ScheduleRule::parse_cron(&cron)
                 .map_err(|err| errors.0.push(err))
                 .ok(),
-            (None, Some(0)) => {
-                errors.add("interval", ScheduleRule::INTERVAL_RULE);
-                None
-            }
-            (None, Some(interval)) => Some(ScheduleRule::Interval(interval)),
+            (None, Some(secs)) => errors.check("interval", ScheduleRule::every(secs)),
         };
         Some(JobSchedule {
             rule: rule?,
@@ -813,7 +801,7 @@ mod tests {
         assert_eq!(
             job.schedule,
             JobSchedule {
-                rule: ScheduleRule::Interval(300),
+                rule: ScheduleRule::every(300).expect("rule"),
                 tz: TimeZone::UTC,
                 until: None
             }

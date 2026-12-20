@@ -9,32 +9,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::features::schedules::JobSchedule;
 
-use super::{CallbackMode, Error, JobCallback, JobRetry, TargetPolicy, WorkerOptions};
+use super::{
+    CallbackMode, Delay, Error, JobCallback, JobKey, JobRetry, TargetPolicy, WorkerOptions,
+};
 
-#[derive(Debug, Clone, sqlx::FromRow, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct JobRow {
     pub id: i64,
     #[sqlx(json)]
-    #[serde(serialize_with = "serialize_meta_shown")]
     pub meta: JobMeta,
     #[sqlx(json(nullable))]
-    #[serde(serialize_with = "super::headers::serialize_shown")]
     pub headers: Option<HashMap<String, String>>,
     /// The body as it is stored: a list of bytes.
     pub body: Option<Vec<u8>>,
     pub schedule_id: Option<String>,
     pub key: Option<String>,
-    /// The job this one derives from; only callbacks have one today.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    // not in what the claim returns: the runner does not need it
-    #[sqlx(default)]
-    pub parent_id: Option<i64>,
-    /// The batch the job was created in.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[sqlx(default)]
-    pub batch_id: Option<i64>,
     /// The time of a schedule run by its rule, sent as `Irisqo-Scheduled-At`.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled_at: Option<DateTime<Utc>>,
 }
 
@@ -57,7 +47,7 @@ pub struct JobCreate {
     pub headers: Option<HashMap<String, String>>,
     pub body: Bytes,
     pub at: Option<DateTime<Utc>>,
-    pub key: Option<String>,
+    pub key: Option<JobKey>,
 }
 
 impl JobCreate {
@@ -181,12 +171,12 @@ impl JobMeta {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScheduleCreate {
     /// The id of the schedule; a new one when absent.
-    pub key: Option<String>,
+    pub key: Option<JobKey>,
     pub schedule: JobSchedule,
     /// `at` as declared, also after it has passed.
     pub start_at: Option<DateTime<Utc>>,
-    /// `delay` as declared, in seconds.
-    pub delay: Option<i32>,
+    /// `delay` as declared.
+    pub delay: Option<Delay>,
     pub meta: JobMeta,
     pub headers: Option<HashMap<String, String>>,
     /// The body, none when it is empty, as `jobs.body`.
@@ -202,7 +192,7 @@ impl ScheduleCreate {
     pub fn start_from(&self, now: DateTime<Utc>) -> DateTime<Utc> {
         match (self.start_at, self.delay) {
             (Some(at), _) => at.max(now),
-            (None, Some(secs)) => now + chrono::Duration::seconds(i64::from(secs)),
+            (None, Some(delay)) => delay.after(now),
             (None, None) => now,
         }
     }
@@ -241,7 +231,7 @@ impl NewJob {
 
 /// Serializes the meta of a job as the API shows it: the values of the callback headers meant
 /// for the receiver are hidden, as the headers of the job are. The stored meta is not this one.
-fn serialize_meta_shown<S: serde::Serializer>(
+pub fn serialize_meta_shown<S: serde::Serializer>(
     meta: &JobMeta,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -480,8 +470,6 @@ mod tests {
             body: None,
             schedule_id: None,
             key: None,
-            parent_id: None,
-            batch_id: None,
             scheduled_at: None,
         };
         // act
@@ -514,8 +502,6 @@ mod tests {
             body: Some(b"payload".to_vec()),
             schedule_id: None,
             key: None,
-            parent_id: None,
-            batch_id: None,
             scheduled_at: None,
         };
         // act

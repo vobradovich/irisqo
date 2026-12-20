@@ -445,10 +445,8 @@ Other cases:
 ### API
 
 - A job shows `parent_id` in `GET /api/v1/jobs/{id}`: the job it derives from. Only callbacks have one today.
-- `GET /api/v1/jobs?parent_id=42` lists the children of a job, its callbacks today, oldest first, as
-  `GET /api/v1/jobs/{id}` gives them. It comes in pages: `limit` (100 by default, 1000 at
-  most) and `after`, the id of the last job of the previous page. A page with fewer jobs than
-  `limit` is the last one.
+- `GET /api/v1/jobs?parent_id=42` lists the children of a job, its callbacks today, as any
+  [list of jobs](json-v1.md#list-of-jobs): newest first, the next page by `next_cursor`.
 - OpenAPI: the `callback_*` fields of the job request; the body of a `webhook` is the
   `CallbackWebhook` schema, of a batch `BatchWebhook`, for receivers in the SDKs.
 - [`webhook.yaml`](webhook.yaml): the endpoint of a receiver (OpenAPI 3.1), its headers and its

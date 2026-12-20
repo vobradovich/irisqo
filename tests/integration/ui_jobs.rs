@@ -206,7 +206,7 @@ async fn a_search_by_url_reads_a_window_of_ids_and_links_the_next(
         "a search by URL refreshes slower"
     );
     assert!(
-        html.contains(&format!(r#"href="/ui/jobs?status=all&#38;q=rare%3Dpartner&#38;before={from}" role="button" class="secondary">Search older jobs"#)),
+        html.contains(&format!(r#"href="/ui/jobs?status=all&#38;q=rare%3Dpartner&#38;cursor={from}" role="button" class="secondary">Search older jobs"#)),
         "{html}"
     );
     Ok(())
@@ -580,11 +580,11 @@ async fn a_list_links_a_page_that_has_rows_and_says_when_there_are_no_more(
         assert!(!html.contains(">Older<"), "50 rows, one page: {html}");
     }
     let oldest = ids.iter().min().expect("a job");
-    let jobs = format!("/ui/jobs?before={oldest}");
+    let jobs = format!("/ui/jobs?cursor={oldest}");
     for (path, text) in [
         (jobs.as_str(), "No older jobs."),
-        ("/ui/instances?before=host-50", "No older instances."),
-        ("/ui/flows?after=q", "No more flows."),
+        ("/ui/instances?cursor=host-50", "No older instances."),
+        ("/ui/flows?cursor=q", "No more flows."),
     ] {
         let html = get(path).await;
         assert!(html.contains(text), "{path}: {html}");
@@ -607,9 +607,9 @@ async fn a_list_links_a_page_that_has_rows_and_says_when_there_are_no_more(
     // a NUL, which a text of Postgres cannot hold, is dropped
     for path in [
         "/ui/jobs?q=abc%00",
-        "/ui/schedules?q=a%00&after=s%00",
-        "/ui/flows?after=q%00",
-        "/ui/instances?before=host-1%00",
+        "/ui/schedules?q=a%00&cursor=s%00",
+        "/ui/flows?cursor=q%00",
+        "/ui/instances?cursor=host-1%00",
     ] {
         get(path).await;
     }
@@ -648,7 +648,7 @@ async fn instances_are_listed_page_by_page(pool: PgPool) -> anyhow::Result<()> {
     let older = first
         .split("<a href=\"")
         .map(|part| part.split('"').next().unwrap_or_default())
-        .find(|href| href.contains("before="))
+        .find(|href| href.contains("cursor="))
         .expect("older link")
         .replace("&amp;", "&")
         .replace("&#38;", "&");
@@ -657,7 +657,7 @@ async fn instances_are_listed_page_by_page(pool: PgPool) -> anyhow::Result<()> {
     assert_eq!(second.matches("<td title=\"host-").count(), 50);
     assert!(second.contains("host-051:") && second.contains("host-100:"));
     assert!(second.contains(">Newest</a>"));
-    assert!(second.contains("hx-get=\"/ui/instances?show=live&#38;before="));
+    assert!(second.contains("hx-get=\"/ui/instances?show=live&#38;cursor="));
 
     let all = get("/ui/instances?show=all".into()).await;
     assert!(all.contains("aria-current=\"page\">All</a>"));
@@ -889,5 +889,490 @@ async fn the_ui_clones_a_job_with_its_callback_and_its_hidden_values_only_for_th
 
     let (status, _) = get("/ui/jobs/999999/clone").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+/// A page of `GET /api/v1/jobs`: its jobs and the `before` of the next one.
+async fn api_page(
+    state: &irisqo::AppState,
+    addr: std::net::SocketAddr,
+    query: &str,
+) -> (Vec<serde_json::Value>, Option<i64>) {
+    let uri = format!("http://{addr}/api/v1/jobs?{query}");
+    let (status, _, text) = send(state, Method::GET, &uri, false).await;
+    assert_eq!(status, StatusCode::OK, "{query}: {text}");
+    let page: serde_json::Value = serde_json::from_str(&text).expect("json");
+    let jobs = page["data"].as_array().expect("data").clone();
+    (jobs, page["next_cursor"].as_i64())
+}
+
+fn ids(jobs: &[serde_json::Value]) -> Vec<i64> {
+    jobs.iter().map(|j| j["id"].as_i64().expect("id")).collect()
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn api_list_gives_same_jobs_as_ui(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let echo = format!("http://{addr}/echo");
+    job_id(&state, addr, &format!("{echo}?_key=order-7731")).await;
+    job_id(
+        &state,
+        addr,
+        &format!("{echo}?status=404&_callback_url={echo}"),
+    )
+    .await;
+    job_id(
+        &state,
+        addr,
+        &format!("{echo}?status=503&_retry=3|fixed|60"),
+    )
+    .await;
+    common::run_enqueued(&state).await;
+    job_id(&state, addr, &format!("{echo}?_delay=600")).await;
+    job_id(&state, addr, &format!("{echo}?_interval=600&_key=nightly")).await;
+
+    let mut found = 0;
+    for status in StatusFilter::ALL {
+        for source in SourceFilter::ALL {
+            for (q, search) in [
+                ("", ""),
+                ("order-7731", "&key=order-7731"),
+                ("status%3D", "&url=status%3D"),
+            ] {
+                let filter = format!("status={}&source={}", status.as_str(), source.as_str());
+                let (jobs, next) = api_page(&state, addr, &format!("{filter}{search}")).await;
+                assert_eq!(next, None);
+                let uri = format!("http://{addr}/ui/jobs?{filter}&q={q}");
+                let (_, _, html) = send(&state, Method::GET, &uri, false).await;
+                // not the link of a callback to its job
+                let html = html.replace("Callback of </span><a href=\"/ui/jobs/", "");
+                let mut shown: Vec<i64> = html
+                    .split("href=\"/ui/jobs/")
+                    .skip(1)
+                    .filter_map(|rest| rest.split('"').next()?.parse().ok())
+                    .collect();
+                shown.dedup();
+                assert_eq!(ids(&jobs), shown, "{filter} {search}");
+                found += shown.len();
+            }
+        }
+    }
+    assert!(found > 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn api_list_shows_state_and_next_page(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let echo = format!("http://{addr}/echo");
+    let done = job_id(&state, addr, &format!("{echo}?rare=partner")).await;
+    common::run_enqueued(&state).await;
+    let scheduled = job_id(&state, addr, &format!("{echo}?_delay=600")).await;
+    let enqueued = job_id(&state, addr, &format!("{echo}?n=1")).await;
+
+    sqlx::query("UPDATE jobs SET body = 'hi'")
+        .execute(&pool)
+        .await?;
+
+    let (first, next) = api_page(&state, addr, "limit=2").await;
+    assert_eq!(ids(&first), [enqueued, scheduled]);
+    assert_eq!(next, Some(scheduled));
+    let (last, next) = api_page(&state, addr, &format!("limit=2&cursor={scheduled}")).await;
+    assert_eq!(ids(&last), [done]);
+    assert_eq!(next, None);
+
+    for (job, status) in [
+        (&first[0], "enqueued"),
+        (&first[1], "scheduled"),
+        (&last[0], "completed"),
+    ] {
+        assert_eq!(job["status"], status);
+        assert_eq!(job["attempt"], 0);
+        assert!(job["status_at"].is_string(), "{job}");
+        assert!(job.get("body").is_none(), "{job}");
+        // the job itself is the same, and has its body
+        let uri = format!("http://{addr}/api/v1/jobs/{}", job["id"]);
+        let (_, _, text) = send(&state, Method::GET, &uri, false).await;
+        let mut one: serde_json::Value = serde_json::from_str(&text)?;
+        assert!(one.as_object_mut().expect("job").remove("body").is_some());
+        assert_eq!(&one, job);
+    }
+
+    // a search with nothing in its window is not the last page
+    sqlx::query("SELECT setval(pg_get_serial_sequence('jobs', 'id'), $1)")
+        .bind(done + jobview::SEARCH_WINDOW * 3 / 2)
+        .execute(&pool)
+        .await?;
+    job_id(&state, addr, &format!("{echo}?n=2")).await;
+    let (none, next) = api_page(&state, addr, "url=rare%3Dpartner").await;
+    assert!(none.is_empty());
+    let before = next.expect("a next page");
+    let (found, next) =
+        api_page(&state, addr, &format!("url=rare%3Dpartner&cursor={before}")).await;
+    assert_eq!(ids(&found), [done]);
+    assert_eq!(next, None);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn search_by_key_finds_job_older_than_window(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let echo = format!("http://{addr}/echo");
+    let old = job_id(&state, addr, &format!("{echo}?_key=order-7731")).await;
+    common::run_enqueued(&state).await;
+    sqlx::query("SELECT setval(pg_get_serial_sequence('jobs', 'id'), $1)")
+        .bind(old + jobview::SEARCH_WINDOW * 3 / 2)
+        .execute(&pool)
+        .await?;
+    job_id(&state, addr, &format!("{echo}?about=order-7731")).await;
+
+    for filter in ["", "&status=completed"] {
+        let (jobs, next) = api_page(&state, addr, &format!("key=order-7731{filter}")).await;
+        assert_eq!((ids(&jobs), next), (vec![old], None), "{filter}");
+    }
+    // the filters apply to the job of the key: no search by URL instead
+    let (jobs, _) = api_page(&state, addr, "key=order-7731&status=active").await;
+    assert!(jobs.is_empty(), "{jobs:?}");
+    // both filters apply
+    for (url, expected) in [("echo", vec![old]), ("about", vec![])] {
+        let (jobs, next) = api_page(&state, addr, &format!("key=order-7731&url={url}")).await;
+        assert_eq!((ids(&jobs), next), (expected, None), "{url}");
+    }
+    let (jobs, _) = api_page(&state, addr, "key=order").await;
+    assert!(jobs.is_empty(), "a part of a key: {jobs:?}");
+    // the one field of the UI finds it too
+    let q = JobQuery {
+        search: Some("order-7731".to_owned()),
+        ..query(StatusFilter::All)
+    };
+    assert_eq!(statuses(&pool, &q).await, [(old, JobStatus::Completed)]);
+    Ok(())
+}
+
+/// Postgres keeps one plan for all the values of a statement that is repeated.
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn search_by_key_or_id_reads_index_under_generic_plan(pool: PgPool) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"INSERT INTO jobs(meta, key)
+           SELECT '{"sink":"noop"}'::jsonb, 'k' || n FROM generate_series(1, 5000) AS n"#,
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query("ANALYZE jobs").execute(&pool).await?;
+    for search in ["k7", "7"] {
+        // one connection: it holds the statement to explain
+        let options = pool.connect_options().as_ref().clone();
+        let one = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.options([("plan_cache_mode", "force_generic_plan")]))
+            .await?;
+        let q = JobQuery {
+            search: Some(search.to_owned()),
+            ..query(StatusFilter::All)
+        };
+        assert_eq!(page(&one, &q).await.jobs.len(), 1, "{search}");
+        let name: String = sqlx::query_scalar(
+            "SELECT name FROM pg_prepared_statements WHERE statement LIKE '%SELECT j.id, %ORDER BY j.id DESC%' AND statement NOT LIKE '%prepared%'",
+        )
+        .fetch_one(&one)
+        .await?;
+        let explain = format!("EXPLAIN EXECUTE {name}(null, null, null, null, null, null)");
+        let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
+            .persistent(false)
+            .fetch_all(&one)
+            .await?;
+        one.close().await;
+        let is_looked_up = plan
+            .iter()
+            .any(|line| line.contains("Index Cond: ") && line.contains("(id = ANY ("));
+        assert!(is_looked_up, "{search}: {}", plan.join("\n"));
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn api_lists_refuse_wrong_values(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let paged = [
+        "jobs/1/history",
+        "schedules",
+        "flows",
+        "undeclared-flows",
+        "instances",
+    ];
+    let mut wrong: Vec<(String, &str)> = vec![
+        ("jobs?status=broken".into(), "status"),
+        ("jobs?source=broken".into(), "source"),
+        ("jobs?url=a%00b".into(), "url"),
+        ("jobs?url=".into(), "url"),
+        ("jobs?key=a%20b".into(), "key"),
+        ("jobs?parent_id=0".into(), "parent_id"),
+        ("jobs?cursor=x".into(), "cursor"),
+        ("jobs?cursor=-9223372036854775808".into(), "cursor"),
+        ("jobs?url=none&cursor=0".into(), "cursor"),
+        ("jobs?x=1&x=2&limit=1&limit=2".into(), "limit"),
+        ("batches?cursor=0".into(), "cursor"),
+        ("batches/1/jobs?cursor=0".into(), "cursor"),
+        ("jobs?parent_id=x".into(), "parent_id"),
+        ("jobs?limit=1001".into(), "limit"),
+        ("jobs/x".into(), "id"),
+        ("batches?state=broken".into(), "state"),
+        ("batches?key=a%00b".into(), "key"),
+        ("batches?limit=101".into(), "limit"),
+        ("batches/1/jobs?status=broken".into(), "status"),
+        ("batches/1/jobs?limit=0".into(), "limit"),
+    ];
+    for list in paged {
+        wrong.push((format!("{list}?limit=-1"), "limit"));
+        wrong.push((format!("{list}?limit=1001"), "limit"));
+        wrong.push((format!("{list}?cursor="), "cursor"));
+    }
+    for (path, parameter) in wrong {
+        let uri = format!("http://{addr}/api/v1/{path}");
+        let (status, headers, text) = send(&state, Method::GET, &uri, false).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {text}");
+        assert_eq!(
+            headers["content-type"], "application/problem+json",
+            "{path}"
+        );
+        let problem: serde_json::Value = serde_json::from_str(&text)?;
+        assert_eq!(
+            problem["errors"][0]["parameter"], parameter,
+            "{path}: {text}"
+        );
+    }
+    // every wrong one is named at once
+    let uri = format!("http://{addr}/api/v1/jobs?status=broken&limit=0&cursor=x");
+    let (_, _, text) = send(&state, Method::GET, &uri, false).await;
+    let problem: serde_json::Value = serde_json::from_str(&text)?;
+    let named: Vec<_> = problem["errors"]
+        .as_array()
+        .expect("errors")
+        .iter()
+        .map(|error| error["parameter"].as_str().expect("parameter"))
+        .collect();
+    assert_eq!(named, ["status", "cursor", "limit"], "{text}");
+    // a parameter that is not known is ignored
+    for list in ["jobs", "batches"].into_iter().chain(paged) {
+        let uri = format!("http://{addr}/api/v1/{list}?stauts=failed");
+        let (status, _, text) = send(&state, Method::GET, &uri, false).await;
+        assert_eq!(status, StatusCode::OK, "{list}: {text}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn list_past_deadline_asks_to_narrow_it(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let mut lock = pool.begin().await?;
+    sqlx::query("LOCK TABLE jobs").execute(&mut *lock).await?;
+    let get = |path: &str| {
+        let (state, uri) = (&state, format!("http://{addr}{path}"));
+        async move { send(state, Method::GET, &uri, false).await }
+    };
+    let (url, source) = tokio::join!(
+        get("/api/v1/jobs?url=partner"),
+        get("/api/v1/jobs?source=direct&status=completed"),
+    );
+    for (answer, parameter) in [(url, "url"), (source, "source")] {
+        let (status, _, text) = answer;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{parameter}: {text}");
+        let problem: serde_json::Value = serde_json::from_str(&text)?;
+        assert_eq!(problem["errors"][0]["parameter"], parameter, "{text}");
+    }
+    let uri = format!("http://{addr}/ui/jobs?status=all&q=none&cursor=-9223372036854775808");
+    drop(lock);
+    let (status, _, _) = send(&state, Method::GET, &uri, false).await;
+    assert_eq!(status, StatusCode::OK, "a cursor before every job");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn api_lists_page_by_cursor(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let api = |method: Method, path: String, body: &'static str| {
+        let (state, uri) = (&state, format!("http://{addr}/api/v1/{path}"));
+        async move { crate::ui::send(state, method, &uri, false, body).await }
+    };
+    // first: the run would take the jobs of the flows too
+    let job = job_id(&state, addr, &format!("http://{addr}/echo")).await;
+    common::run_enqueued(&state).await;
+    for name in ["a", "b", "c"] {
+        let body = r#"{"url":"noop://x","interval":600}"#;
+        api(Method::PUT, format!("schedules/{name}"), body).await;
+        api(Method::PUT, format!("flows/{name}"), "").await;
+        common::insert_in_flow(&pool, &format!("u{name}"), 1).await;
+    }
+    sqlx::query(
+        "INSERT INTO instances(instance_id, roles, version) SELECT 'i' || n, '{api}', '1' FROM generate_series(1, 3) AS n",
+    )
+    .execute(&pool)
+    .await?;
+
+    for (list, key) in [
+        ("schedules".to_owned(), "schedule_id"),
+        ("flows".to_owned(), "flow_id"),
+        ("undeclared-flows".to_owned(), "flow_id"),
+        ("instances".to_owned(), "instance_id"),
+        (format!("jobs/{job}/history"), "kind"),
+    ] {
+        let get = |query: String| {
+            let path = format!("{list}?{query}");
+            let api = &api;
+            async move {
+                let (status, _, text) = api(Method::GET, path.clone(), "").await;
+                assert_eq!(status, StatusCode::OK, "{path}: {text}");
+                serde_json::from_str::<serde_json::Value>(&text).expect("json")
+            }
+        };
+        let all = get(String::new()).await;
+        assert!(
+            all["data"].as_array().is_some_and(|rows| rows.len() >= 3),
+            "{list}: {all}"
+        );
+        assert_eq!(all["next_cursor"], serde_json::Value::Null, "{list}");
+        let (mut walked, mut cursor) = (Vec::new(), None);
+        loop {
+            let query = cursor
+                .as_ref()
+                .map_or_else(String::new, |c: &serde_json::Value| {
+                    format!(
+                        "&cursor={}",
+                        c.as_str().map_or_else(|| c.to_string(), str::to_owned)
+                    )
+                });
+            let page = get(format!("limit=1{query}")).await;
+            assert_eq!(page["cursor"], cursor.clone().unwrap_or_default(), "{list}");
+            walked.extend(
+                page["data"]
+                    .as_array()
+                    .expect("data")
+                    .iter()
+                    .map(|row| row[key].clone()),
+            );
+            match page["next_cursor"].clone() {
+                serde_json::Value::Null => break,
+                next => cursor = Some(next),
+            }
+        }
+        let every: Vec<_> = all["data"]
+            .as_array()
+            .expect("data")
+            .iter()
+            .map(|row| row[key].clone())
+            .collect();
+        assert_eq!(walked, every, "{list}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn api_actions_explain_refusal(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let done = job_id(&state, addr, &format!("http://{addr}/echo")).await;
+    common::run_enqueued(&state).await;
+    let pending = job_id(&state, addr, &format!("http://{addr}/echo?_delay=600")).await;
+    for (method, path, expected, detail) in [
+        (
+            Method::POST,
+            format!("jobs/{done}/cancel"),
+            StatusCode::CONFLICT,
+            "already processed",
+        ),
+        (
+            Method::POST,
+            format!("jobs/{pending}/retry"),
+            StatusCode::CONFLICT,
+            "still pending",
+        ),
+        (
+            Method::POST,
+            "jobs/999/cancel".into(),
+            StatusCode::NOT_FOUND,
+            "Job 999",
+        ),
+        (
+            Method::POST,
+            "flows/none/pause".into(),
+            StatusCode::NOT_FOUND,
+            "Flow none",
+        ),
+        (
+            Method::POST,
+            "schedules/none/resume".into(),
+            StatusCode::NOT_FOUND,
+            "Schedule none",
+        ),
+    ] {
+        let uri = format!("http://{addr}/api/v1/{path}");
+        let (status, headers, text) = send(&state, method, &uri, false).await;
+        assert_eq!(status, expected, "{path}: {text}");
+        assert_eq!(
+            headers["content-type"], "application/problem+json",
+            "{path}"
+        );
+        assert!(text.contains(detail), "{path}: {text}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn api_delete_of_missing_answers_no_content(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    for path in ["jobs/999", "flows/none", "schedules/none"] {
+        let uri = format!("http://{addr}/api/v1/{path}");
+        let (status, _, text) = send(&state, Method::DELETE, &uri, false).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{path}: {text}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn api_lists_echo_cursor(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let batch: i64 =
+        sqlx::query_scalar("INSERT INTO batches(meta, total) VALUES ('{}', 3) RETURNING id")
+            .fetch_one(&pool)
+            .await?;
+    let oldest: Vec<i64> = sqlx::query_scalar(
+        r#"INSERT INTO jobs(meta, batch_id)
+           SELECT '{"sink":"noop"}'::jsonb, $1 FROM generate_series(1, 3) RETURNING id"#,
+    )
+    .bind(batch)
+    .fetch_all(&pool)
+    .await?;
+    let newest: Vec<i64> = oldest.iter().rev().copied().collect();
+    for (path, jobs) in [
+        ("jobs".to_owned(), newest),
+        (format!("batches/{batch}/jobs"), oldest),
+    ] {
+        for (query, cursor, next, shown) in [
+            ("".to_owned(), None, Some(jobs[1]), &jobs[..2]),
+            (
+                format!("&cursor={}", jobs[1]),
+                Some(jobs[1]),
+                None,
+                &jobs[2..],
+            ),
+        ] {
+            let uri = format!("http://{addr}/api/v1/{path}?limit=2{query}");
+            let (status, _, text) = send(&state, Method::GET, &uri, false).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {text}");
+            let page: serde_json::Value = serde_json::from_str(&text)?;
+            assert_eq!(page["limit"], 2);
+            assert_eq!(page["cursor"], serde_json::json!(cursor), "{uri}");
+            assert_eq!(page["next_cursor"], serde_json::json!(next), "{uri}");
+            assert_eq!(ids(page["data"].as_array().expect("data")), shown, "{uri}");
+        }
+    }
     Ok(())
 }
