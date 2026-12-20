@@ -1,0 +1,59 @@
+{% extends "ui/layout.html" %}
+{% import "ui/partials/copy.html" as c %}
+{% import "ui/partials/links.html" as l %}
+{% block title %}Batches{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Batches</h1>
+</div>
+<p class="muted">Jobs queued together, with one callback when all of them have ended. A batch is created by the API or <code>enqueue_batch_v1</code>.</p>
+<div class="filters">
+  {#- a state takes the place of the whole page, the search with it #}
+  <div {{ l::swap("batches", "none") }}>{{ l::segmented("State", list.filters) }}</div>
+  <search>
+    {#- the whole key or an id: nothing to follow while it is typed #}
+    <form method="get" action="/ui/batches">
+      {% if !list.state.is_empty() %}<input type="hidden" name="state" value="{{ list.state }}">{% endif %}
+      {% if !list.live %}<input type="hidden" name="live" value="0">{% endif %}
+      <label for="q" class="grow">Search
+        <span class="search-field"><input id="q" type="search" name="q" value="{{ list.q }}" placeholder="Batch id or key"></span>
+      </label>
+      <button type="submit" class="secondary">Filter</button>
+    </form>
+  </search>
+</div>
+<div id="batches"{% if list.live %} hx-get="{{ list.page_href }}" hx-trigger="every 2s" hx-sync="drop" hx-select="#batches" hx-swap="outerMorph"{% endif %}>
+  <p class="sr-only" role="status">{{ list.rows.len() }} batches shown</p>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Batches">
+    {% if list.rows.is_empty() %}
+    <p class="empty">
+      {%- if list.first_href.is_some() %}No older batches.
+      {%- else if !list.q.is_empty() %}No match.
+      {%- else %}No batches here.
+      {%- endif %}</p>
+    {% else %}
+    <table>
+      <thead>
+        <tr><th scope="col">Batch</th><th scope="col">Key</th><th scope="col">State</th><th scope="col">Completed</th><th scope="col">Created</th><th scope="col">Finished</th></tr>
+      </thead>
+      <tbody>
+        {% for b in list.rows %}
+        <tr>
+          <td class="mono"><a href="/ui/batches/{{ b.id }}">{{ b.id }}</a></td>
+          <td class="mono id-cell">{% if let Some(k) = b.row.key %}<span class="cell-copy"><span class="trunc" title="{{ k }}">{{ k }}</span>{{ c::copy(k, "key") }}</span>{% else %}-{% endif %}</td>
+          <td><span class="status {{ b.status }}"><span>{% if b.is_open %}Open{% else %}Finished{% endif %}</span></span></td>
+          <td>{{ b.progress }}</td>
+          <td title="{{ b.created_title }}">{{ b.created }}</td>
+          <td{% if let Some((at, title)) = b.finished %} title="{{ title }}">{{ at }}{% else %}>-{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+  <nav class="pager" aria-label="Pages" {{ l::swap("batches", "top") }}>
+    {{ l::link(list.first_href, "Newest") }}
+    {{ l::link(list.next_href, "Older") }}
+  </nav>
+</div>
+{% endblock %}

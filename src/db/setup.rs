@@ -108,14 +108,18 @@ pub async fn refuse_read_only(conn: &mut PgConnection) -> Result<(), sqlx::Error
     Ok(())
 }
 
-/// Refuses a schema without `stats_top` (the latest migration): not migrated, or older.
+/// Refuses a schema without `batches` and a valid index of their jobs (the latest migrations): not
+/// migrated, older, or an interrupted `CREATE INDEX CONCURRENTLY`, which the migration skips.
 /// Not `_sqlx_migrations`: `migrations_sql` does not create it.
 pub async fn require_schema(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
-    const SQL: &str = "SELECT to_regclass('stats_top') IS NOT NULL";
+    const SQL: &str = "
+    SELECT to_regclass('batches') IS NOT NULL AND EXISTS (
+        SELECT 1 FROM pg_index WHERE indexrelid = to_regclass('ix_jobs_batch_id') AND indisvalid)";
     let migrated: bool = sqlx::query_scalar(SQL).fetch_one(conn).await?;
     if !migrated {
         return Err(sqlx::Error::Configuration(
-            "the schema has no stats_top: run the migrations".into(),
+            "no batches or no valid index ix_jobs_batch_id: run the migrations (docs/migrations.md)"
+                .into(),
         ));
     }
     Ok(())

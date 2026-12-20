@@ -1,4 +1,4 @@
-//! `--max-body-size`: the routes that take a job refuse a request body above the limit, the rest do not.
+//! `--max-body-size`, `--max-batch-body-size`: the routes that take a job refuse a request body above the limit, the rest do not.
 
 use std::convert::Infallible;
 
@@ -11,22 +11,42 @@ use tower_service::Service;
 use crate::common;
 
 const LIMIT: usize = 128;
+const BATCH_LIMIT: usize = 256;
 
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn job_submission_limits_the_entire_request_body(pool: PgPool) -> anyhow::Result<()> {
-    let state = common::state_with(pool, &["--max-body-size", &LIMIT.to_string()]);
+    let state = common::state_with(
+        pool,
+        &[
+            "--max-body-size",
+            &LIMIT.to_string(),
+            "--max-batch-body-size",
+            &BATCH_LIMIT.to_string(),
+        ],
+    );
     let mut router = irisqo::app(&state);
 
     // an invalid submission reaches its handler at the limit, a byte more is refused
-    for (method, path, at_limit) in [
-        ("POST", "/api/v1/jobs", StatusCode::BAD_REQUEST),
-        ("PUT", "/api/v1/schedules/nightly", StatusCode::BAD_REQUEST),
-        ("POST", "/to/invalid", StatusCode::BAD_REQUEST),
-        ("POST", "/ui/jobs", StatusCode::UNPROCESSABLE_ENTITY),
+    for (method, path, limit, at_limit) in [
+        ("POST", "/api/v1/jobs", LIMIT, StatusCode::BAD_REQUEST),
+        (
+            "PUT",
+            "/api/v1/schedules/nightly",
+            LIMIT,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "POST",
+            "/api/v1/batches",
+            BATCH_LIMIT,
+            StatusCode::BAD_REQUEST,
+        ),
+        ("POST", "/to/invalid", LIMIT, StatusCode::BAD_REQUEST),
+        ("POST", "/ui/jobs", LIMIT, StatusCode::UNPROCESSABLE_ENTITY),
     ] {
         for (size, status) in [
-            (LIMIT, at_limit),
-            (LIMIT + 1, StatusCode::PAYLOAD_TOO_LARGE),
+            (limit, at_limit),
+            (limit + 1, StatusCode::PAYLOAD_TOO_LARGE),
         ] {
             // no Content-Length: the limit counts the bytes read
             let chunks = [Bytes::from(vec![b' '; size - 1]), Bytes::from_static(b"!")];

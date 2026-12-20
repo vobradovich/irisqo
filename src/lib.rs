@@ -69,6 +69,7 @@ fn api_routes(state: &Arc<AppState>) -> Router {
         .merge(handlers::http::routes(Arc::clone(state)))
         .nest("/api/v1", handlers::jobs::routes(Arc::clone(state)))
         .nest("/api/v1", handlers::openapi::routes())
+        .nest("/api/v1", features::batches::routes(Arc::clone(state)))
         .nest("/api/v1", features::history::routes(Arc::clone(state)))
         .nest("/api/v1", features::results::routes(Arc::clone(state)))
         .nest("/api/v1", features::schedules::routes(Arc::clone(state)))

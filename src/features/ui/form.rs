@@ -513,6 +513,7 @@ impl JobForm {
             callback: _,
             // a clone of a callback is a job of its own
             callback_as: _,
+            callback_batch_id: _,
         } = meta;
         let mut form = JobForm {
             body: String::from_utf8(body.to_vec())

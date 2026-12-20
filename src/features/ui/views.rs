@@ -13,7 +13,7 @@ use crate::{
         results::{JobResult, JobResultType},
     },
     models::headers::{HIDDEN, shown_value},
-    models::{CallbackMode, JobMeta, JobRetry, JobRow, JobSink},
+    models::{CallbackMode, JobCallback, JobMeta, JobRetry, JobRow, JobSink},
 };
 
 /// A header of the target's answer: the value is hidden when the name looks like a
@@ -181,6 +181,10 @@ pub struct JobRowView {
     pub schedule_id: Option<String>,
     /// The job this one derives from; only callbacks have one today.
     pub parent_id: Option<i64>,
+    /// The batch it is the callback of.
+    pub callback_batch_id: Option<i64>,
+    /// The batch it was created in.
+    pub batch_id: Option<i64>,
 }
 
 impl JobRowView {
@@ -231,6 +235,8 @@ impl JobRowView {
             key: job.key.clone(),
             schedule_id: job.schedule_id.clone(),
             parent_id: job.parent_id,
+            callback_batch_id: job.meta.callback_batch_id,
+            batch_id: job.batch_id,
         }
     }
 }
@@ -368,6 +374,35 @@ pub struct CallbackView {
     pub jobs: Vec<JobRowView>,
 }
 
+impl CallbackView {
+    /// `jobs` deliver it.
+    pub fn new(
+        callback: &JobCallback,
+        types: String,
+        jobs: &[JobView],
+        now: DateTime<Utc>,
+    ) -> Self {
+        CallbackView {
+            url: callback.url.to_string(),
+            method: callback.method().to_string(),
+            mode: callback.mode.as_str(),
+            types,
+            retry_policy: callback.retry.map_or_else(
+                || format!("default ({})", retry_policy(Some(DEFAULT_RETRY))),
+                |retry| retry_policy(Some(retry)),
+            ),
+            timeout: format!(
+                "{} ms",
+                callback
+                    .timeout
+                    .map_or(DEFAULT_TIMEOUT, std::num::NonZeroU32::get)
+            ),
+            headers: sorted_headers(callback.headers.as_ref(), shown_value),
+            jobs: jobs.iter().map(|job| JobRowView::new(job, now)).collect(),
+        }
+    }
+}
+
 /// A job page.
 #[derive(Debug, Clone)]
 pub struct JobDetailView {
@@ -399,31 +434,14 @@ impl JobDetailView {
         now: DateTime<Utc>,
     ) -> Self {
         let result = result.map(ResultView::new);
-        let callback = view.meta.callback.as_ref().map(|callback| CallbackView {
-            url: callback.url.to_string(),
-            method: callback.method().to_string(),
-            mode: callback.mode.as_str(),
-            types: callback
-                .effective_types()
-                .iter()
-                .map(|t| t.as_str())
-                .collect::<Vec<_>>()
-                .join(", "),
-            retry_policy: callback.retry.map_or_else(
-                || format!("default ({})", retry_policy(Some(DEFAULT_RETRY))),
-                |retry| retry_policy(Some(retry)),
-            ),
-            timeout: format!(
-                "{} ms",
-                callback
-                    .timeout
-                    .map_or(DEFAULT_TIMEOUT, std::num::NonZeroU32::get)
-            ),
-            headers: sorted_headers(callback.headers.as_ref(), shown_value),
-            jobs: callbacks
-                .iter()
-                .map(|job| JobRowView::new(job, now))
-                .collect(),
+        let callback = view.meta.callback.as_ref().map(|callback| {
+            let types = callback.effective_types().iter().map(|t| t.as_str());
+            CallbackView::new(
+                callback,
+                types.collect::<Vec<_>>().join(", "),
+                callbacks,
+                now,
+            )
         });
         // a callback knows the mode it is sent in, also when its parent was deleted
         let callback_of = view.meta.callback_as.map(CallbackMode::as_str);
@@ -615,6 +633,7 @@ fn a_waiting_job_reads_how_long_it_waits() {
             meta: crate::models::JobMeta::default(),
             schedule_id: None,
             parent_id: None,
+            batch_id: None,
             key: None,
             created_at: now,
             status: JobStatus::Waiting,

@@ -12,8 +12,8 @@ use serde::Serialize;
 use crate::{
     features::results::{JobResult, JobResultMeta},
     models::{
-        CallbackMode, CallbackType, HttpMeta, JobCreate, JobMeta, JobRetry, JobRow, JobSink,
-        headers::is_reserved_callback_header, new_ulid,
+        CallbackMode, CallbackType, HttpMeta, JobCallback, JobCreate, JobMeta, JobRetry, JobRow,
+        JobSink, headers::is_reserved_callback_header, new_ulid,
     },
 };
 
@@ -113,6 +113,73 @@ fn refused(name: &str, value: &str) -> Option<&'static str> {
         .then_some("has a value that is not allowed")
 }
 
+/// Whether the headers of the callback can be sent. The input and `enqueue_v1` refuse the others; a
+/// row written by hand may have them: no callback of `what`, logged.
+pub(super) fn is_sendable(callback: &JobCallback, what: &str) -> bool {
+    let found = callback
+        .headers
+        .iter()
+        .flatten()
+        .find_map(|(name, value)| refused(name, value).map(|why| (name, why)));
+    if let Some((name, why)) = found {
+        tracing::warn!("no callback of {what}: its header `{name}` {why}");
+    }
+    found.is_none()
+}
+
+/// What made a callback, as the meta of its job says.
+pub(super) struct Origin {
+    pub traceparent: Option<String>,
+    pub tracestate: Option<String>,
+    /// Of the callback of a batch.
+    pub batch_id: Option<i64>,
+}
+
+/// The job that delivers `callback` with `headers` and `body`. It gets a key of its own, `cb_` and
+/// a new ULID.
+pub(super) fn callback_job(
+    callback: &JobCallback,
+    mut headers: HashMap<String, String>,
+    body: Bytes,
+    origin: Origin,
+) -> JobCreate {
+    // the headers of the callback win over the ones taken from the response
+    headers.extend(
+        callback
+            .headers
+            .iter()
+            .flatten()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone())),
+    );
+    let meta = JobMeta {
+        sink: JobSink::Http(HttpMeta {
+            method: callback.method(),
+            url: callback.url.clone(),
+        }),
+        retry: callback.retry.or(Some(DEFAULT_RETRY)),
+        timeout: Some(
+            callback
+                .timeout
+                .map_or(DEFAULT_TIMEOUT, std::num::NonZeroU32::get),
+        ),
+        flow_key: callback.flow_key.clone(),
+        priority: callback.priority,
+        traceparent: origin.traceparent,
+        tracestate: origin.tracestate,
+        callback: None,
+        callback_as: Some(callback.mode),
+        callback_batch_id: origin.batch_id,
+    };
+    JobCreate {
+        meta,
+        headers: Some(headers),
+        body,
+        key: Some(format!("cb_{}", new_ulid())),
+        // a callback runs as soon as it is made, and is not a schedule
+        at: None,
+    }
+}
+
 impl JobOutcome<'_> {
     /// Builds the callback of the outcome: `None` when it makes none (its type is not one the
     /// callback asks for, or a header of it cannot be sent). The callback job gets a key of its
@@ -120,57 +187,23 @@ impl JobOutcome<'_> {
     pub fn callback(&self, public_url: Option<&url::Url>) -> Option<JobCreate> {
         let callback = self.meta.callback.as_ref()?;
         let kind = self.result.callback_type();
-        if !callback.fires_on(kind) {
+        if !callback.fires_on(kind) || !is_sendable(callback, &format!("job {}", self.id)) {
             return None;
         }
-        // the input and `enqueue_v1` refuse these; a row written by hand may have them: no callback, logged
-        if let Some((name, why)) = callback
-            .headers
-            .iter()
-            .flatten()
-            .find_map(|(name, value)| refused(name, value).map(|why| (name, why)))
-        {
-            tracing::warn!(job_id = self.id, "no callback: its header `{name}` {why}");
-            return None;
-        }
-        let (mut headers, body) = match callback.mode {
+        let (headers, body) = match callback.mode {
             CallbackMode::Relay => self.relay(kind),
             CallbackMode::Webhook => self.webhook(kind, public_url)?,
         };
-        // the headers of the callback win over the ones taken from the response
-        headers.extend(
-            callback
-                .headers
-                .iter()
-                .flatten()
-                .map(|(name, value)| (name.to_ascii_lowercase(), value.clone())),
-        );
-        let meta = JobMeta {
-            sink: JobSink::Http(HttpMeta {
-                method: callback.method(),
-                url: callback.url.clone(),
-            }),
-            retry: callback.retry.or(Some(DEFAULT_RETRY)),
-            timeout: Some(
-                callback
-                    .timeout
-                    .map_or(DEFAULT_TIMEOUT, std::num::NonZeroU32::get),
-            ),
-            flow_key: callback.flow_key.clone(),
-            priority: callback.priority,
-            traceparent: self.trace.clone().or_else(|| self.meta.traceparent.clone()),
-            tracestate: self.meta.tracestate.clone(),
-            callback: None,
-            callback_as: Some(callback.mode),
-        };
-        Some(JobCreate {
-            meta,
-            headers: Some(headers),
+        Some(callback_job(
+            callback,
+            headers,
             body,
-            key: Some(format!("cb_{}", new_ulid())),
-            // a callback runs as soon as it is made, and is not a schedule
-            at: None,
-        })
+            Origin {
+                traceparent: self.trace.clone().or_else(|| self.meta.traceparent.clone()),
+                tracestate: self.meta.tracestate.clone(),
+                batch_id: None,
+            },
+        ))
     }
 
     /// `relay`: the response as it is, with the headers irisqo says about the job.
@@ -245,15 +278,20 @@ impl JobOutcome<'_> {
 }
 
 fn result_url(public_url: Option<&url::Url>, job_id: i64) -> String {
+    public_link(public_url, &format!("/api/v1/jobs/{job_id}/result"))
+}
+
+/// `path` of this server after `--public-url`, or the path alone.
+pub(super) fn public_link(public_url: Option<&url::Url>, path: &str) -> String {
     // a path behind a proxy stays: `https://example.com/irisqo`
     let base = public_url.map_or("", |url| url.as_str().trim_end_matches('/'));
-    format!("{base}/api/v1/jobs/{job_id}/result")
+    format!("{base}{path}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{features::results::JobResult, models::JobCallback};
+    use crate::features::results::JobResult;
     use bytes::Bytes;
     use hyper::{Method, StatusCode, Uri, Version};
 

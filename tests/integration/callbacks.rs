@@ -508,7 +508,9 @@ async fn callback_fields_are_checked(pool: PgPool) -> anyhow::Result<()> {
         r#"{"url":"noop://x","callback":{"url":"http://x.example/<a>"}}"#,
         r#"{"url":"noop://x","callback":{"url":"http://[x.example"}}"#,
         r#"{"url":"noop://x","callback":{"url":"http://a@b@x.example"}}"#,
+        r#"{"url":"noop://x","callback":{"url":"http://x.example:65536/"}}"#,
         r#"{"url":"http://x.example/<a>"}"#,
+        r#"{"url":"http://x.example:99999"}"#,
     ] {
         let res = sqlx::query_scalar::<_, i64>("SELECT enqueue_v1($1::jsonb)")
             .bind(job)

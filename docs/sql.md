@@ -14,7 +14,7 @@ scheduled -> waiting -> enqueued -> claimed -> processed    (only a job of a flo
 
 `at` is the time the row entered its state.
 
-A flow key is a name like `order-42` (`^[a-z0-9][a-z0-9._:-]{0,127}$`); a key, and so the id of a schedule, is 1-255 visible ASCII characters without a space: always a header value. They are checked where they come in (API, `enqueue_v1`), not by a regex CHECK on every write (about 12 us each). `enqueue_v1` still takes any key of 1-255 characters without control characters; a later version takes the rule of the API.
+A flow key is a name like `order-42` (`^[a-z0-9][a-z0-9._:-]{0,127}$`); a key, and so the id of a schedule, is 1-255 visible ASCII characters without a space: always a header value. They are checked where they come in (API, `enqueue_v1`), not by a regex CHECK on every write (about 12 us each). Up to 0.5 `enqueue_v1` took any key of 1-255 characters without control characters, so an old row may have one that is not a header value: it is delivered without `Irisqo-Job-Key`.
 
 ## Entities
 
@@ -151,6 +151,12 @@ and not updated: they go in a later release. Then:
 Then `meta` is `NOT NULL`; `require_schema` checks that `schedule_runs` exists. Last, `ix_jobs_schedule_runs` on `jobs` replaces `ix_jobs_schedule_id`. The upgrade is in
 [migrations.md](migrations.md#upgrading-to-the-schedule-declaration).
 
+### Batches
+
+Jobs queued together, with one callback when all of them have ended: the table `batches`, its columns and how a batch
+finishes are in [batches.md](batches.md#schema). No outcome of a job writes to it: the scheduler looks for the open
+batches that have no job without a row in `processed` (`features::batches::db::next_ended`, `finish`).
+
 ### Jobs: what to run (immutable)
 
 ```sql
@@ -165,12 +171,18 @@ CREATE TABLE jobs (
     -- the job this one answers
     parent_id   bigint NULL REFERENCES jobs ON DELETE SET NULL,
     -- the time of a schedule run by its rule
-    scheduled_at timestamptz NULL
+    scheduled_at timestamptz NULL,
+    -- the batch it was created in (0006); no foreign key: a batch goes after its jobs
+    batch_id    bigint NULL
 );
 CREATE UNIQUE INDEX ux_jobs_key  ON jobs (key) WHERE key IS NOT NULL;
 CREATE INDEX ix_jobs_parent_id   ON jobs (parent_id, id) WHERE parent_id IS NOT NULL;
 -- the runs of a schedule, newest first (0003, in place of ix_jobs_schedule_id on schedule_id)
 CREATE INDEX ix_jobs_schedule_runs ON jobs (schedule_id, id) WHERE schedule_id IS NOT NULL;
+-- the jobs of a batch (0007)
+CREATE INDEX ix_jobs_batch_id ON jobs (batch_id, id) WHERE batch_id IS NOT NULL;
+-- the callbacks, of jobs and of batches: the filter of the job list (0007)
+CREATE INDEX ix_jobs_callbacks ON jobs (id) WHERE meta ? 'callback_as';
 ```
 
 `scheduled_at` (`Irisqo-Scheduled-At`) is written with the run, the same value as `schedule_runs.next_at` then, and never
@@ -464,12 +476,17 @@ flow_key, priority, key (a repeated key returns the existing job id)
 traceparent, tracestate
 ```
 
+The body is `insert_job_v1(job jsonb, p_batch_id bigint)`, shared with `enqueue_batch_v1`, and the callback is checked
+by `prepare_callback_v1(p_callback jsonb, OUT o_callback jsonb, OUT o_error text)`, the retry policy of both by
+`validate_retry_v1(p_retry jsonb, p_field text)`: none of them is to be called by a service.
+
 Only the format is checked, not the target (no DNS, no private-address check). Notes on the function body:
 
 - the sink comes from `url`: `noop://…` is the `noop` sink, any other URL an `http` one;
-- `c_url`, an http(s) URL of the characters of RFC 3986 only
-  (`[user@]host[:port][path][?query][#fragment]`), is narrower than what the server reads: a URL
-  that passes is one the server can read;
+- of an http(s) URL `validate_url_v1(p_url text, p_field text)` checks the form only: the characters of RFC 3986,
+  `[user@]host[:port][path][?query][#fragment]`, a port up to 65535. A wrong address passes (`http://999.1.1.1`): such a
+  job fails when it runs, one with such a `callback.url` too, a batch finishes without its callback. The log says why;
+  the API and the UI show it with an empty `meta`;
 - a header of the job may not have a reserved name, as in the API: `host`, `content-length`,
   `transfer-encoding`, `connection`, `traceparent`, `tracestate`, an empty one or any `irisqo-*`
   (irisqo sets those on delivery, and the target may trust them), whatever the case;
@@ -483,7 +500,15 @@ Only the format is checked, not the target (no DNS, no private-address check). N
   is not a date (`02-30`) fails the cast and is refused as one out of range;
 - a time in the past runs the job now; `delay` is NULL when there is no delay;
 - the job meta has the same shape as the one written by the service;
-- when the key already exists the call is an idempotent repeat and returns the existing job id.
+- when the key already exists the call is an idempotent repeat and returns the existing job id. The job of the key may
+  be deleted between the insert that meets it and the look for it: then the insert is tried again (before `0006` the
+  function returned `NULL` and queued nothing).
+
+### enqueue_batch_v1
+
+`enqueue_batch_v1(batch jsonb) RETURNS bigint`: creates a batch with its jobs inside the caller's transaction and returns
+its id ([batches.md](batches.md#enqueue_batch_v1)). The jobs go through `insert_job_v1` in their order; there a key
+that another job has is an error. The exception block is one for all the jobs, so a batch costs one subtransaction.
 
 ### The claim (`db::jobqueue::CLAIM_SQL`)
 

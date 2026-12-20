@@ -2,12 +2,14 @@
 //! (`scheduled`, `waiting`, `enqueued`, `claimed`, `processed`), refined by its retry.
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Postgres};
 
 use crate::models::{Error, JobMeta};
 
 /// The state of a job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum JobStatus {
     Scheduled,
     Retrying,
@@ -150,7 +152,7 @@ pub enum SourceFilter {
     Any,
     /// A run of a schedule.
     Schedule,
-    /// The callback of another job.
+    /// The callback of another job or of a batch.
     Callbacks,
     /// Neither a run of a schedule nor a callback.
     Direct,
@@ -170,6 +172,16 @@ impl SourceFilter {
             SourceFilter::Schedule => "schedule",
             SourceFilter::Callbacks => "callbacks",
             SourceFilter::Direct => "direct",
+        }
+    }
+
+    /// In the text of the query, not a parameter: any plan of it reads the index of the callbacks.
+    const fn condition(self) -> &'static str {
+        match self {
+            SourceFilter::Any => "",
+            SourceFilter::Schedule => "AND j.schedule_id IS NOT NULL",
+            SourceFilter::Callbacks => "AND j.meta ? 'callback_as'",
+            SourceFilter::Direct => "AND j.schedule_id IS NULL AND NOT j.meta ? 'callback_as'",
         }
     }
 
@@ -202,11 +214,13 @@ pub struct JobQuery {
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct JobView {
     pub id: i64,
-    #[sqlx(json)]
+    #[sqlx(try_from = "sqlx::types::Json<serde_json::Value>")]
     pub meta: JobMeta,
     pub schedule_id: Option<String>,
     /// The job this one derives from; only callbacks have one today.
     pub parent_id: Option<i64>,
+    /// The batch the job was created in.
+    pub batch_id: Option<i64>,
     pub key: Option<String>,
     pub created_at: DateTime<Utc>,
     #[sqlx(try_from = "String")]
@@ -226,7 +240,7 @@ pub struct JobView {
 }
 
 const VIEW: &str = "
-    SELECT j.id, j.meta, j.schedule_id, j.parent_id, j.key, j.created_at,
+    SELECT j.id, j.meta, j.schedule_id, j.parent_id, j.batch_id, j.key, j.created_at,
         CASE
             WHEN s.id IS NOT NULL THEN CASE WHEN s.attempt > 0 THEN 'retrying' ELSE 'scheduled' END
             WHEN w.id IS NOT NULL THEN 'waiting'
@@ -325,22 +339,20 @@ pub async fn list(pool: &Pool<Postgres>, query: &JobQuery) -> Result<JobList, Er
         ),
         None => VIEW.to_owned(),
     };
+    let source = query.source.condition();
     let sql = format!(
         "WITH v AS ({view}
-            WHERE ($1::bigint IS NULL OR j.id < $1)
+            WHERE j.id < $1
               AND ($2::text IS NULL OR j.id::text = $2 OR j.key = $2 OR ($3::text IS NOT NULL AND j.meta->>'url' ILIKE $3))
-              AND ($7::bigint IS NULL OR j.id >= $7)
-              AND ($4 = 'any'
-                   OR ($4 = 'schedule' AND j.schedule_id IS NOT NULL)
-                   OR ($4 = 'callbacks' AND j.parent_id IS NOT NULL)
-                   OR ($4 = 'direct' AND j.schedule_id IS NULL AND j.parent_id IS NULL))
+              AND j.id >= $6
+              {source}
         )
         SELECT * FROM v
-        WHERE $5 = 'all'
-           OR ($5 = 'active' AND status IN ('scheduled', 'retrying', 'waiting', 'enqueued', 'processing'))
-           OR status = $5
+        WHERE $4 = 'all'
+           OR ($4 = 'active' AND status IN ('scheduled', 'retrying', 'waiting', 'enqueued', 'processing'))
+           OR status = $4
         ORDER BY id DESC
-        LIMIT $6"
+        LIMIT $5"
     );
     let search = query
         .search
@@ -351,13 +363,13 @@ pub async fn list(pool: &Pool<Postgres>, query: &JobQuery) -> Result<JobList, Er
     let pattern = search.filter(|s| !is_number(s)).map(super::like_pattern);
     let page = |window_from: Option<i64>| {
         sqlx::query_as::<_, JobView>(sqlx::AssertSqlSafe(sql.clone()))
-            .bind(query.before)
+            // a bound always, not `$1 IS NULL OR`: a generic plan would read the index to the page
+            .bind(query.before.unwrap_or(i64::MAX))
             .bind(search)
             .bind(pattern.clone())
-            .bind(query.source.as_str())
             .bind(query.status.as_str())
             .bind(query.limit)
-            .bind(window_from)
+            .bind(window_from.unwrap_or(0))
     };
     // a page without a search by URL, or of the pending jobs only, reads what it shows: one
     // statement, as the poll repeats it
@@ -431,6 +443,28 @@ pub async fn callbacks(pool: &Pool<Postgres>, parent_id: i64) -> Result<Vec<JobV
     let sql = format!("{VIEW} WHERE j.parent_id = $1 ORDER BY j.id LIMIT 100");
     let rows = sqlx::query_as::<_, JobView>(sqlx::AssertSqlSafe(sql))
         .bind(parent_id)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
+}
+
+/// The jobs of a batch, oldest first: up to `limit` after the job `after`, of one `status` or any.
+pub async fn batch_jobs(
+    pool: &Pool<Postgres>,
+    batch_id: i64,
+    status: Option<JobStatus>,
+    after: Option<i64>,
+    limit: i64,
+) -> Result<Vec<JobView>, Error> {
+    let sql = format!(
+        "WITH v AS ({VIEW} WHERE j.batch_id = $1 AND j.id > coalesce($2::bigint, 0))
+        SELECT * FROM v WHERE $3::text IS NULL OR status = $3 ORDER BY id LIMIT $4"
+    );
+    let rows = sqlx::query_as::<_, JobView>(sqlx::AssertSqlSafe(sql))
+        .bind(batch_id)
+        .bind(after)
+        .bind(status.map(JobStatus::as_str))
+        .bind(limit)
         .fetch_all(pool)
         .await?;
     Ok(rows)

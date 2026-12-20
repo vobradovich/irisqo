@@ -13,7 +13,9 @@ paths:
     post:
       tags:
       - webhooks
-      summary: 'A webhook of irisqo: `irisqo.job.completed`, `irisqo.job.failed` or `irisqo.job.cancelled`.'
+      summary: |-
+        A webhook of irisqo: `irisqo.job.completed`, `irisqo.job.failed` or `irisqo.job.cancelled`.
+        The one of a batch, `irisqo.batch.finished`, has the body `BatchWebhook`: tell them by `type`.
       operationId: receive_irisqo_webhook
       parameters:
       - name: webhook-id
@@ -47,6 +49,47 @@ paths:
           description: Received; any 2xx is a delivery. 408, 425, 429, 5xx and no response are retried; any other status fails the callback at once
 components:
   schemas:
+    BatchEventType:
+      type: string
+      description: The type of the event of a batch.
+      enum:
+      - irisqo.batch.finished
+    BatchWebhook:
+      type: object
+      description: |-
+        The body of the callback of a batch, in both modes; in the `webhook` one as Standard Webhooks
+        has it.
+      required:
+      - type
+      - timestamp
+      - data
+      properties:
+        data:
+          $ref: '#/components/schemas/BatchWebhookData'
+        timestamp:
+          type: string
+          format: date-time
+          description: When the batch finished.
+        type:
+          $ref: '#/components/schemas/BatchEventType'
+    BatchWebhookData:
+      type: object
+      required:
+      - batch
+      - unsuccessful
+      - url
+      properties:
+        batch:
+          $ref: '#/components/schemas/WebhookBatch'
+        unsuccessful:
+          type: array
+          items:
+            $ref: '#/components/schemas/UnsuccessfulJob'
+          description: Every failed and cancelled job of the batch, by id.
+        url:
+          type: string
+          description: '`GET /api/v1/batches/{id}` after `--public-url`, or the path alone.'
+          example: https://irisqo.example/api/v1/batches/7
     CallbackType:
       type: string
       description: 'The type of an event that can make a callback: how a job ended.'
@@ -100,6 +143,63 @@ components:
           type: string
           description: Trace and span of the attempt that produced the result.
           nullable: true
+    UnsuccessfulJob:
+      type: object
+      description: A job of a batch that did not complete.
+      required:
+      - id
+      - status
+      properties:
+        id:
+          type: integer
+          format: int64
+        key:
+          type: string
+          nullable: true
+        status:
+          type: string
+          description: '`failed` or `cancelled`.'
+          example: failed
+    WebhookBatch:
+      type: object
+      required:
+      - id
+      - created_at
+      - total
+      - completed
+      - failed
+      - cancelled
+      - deleted
+      - succeeded
+      properties:
+        cancelled:
+          type: integer
+          format: int32
+        completed:
+          type: integer
+          format: int32
+        created_at:
+          type: string
+          format: date-time
+        deleted:
+          type: integer
+          format: int32
+          description: Deleted by hand before the batch finished.
+        failed:
+          type: integer
+          format: int32
+        id:
+          type: integer
+          format: int64
+        key:
+          type: string
+          nullable: true
+        succeeded:
+          type: boolean
+          description: Every job completed.
+        total:
+          type: integer
+          format: int32
     WebhookData:
       type: object
       required:

@@ -33,7 +33,10 @@ kubectl port-forward service/irisqo 8102  # http://localhost:8102/ui, the API to
 ```
 
 [`values.yaml`](../charts/irisqo/values.yaml) describes the values. Any other [option](../README.md#running) goes to
-`env` by its variable. The Service is internal; an Ingress is yours to add, with `/metrics` kept off it.
+`env` by its variable. The Service is internal; an Ingress is yours to add, with `/metrics` kept off it. A proxy has
+its own limit on the size of a request: let it take `--max-batch-body-size` (4 MiB by
+default), the size of a [batch](batches.md#request) (nginx takes 1 MiB by default, `client_max_body_size`; ingress-nginx:
+`nginx.ingress.kubernetes.io/proxy-body-size`). Else its own `413` comes before irisqo sees the request.
 
 **Connections.** `replicaCount` × `dbConnections`, plus the pools of everything else, stays below `max_connections`.
 A rolling update needs more: the stopping pods keep their pools while the new ones start, up to twice the replicas with
@@ -153,13 +156,13 @@ Over OTLP or at `/metrics`, where `irisqo.jobs.created` is `irisqo_jobs_created_
 | `irisqo.queue.wait` | gauge, s | `flow.paused` (`true`, `false`): how long the oldest `waiting` job has waited for a place in its flow, since it last entered `waiting` |
 | `irisqo.locks.expired` | counter | jobs released by the lock reaper |
 | `irisqo.instances.expired` | counter | instances declared dead |
-| `irisqo.retention.deleted` | counter | `retention.kind` (`completed`, `cancelled`, `failed`, `schedules`, `instances`) |
+| `irisqo.retention.deleted` | counter | `retention.kind` (`completed`, `cancelled`, `failed`, `schedules`, `batches`, `instances`) |
 
 `operation.name`, by role; each instance counts its own calls, so add them up with `sum`:
 
 - `worker`: `claim` (the empty polls too), `write_results`, `write_scheduled_result` (of a schedule run, with its next run), `write_retries`;
-- `scheduler`: `enqueue_scheduled`, `promote_sweep`, `expire_locks`, `expire_instances`, `count_queue`, `close_stats`;
-- `retention`: `purge_jobs`, `purge_schedules`, `purge_instances`;
+- `scheduler`: `enqueue_scheduled`, `promote_sweep`, `finish_batches`, `expire_locks`, `expire_instances`, `count_queue`, `close_stats`;
+- `retention`: `purge_jobs`, `purge_schedules`, `purge_batches`, `purge_instances`;
 - `worker`, `api` or `ui`: `promote`;
 - every instance: `heartbeat`, `renew_leases`, `ready` (the half of the probe that asks the pool `services`),
   `release` (its jobs, at shutdown: over OTLP only, `/metrics` is closed by then).

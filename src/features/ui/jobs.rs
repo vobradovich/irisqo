@@ -349,7 +349,7 @@ pub async fn job_history(State(state): State<Arc<AppState>>, Path(id): Path<i64>
 async fn load_job(state: &AppState, id: i64) -> Result<Option<JobDetailView>, Error> {
     let (view, job, result, history, callbacks) = tokio::try_join!(
         db::jobview::get(&state.pool, id),
-        db::jobqueue::get_by_id(&state.pool, id),
+        db::jobqueue::get_by_id_safe(&state.pool, id),
         results::get_by_id(&state.pool, id),
         history::get_by_id(&state.pool, id, 500, 0),
         db::jobview::callbacks(&state.pool, id),

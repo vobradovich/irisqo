@@ -977,7 +977,17 @@ async fn enqueue_v1_priority_is_an_int_and_goes_with_a_flow(pool: PgPool) -> any
 
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn enqueue_v1_checks_the_form_of_key_and_flow(pool: PgPool) -> anyhow::Result<()> {
-    for (field, bad) in [("key", "two\nlines"), ("flow_key", "no spaces")] {
+    use serde_json::json;
+    let long = "k".repeat(256);
+    for (field, bad) in [
+        ("key", json!("two\nlines")),
+        ("key", json!("order 42")),
+        ("key", json!("заказ-42")),
+        ("key", json!(long)),
+        ("key", json!("")),
+        ("key", json!(42)),
+        ("flow_key", json!("no spaces")),
+    ] {
         let job = serde_json::json!({ "url": "http://localhost/x", field: bad }).to_string();
         let err = sqlx::query_scalar::<_, i64>("SELECT enqueue_v1($1::jsonb)")
             .bind(job)
@@ -990,10 +1000,17 @@ async fn enqueue_v1_checks_the_form_of_key_and_flow(pool: PgPool) -> anyhow::Res
         );
     }
     sqlx::query_scalar::<_, i64>(
-        "SELECT enqueue_v1('{\"url\": \"http://localhost/x\", \"key\": \"Order 1/abc=\", \"flow_key\": \"q:1\"}')",
+        "SELECT enqueue_v1('{\"url\": \"http://localhost/x\", \"key\": \"Order-1/abc=~!\", \"flow_key\": \"q:1\"}')",
     )
     .fetch_one(&pool)
     .await?;
+    // null is no key
+    for _ in 0..2 {
+        sqlx::query("SELECT enqueue_v1('{\"url\": \"noop://x\", \"key\": null}')")
+            .execute(&pool)
+            .await?;
+    }
+    assert_eq!(common::count(&pool, "SELECT count(*) FROM jobs").await, 3);
     Ok(())
 }
 
@@ -1260,7 +1277,7 @@ async fn the_app_creates_and_uses_its_own_schema(pool: PgPool) -> anyhow::Result
 }
 
 /// The grants of docs/outbox.md, run as written: a service role calls `enqueue_v1` for every kind
-/// of job it can queue.
+/// of job it can queue, and `enqueue_batch_v1`.
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn the_outbox_grants_let_a_service_role_enqueue_every_kind_of_job(
     pool: PgPool,
@@ -1308,6 +1325,14 @@ async fn the_outbox_grants_let_a_service_role_enqueue_every_kind_of_job(
             .execute(&mut *tx)
             .await
             .map_err(|err| anyhow::anyhow!("{job}: {err}"))?;
+    }
+    let batch = r#"{"key": "b", "jobs": [{"url": "http://localhost/x"}], "callback": {"url": "http://localhost/cb"}}"#;
+    for _ in 0..2 {
+        sqlx::query("SELECT enqueue_batch_v1($1::jsonb)")
+            .bind(batch)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| anyhow::anyhow!("{batch}: {err}"))?;
     }
     tx.commit().await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(

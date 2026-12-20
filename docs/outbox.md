@@ -37,7 +37,7 @@ Several services in one database: a schema each (`--db-schema`), each with its o
     with `--signing-key` ([Signature](callbacks.md#signature)), so a replayed request is caught too. It is a
     number of one database: a target of several deployments keeps their ids apart;
   - a repeat of the work (the service queued it again, the first job is gone or was made in another
-    database): by `Irisqo-Job-Key`, the `key` the service queued the job with (an ASCII one). It is the
+    database): by `Irisqo-Job-Key`, the `key` the service queued the job with. It is the
     service's own and finds its own record. It is not signed: a check of the service's own mistakes, not
     of a forged request.
 - **A dead letter, not a loss.** A job out of retries ends as `failed` and stays for `--retention-failed`
@@ -46,6 +46,9 @@ Several services in one database: a schema each (`--db-schema`), each with its o
 - **One job per `key`.** `enqueue_v1` with a `key` that exists returns the existing job, so a service step
   that is repeated queues its request once. The key is held while the job is kept: after `--retention`
   (7 days) the same key queues a new job.
+
+- **A fan-out in one transaction.** `enqueue_batch_v1` queues up to 1000 jobs and reports once when all of them have
+  ended ([Batches](batches.md#enqueue_batch_v1)).
 
 What it does not give:
 
@@ -131,6 +134,7 @@ GRANT USAGE ON SCHEMA irisqo TO shop;
 GRANT SELECT, INSERT ON irisqo.jobs TO shop;
 GRANT INSERT ON irisqo.enqueued, irisqo.waiting, irisqo.scheduled, irisqo.history TO shop;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA irisqo TO shop;  -- history_seq, the default of history.seq
+GRANT SELECT, INSERT ON irisqo.batches TO shop;  -- only for enqueue_batch_v1
 ```
 
 The migrations grant nothing ([Privileges](migrations.md#privileges)): check the grants after an upgrade.

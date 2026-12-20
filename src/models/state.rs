@@ -194,6 +194,7 @@ impl AppState {
         if !options.no_migrate {
             setup::migrate_schema(&pool, &options.db).await;
         }
+        warn_on_schema(&pool).await;
         warn_on_clock_skew(&pool).await;
         // the migrations above run on `pool`: only the services' statements are timed out
         let service_pool =
@@ -287,6 +288,18 @@ impl AppState {
         if self.options.worker.wake {
             self.wake.notify_one();
         }
+    }
+}
+
+/// Only `/ready` refuses a schema that is not migrated, and nobody may ask it: says it once at the
+/// start too. The instance still starts: the migrations may come later (`--no-migrate`).
+async fn warn_on_schema(pool: &Pool<Postgres>) {
+    let checked = match pool.acquire().await {
+        Ok(mut conn) => setup::require_schema(&mut conn).await,
+        Err(err) => Err(err),
+    };
+    if let Err(err) = checked {
+        tracing::warn!("the schema is not ready: {err}");
     }
 }
 

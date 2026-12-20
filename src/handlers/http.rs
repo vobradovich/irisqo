@@ -3,8 +3,8 @@ use crate::{
     db, features,
     handlers::job_request::JobRequest,
     models::{
-        AppState, Error, JobCallback, JobCreateRow, NewJob, ParamError, Stored, TargetPolicy,
-        WorkerOptions,
+        AppState, Error, JobCallback, JobCreate, JobCreateRow, NewJob, ParamError, Stored,
+        TargetPolicy, WorkerOptions,
         headers::{callback_headers, forwarded_headers},
     },
     otel::metrics::metrics,
@@ -167,12 +167,7 @@ pub async fn create_job(state: &AppState, job: NewJob) -> Result<(JobCreateRow, 
         }
         NewJob::Job(job) => {
             debug!(sink = ?job.meta.sink, "create job");
-            let created = match job.at {
-                Some(_) => Created::Delayed,
-                None => Created::Immediate {
-                    flow_key: job.meta.flow_key.as_ref().map(|k| k.as_str().to_owned()),
-                },
-            };
+            let created = Created::of(&job);
             let res = db::jobqueue::create(pool, job, instance_id).await;
             (created, res)
         }
@@ -195,6 +190,16 @@ pub enum Created {
 }
 
 impl Created {
+    /// What storing `job` queues.
+    pub fn of(job: &JobCreate) -> Self {
+        match job.at {
+            Some(_) => Created::Delayed,
+            None => Created::Immediate {
+                flow_key: job.meta.flow_key.as_ref().map(|k| k.as_str().to_owned()),
+            },
+        }
+    }
+
     pub fn notify(&self, state: &AppState) {
         let job_type = match self {
             Created::Immediate { .. } => "immediate",
@@ -233,7 +238,7 @@ pub(crate) fn parse_body<T: serde::de::DeserializeOwned>(
 pub(crate) const KEY_RULE: &str = "must be 1 to 255 visible ASCII characters, no space";
 
 /// An idempotency key: 1 to 255 visible ASCII characters, so a header value (`Irisqo-Job-Key`)
-/// always. `enqueue_v1` still takes any text without control characters (docs/sql.md).
+/// always. `enqueue_v1` checks the same.
 pub(crate) fn is_key(value: &str) -> bool {
     (1..=255).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
 }

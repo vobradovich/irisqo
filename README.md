@@ -116,6 +116,7 @@ Delivery is [at least once](#delivery-guarantees). Jobs can run out of order.
   Undeclared flow keys allow one job at a time.
 - [Send callbacks](docs/callbacks.md) as Standard Webhooks or relay the response to another service.
   Optionally sign deliveries and callbacks.
+- Queue jobs as a [batch](docs/batches.md) and get one callback when all of them have ended (beta).
 - Manage jobs, schedules and flows through the [API](#api) or [UI](#ui).
 - Restrict [targets](#targets) and require [authentication](#authentication).
 - Run [roles](#roles) separately, configure [migrations](#migrations) and keep failed jobs longer.
@@ -124,7 +125,7 @@ Delivery is [at least once](#delivery-guarantees). Jobs can run out of order.
 
 #### Planned
 
-- [ ] Batches (`POST /api/v1/jobs/batch`: an array in one transaction)
+- [ ] Kafka sink: deliver a job to a Kafka topic
 - [ ] Bulk actions (cancel, retry, delete by a filter)
 - [ ] .NET SDK
 
@@ -134,6 +135,7 @@ Delivery is [at least once](#delivery-guarantees). Jobs can run out of order.
 - [SQL](docs/sql.md): the schema, transactional enqueue (`enqueue_v1`) and the Postgres settings
 - [Outbox](docs/outbox.md): ordering, permissions and deployment
 - [Callbacks](docs/callbacks.md): `webhook` and `relay`, signatures, delivery
+- [Batches](docs/batches.md): many jobs, one callback (beta)
 - [Flow control v1](docs/flow-control-v1.md): flows, concurrency and rate (beta)
 - [Deploy and runbook](docs/deploy.md): Kubernetes (the chart, a sidecar), upgrades, alerts, what to do when something is wrong
 - [Migrations](docs/migrations.md): runs, privileges, poolers
@@ -225,6 +227,9 @@ All paths below start with `/api/v1`. See [JSON v1](docs/json-v1.md) for fields 
 | `POST /jobs/{id}/cancel` | Cancel a pending job, otherwise return 409 |
 | `POST /jobs/{id}/retry` | Run a processed job again, otherwise return 409 |
 | `DELETE /jobs/{id}` | Delete a job |
+| `POST /batches` | Queue up to 1000 jobs, all or none, with one callback when all have ended |
+| `GET /batches`, `GET /batches/{id}`, `GET /batches/{id}/jobs` | List batches, read one or its jobs |
+| `POST /batches/{id}/cancel` | Cancel the waiting jobs of a batch |
 | `GET /schedules`, `GET /schedules/{id}` | List schedules or read one |
 | `PUT /schedules/{id}` | Create or update a schedule |
 | `POST /schedules/{id}/pause` | Pause and cancel the pending run |
@@ -377,7 +382,8 @@ variable, for example `IRISQO_MAX_TIMEOUT` or `IRISQO_ENV`. Command-line values 
 | `--no-migrate` | off | Skip schema creation and migrations. Run `irisqo migrations run` first |
 | `--no-create-schema` | off | Use an existing schema when the database role lacks [CREATE privileges](docs/migrations.md#privileges) |
 | `--roles` | all | Comma-separated [roles](#roles) |
-| `--max-body-size` | 65536 | Submission size in bytes, including metadata, headers and payload for JSON jobs |
+| `--max-body-size` | 65536 | Submission size in bytes, including metadata, headers and payload for JSON jobs. In a batch, the payload of each job |
+| `--max-batch-body-size` | 4194304 | Size of a whole [batch](docs/batches.md) request in bytes. The default grows to `--max-body-size` when that is more |
 | `--max-response-size` | 65536 | Response body size in bytes as sent, before decompression |
 
 **Pool sizing.** Reserve 2 background connections per instance. Add 2 for workers, 2 for the
@@ -400,8 +406,8 @@ By default one instance runs all roles. Use `--roles` or `IRISQO_ROLES` to scale
 | `api` | `/to/*` and `/api/v1/*`: queues the jobs and manages them (`/echo` and `/error` in development) |
 | `ui` | the pages under `/ui`; they read the database themselves, so `ui` needs no `api` |
 | `worker` | runs the jobs: calls the targets, writes the results, retries, sends the callbacks |
-| `scheduler` | moves due delayed jobs to the queue, promotes waiting jobs of flows with a free place, releases stuck locks and the jobs of dead instances, records the queue metrics (`irisqo.queue.*`), closes the buckets of the statistics |
-| `retention` | deletes the jobs older than `--retention` (`--retention-failed` for the failed ones), for up to 30 s a minute; with every period `0` it does not run |
+| `scheduler` | moves due delayed jobs to the queue, promotes waiting jobs of flows with a free place, releases stuck locks and the jobs of dead instances, records the queue metrics (`irisqo.queue.*`), closes the buckets of the statistics, finishes the batches whose jobs have all ended |
+| `retention` | deletes the jobs older than `--retention` (`--retention-failed` for the failed ones), for up to 40 s a minute; with every period `0` it does not run |
 
 Every process, whatever its roles, serves `/live`, `/ready` and optionally [`/metrics`](#metrics) on `--port` and registers
 itself (the Instances page shows the roles it really runs). `/ready` is 503 while the database is

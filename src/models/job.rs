@@ -29,6 +29,10 @@ pub struct JobRow {
     // not in what the claim returns: the runner does not need it
     #[sqlx(default)]
     pub parent_id: Option<i64>,
+    /// The batch the job was created in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub batch_id: Option<i64>,
     /// The time of a schedule run by its rule, sent as `Irisqo-Scheduled-At`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled_at: Option<DateTime<Utc>>,
@@ -142,6 +146,17 @@ pub struct JobMeta {
     /// mode it is sent in, which says how its delivery is finished and signed.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub callback_as: Option<CallbackMode>,
+    /// Set on the callback job of a batch only: the batch that made it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub callback_batch_id: Option<i64>,
+}
+
+/// To show: one that cannot be read (SQL takes some URLs that the server does not) is empty, it does
+/// not fail the page it is on. The claim reads it strictly, fails the job and logs why.
+impl From<sqlx::types::Json<serde_json::Value>> for JobMeta {
+    fn from(stored: sqlx::types::Json<serde_json::Value>) -> Self {
+        serde_json::from_value(stored.0).unwrap_or_default()
+    }
 }
 
 impl JobMeta {
@@ -235,17 +250,7 @@ fn serialize_meta_shown<S: serde::Serializer>(
         return meta.serialize(serializer);
     }
     let mut shown = meta.clone();
-    if let Some(callback) = shown.callback.as_mut() {
-        callback.headers = callback.headers.take().map(|headers| {
-            headers
-                .into_iter()
-                .map(|(name, value)| {
-                    let value = super::headers::shown_value(&name, &value).to_owned();
-                    (name, value)
-                })
-                .collect()
-        });
-    }
+    shown.callback = shown.callback.map(JobCallback::shown);
     shown.serialize(serializer)
 }
 
@@ -476,6 +481,7 @@ mod tests {
             schedule_id: None,
             key: None,
             parent_id: None,
+            batch_id: None,
             scheduled_at: None,
         };
         // act
@@ -509,6 +515,7 @@ mod tests {
             schedule_id: None,
             key: None,
             parent_id: None,
+            batch_id: None,
             scheduled_at: None,
         };
         // act

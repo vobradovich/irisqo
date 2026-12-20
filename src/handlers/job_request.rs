@@ -310,6 +310,7 @@ impl JobRequest {
             tracestate: None,
             callback,
             callback_as: None,
+            callback_batch_id: None,
         };
         // a schedule keeps `at` and `delay` as they came: it is compared with them
         if let Some(schedule) = schedule {
@@ -376,7 +377,7 @@ impl JobRequest {
 
 /// What the types of a [`JobCallback`] do not say, however it was made: the target, the method,
 /// the headers. Errors go to `errors` (`callback.<field>`); the callback is normalized.
-fn check_callback(
+pub(crate) fn check_callback(
     mut callback: JobCallback,
     targets: &TargetPolicy,
     errors: &mut Errors,
@@ -414,10 +415,10 @@ fn check_callback(
 
 /// The errors of a request: every invalid field is reported, not only the first.
 #[derive(Default)]
-struct Errors(Vec<ParamError>);
+pub(crate) struct Errors(pub(crate) Vec<ParamError>);
 
 impl Errors {
-    fn add(&mut self, parameter: &'static str, detail: impl Into<String>) {
+    pub(crate) fn add(&mut self, parameter: &'static str, detail: impl Into<String>) {
         self.0.push(ParamError::new(parameter, detail));
     }
 

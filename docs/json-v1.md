@@ -4,6 +4,8 @@ The one description of a job: the body of `POST /api/v1/jobs` and `PUT /api/v1/s
 the argument of `enqueue_v1(job jsonb)`, and the `meta` of a job that `GET /api/v1/jobs/{id}`
 returns. `/to/` and the "New job" form take the same fields as flat parameters.
 
+Several jobs at once, with one callback when all of them have ended: [Batches](batches.md).
+
 ## Request
 
 ```jsonc
@@ -40,7 +42,7 @@ An optional field set to `null` is the same as one left out, in `retry` and `cal
 | `headers` | object of strings | — | Headers for the target. Names that differ only by case are refused. |
 | `body` | any JSON | — | A string is sent as it is, any other value as JSON text (`content-type` defaults to JSON). |
 | `body_base64` | string | — | Base64 of a binary body. Not together with `body`. |
-| `key` | string | — | 1 to 255 visible ASCII characters, no space. A repeated key returns the existing job while it is kept (`--retention`, `--retention-failed` for a failed one). Sent to the target as `Irisqo-Job-Key` (a key queued with `enqueue_v1` only when it is ASCII). With `cron` or `interval`, the schedule id. |
+| `key` | string | — | 1 to 255 visible ASCII characters, no space. A repeated key returns the existing job while it is kept (`--retention`, `--retention-failed` for a failed one). Sent to the target as `Irisqo-Job-Key`. With `cron` or `interval`, the schedule id. |
 | `at` | string or number | now | RFC 3339 time or unix seconds, to the second: a fraction is dropped. Not together with `delay`. A time in the past runs now. |
 | `delay` | number | — | Seconds from now, up to 999999999. Not together with `at`. |
 | `retry` | object or string | no retries | See [Retry](#retry). |
@@ -203,13 +205,14 @@ Errors are named by field, for `/to/` too: `delay`, `retry`, `callback.url`, `ca
   },
   "traceparent": "00-4bf92f35…-01",
   "tracestate": "…",
-  "callback_as": "webhook"        // set on a callback job only, by the callback that made it
+  "callback_as": "webhook",       // set on a callback job only, by the callback that made it
+  "callback_batch_id": 7          // set on the callback job of a batch only: that batch
 }
 ```
 
 - `retry` is always stored as the object; absent means no retries (for a callback: its default).
 - Absent optional fields are left out.
-- `body`, `headers`, `key`, `schedule_id`, `parent_id` and `scheduled_at` (the time of a schedule run by its rule) of a job are not in `meta`.
+- `body`, `headers`, `key`, `schedule_id`, `parent_id`, `batch_id` (the [batch](batches.md) of the job) and `scheduled_at` (the time of a schedule run by its rule) of a job are not in `meta`.
 
 ## `/to/`
 

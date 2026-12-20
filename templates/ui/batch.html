@@ -1,0 +1,77 @@
+{% extends "ui/layout.html" %}
+{% import "ui/partials/copy.html" as c %}
+{% import "ui/partials/history_toggle.html" as h %}
+{% import "ui/partials/links.html" as l %}
+{% block title %}Batch {{ b.batch.id }}{% endblock %}
+{% block content %}
+{% let row = b.batch.row -%}
+<div id="batch" class="job-page" hx-target:inherited="this" hx-select:inherited="#batch" hx-swap:inherited="outerHTML"{% if b.live %} hx-get="{{ b.page_href }}" hx-trigger="every 2s" hx-sync="drop" hx-swap="outerMorph"{% endif %}>
+  <nav aria-label="Breadcrumb" class="crumbs"><a href="/ui/batches">Batches</a> / <span class="mono">{{ b.batch.id }}</span></nav>
+
+  <div class="page-head">
+    <h1>Batch <span class="mono">{{ b.batch.id }}</span></h1>
+    <span class="status {{ b.batch.status }}"><span>{% if b.batch.is_open %}Open{% else %}Finished{% endif %}</span></span>
+    <span class="muted">{{ b.batch.progress }}</span>
+    {% if b.batch.is_open %}
+    <div class="actions push">
+      <form method="post" action="/ui/batches/{{ b.batch.id }}/cancel" hx-post="/ui/batches/{{ b.batch.id }}/cancel" hx-confirm="Cancel the waiting jobs of batch {{ b.batch.id }}? The running ones go on.">
+        <button type="submit" class="secondary">Cancel</button>
+      </form>
+    </div>
+    {% endif %}
+  </div>
+
+  <dl class="facts">
+    <div><dt>Created</dt><dd title="{{ b.batch.created_title }}">{{ b.batch.created }}</dd></div>
+    <div><dt>Finished</dt>{% if let Some((at, title)) = b.batch.finished %}<dd title="{{ title }}">{{ at }}</dd>{% else %}<dd>-</dd>{% endif %}</div>
+    <div class="wide"><dt>Key</dt><dd class="copyable">{% if let Some(k) = row.key %}<span class="trunc mono" title="{{ k }}">{{ k }}</span>{{ c::copy(k, "key") }}{% else %}-{% endif %}</dd></div>
+  </dl>
+
+  <section class="stats" aria-label="Jobs of the batch">
+    <article class="stat"><span class="stat-label">Completed</span><strong>{{ row.completed }}</strong><small>of {{ row.total }}</small></article>
+    <article class="stat"><span class="stat-label">Failed</span><strong>{{ row.failed }}</strong></article>
+    <article class="stat"><span class="stat-label">Cancelled</span><strong>{{ row.cancelled }}</strong></article>
+    <article class="stat"><span class="stat-label">Deleted</span><strong>{{ row.deleted }}</strong></article>
+    <article class="stat"><span class="stat-label">Remaining</span><strong>{{ row.remaining }}</strong></article>
+  </section>
+
+  {% if let Some(callback) = b.callback %}
+  <article class="card">
+    <h2>Callback</h2>
+    {% include "ui/partials/callback_card.html" %}
+    <h3>Delivered by</h3>
+    {% for c in callback.jobs %}<p><a href="/ui/jobs/{{ c.id }}" class="mono">#{{ c.id }}</a> <span class="status {{ c.status }}"><span>{{ c.status.label() }}</span></span></p>
+    {% else %}<p class="muted">{% if row.callback_job_id.is_some() %}a deleted job{% else if b.batch.is_open %}none yet{% else %}none{% endif %}</p>{% endfor %}
+  </article>
+  {% endif %}
+
+  <article class="card">
+    <h2>Jobs</h2>
+    <div class="filters" {{ l::swap("batch", "none") }}>{{ l::segmented("Status", b.filters) }}</div>
+    {% if b.jobs.is_empty() %}
+    <p class="empty">No jobs here: none of this status, or deleted by the retention.</p>
+    {% else %}
+    <section class="jobs" aria-label="Jobs">
+      <div class="job-cols jobs-head" aria-hidden="true">
+        <span>Job</span><span>Status</span><span>Request</span><span>Attempt</span><span>When</span><span>Key</span><span></span>
+      </div>
+      <ol class="jobs-list">
+        {% for job in b.jobs %}
+        <li>
+          <div class="job-cols job-row">
+            {% include "ui/partials/job_row.html" %}
+            <span></span>
+          </div>
+          {{ h::toggle("job", job.id) }}
+        </li>
+        {% endfor %}
+      </ol>
+    </section>
+    {% endif %}
+    <nav class="pager" aria-label="Pages of jobs" {{ l::swap("batch", "none") }}>
+      {{ l::link(b.first_href, "First") }}
+      {{ l::link(b.next_href, "Next") }}
+    </nav>
+  </article>
+</div>
+{% endblock %}

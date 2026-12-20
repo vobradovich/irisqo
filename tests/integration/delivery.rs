@@ -84,13 +84,16 @@ async fn delivery_carries_an_ascii_job_key(pool: PgPool) -> anyhow::Result<()> {
     let ascii_id: i64 = common::header(&response, "irisqo-job-id")
         .and_then(|v| v.parse().ok())
         .expect("irisqo-job-id");
-    // the API takes only ASCII keys, `enqueue_v1` any: this one is not a header value
+    // a row of an older version, whose `enqueue_v1` took any text: this key is not a header value
     let other_id: i64 = sqlx::query_scalar("SELECT enqueue_v1($1::jsonb)")
         .bind(serde_json::json!({
             "url": format!("http://{addr}/echo?headers=1"),
-            "key": "заказ-42",
         }))
         .fetch_one(&pool)
+        .await?;
+    sqlx::query("UPDATE jobs SET key = 'заказ-42' WHERE id = $1")
+        .bind(other_id)
+        .execute(&pool)
         .await?;
 
     common::run_enqueued(&state).await;

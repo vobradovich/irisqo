@@ -9,6 +9,218 @@ info:
     name: MIT
   version: 0.5.2
 paths:
+  /api/v1/batches:
+    get:
+      tags:
+      - batches
+      summary: A page of the batches, newest first.
+      operationId: list_batches
+      parameters:
+      - name: state
+        in: query
+        description: '`open` or `finished`; both when absent.'
+        required: false
+        schema:
+          type: string
+          description: Which batches a list shows.
+          enum:
+          - open
+          - finished
+      - name: key
+        in: query
+        description: 'The whole key: at most one batch.'
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        description: 'The size of a page: 10 when absent, 100 at most.'
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 100
+          minimum: 1
+      - name: offset
+        in: query
+        description: Rows to skip, 0 when absent.
+        required: false
+        schema:
+          type: integer
+          format: int32
+      responses:
+        '200':
+          description: A page of batches
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PagingResult_Batch'
+    post:
+      tags:
+      - batches
+      summary: |-
+        Creates a batch: all its jobs are queued, or none. A repeated batch `key` returns the existing
+        batch while it is kept, whatever the jobs.
+      operationId: create_batch
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchRequest'
+        required: true
+      responses:
+        '200':
+          description: The existing batch of the key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchCreateRow'
+        '201':
+          description: The new batch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchCreateRow'
+        '400':
+          description: 'Invalid fields: `errors` name them, `jobs[3].url`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: 'Other jobs have keys of its jobs: `errors` name them, `jobs[3].key`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          description: Over 1000 jobs, or over the size of a request
+  /api/v1/batches/{id}:
+    get:
+      tags:
+      - batches
+      summary: 'A batch with its counters: of the moment it finished, or of now while it is open.'
+      operationId: get_batch
+      parameters:
+      - name: id
+        in: path
+        description: The id of the batch
+        required: true
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '200':
+          description: The batch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Batch'
+        '404':
+          description: No such batch
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/batches/{id}/cancel:
+    post:
+      tags:
+      - batches
+      summary: |-
+        Cancels the jobs of the batch that wait, each as `POST /jobs/{id}/cancel` does; a running one
+        goes on. The answer is the batch after it.
+      operationId: cancel_batch
+      parameters:
+      - name: id
+        in: path
+        description: The id of the batch
+        required: true
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '200':
+          description: The batch after the cancel
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Batch'
+        '404':
+          description: No such batch
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The batch is finished
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/batches/{id}/jobs:
+    get:
+      tags:
+      - batches
+      summary: |-
+        The jobs of a batch with their status, by id. A page with fewer jobs than `limit` is the last
+        one; otherwise the next page is the one `after` the last job of this one.
+      operationId: list_batch_jobs
+      parameters:
+      - name: id
+        in: path
+        description: The id of the batch
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: status
+        in: query
+        description: The jobs of one status; all when absent.
+        required: false
+        schema:
+          type: string
+          description: The state of a job.
+          enum:
+          - scheduled
+          - retrying
+          - waiting
+          - enqueued
+          - processing
+          - completed
+          - failed
+          - cancelled
+          - unknown
+      - name: after
+        in: query
+        description: 'The id of the last job of the previous page: the page starts after it.'
+        required: false
+        schema:
+          type: integer
+          format: int64
+      - name: limit
+        in: query
+        description: 'The size of a page: 100 when absent, 1000 at most.'
+        required: false
+        schema:
+          type: integer
+          format: int64
+          maximum: 1000
+          minimum: 1
+      responses:
+        '200':
+          description: The jobs of the batch
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/BatchJobRow'
+        '404':
+          description: No such batch
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/flows:
     get:
       tags:
@@ -667,6 +879,163 @@ paths:
                 $ref: '#/components/schemas/PagingResult_UndeclaredFlowRow'
 components:
   schemas:
+    Batch:
+      type: object
+      description: 'A batch with its counters: of the moment it finished, or of now while it is open.'
+      required:
+      - id
+      - created_at
+      - total
+      - completed
+      - failed
+      - cancelled
+      - deleted
+      - remaining
+      properties:
+        callback:
+          $ref: '#/components/schemas/JobCallback'
+        callback_job_id:
+          type: integer
+          format: int64
+          description: The job that delivers the callback, kept after that job is deleted.
+          nullable: true
+        cancelled:
+          type: integer
+          format: int32
+        completed:
+          type: integer
+          format: int32
+        created_at:
+          type: string
+          format: date-time
+        deleted:
+          type: integer
+          format: int32
+          description: Deleted by hand before the batch finished.
+        failed:
+          type: integer
+          format: int32
+        finished_at:
+          type: string
+          format: date-time
+          description: Absent while the batch is open.
+          nullable: true
+        id:
+          type: integer
+          format: int64
+        key:
+          type: string
+          nullable: true
+        remaining:
+          type: integer
+          format: int32
+          description: Not ended yet, the running ones too.
+        succeeded:
+          type: boolean
+          description: Every job completed; absent while the batch is open.
+          nullable: true
+        total:
+          type: integer
+          format: int32
+          description: The jobs it was created with.
+    BatchCreateRow:
+      type: object
+      description: The answer to a new batch.
+      required:
+      - id
+      - job_ids
+      properties:
+        id:
+          type: integer
+          format: int64
+        job_ids:
+          type: array
+          items:
+            type: integer
+            format: int64
+          description: The jobs in the order of the request; of an existing batch, the ones still kept.
+        key:
+          type: string
+          nullable: true
+    BatchEventType:
+      type: string
+      description: The type of the event of a batch.
+      enum:
+      - irisqo.batch.finished
+    BatchJobRow:
+      type: object
+      description: A job of a batch, as it is now.
+      required:
+      - id
+      - status
+      properties:
+        id:
+          type: integer
+          format: int64
+        key:
+          type: string
+          nullable: true
+        status:
+          $ref: '#/components/schemas/JobStatus'
+    BatchRequest:
+      type: object
+      description: Jobs queued together, with one callback when all of them have ended (docs/batches.md).
+      required:
+      - jobs
+      properties:
+        callback:
+          $ref: '#/components/schemas/JobCallback'
+        jobs:
+          type: array
+          items:
+            $ref: '#/components/schemas/JobRequest'
+          description: |-
+            The jobs, without a schedule (`cron`, `interval`, `tz`, `until`). A `key` that another job
+            has refuses the batch.
+          maxItems: 1000
+          minItems: 1
+        key:
+          type: string
+          description: |-
+            1 to 255 visible ASCII characters, no space. A repeated key returns the existing batch while
+            it is kept.
+          nullable: true
+    BatchWebhook:
+      type: object
+      description: |-
+        The body of the callback of a batch, in both modes; in the `webhook` one as Standard Webhooks
+        has it.
+      required:
+      - type
+      - timestamp
+      - data
+      properties:
+        data:
+          $ref: '#/components/schemas/BatchWebhookData'
+        timestamp:
+          type: string
+          format: date-time
+          description: When the batch finished.
+        type:
+          $ref: '#/components/schemas/BatchEventType'
+    BatchWebhookData:
+      type: object
+      required:
+      - batch
+      - unsuccessful
+      - url
+      properties:
+        batch:
+          $ref: '#/components/schemas/WebhookBatch'
+        unsuccessful:
+          type: array
+          items:
+            $ref: '#/components/schemas/UnsuccessfulJob'
+          description: Every failed and cancelled job of the batch, by id.
+        url:
+          type: string
+          description: '`GET /api/v1/batches/{id}` after `--public-url`, or the path alone.'
+          example: https://irisqo.example/api/v1/batches/7
     CallbackMode:
       type: string
       description: 'The format of a callback: what it sends and how.'
@@ -890,6 +1259,11 @@ components:
           $ref: '#/components/schemas/JobCallback'
         callback_as:
           $ref: '#/components/schemas/CallbackMode'
+        callback_batch_id:
+          type: integer
+          format: int64
+          description: 'Set on the callback job of a batch only: the batch that made it.'
+          nullable: true
         flow_key:
           $ref: '#/components/schemas/FlowKey'
         priority:
@@ -1101,6 +1475,11 @@ components:
       - id
       - meta
       properties:
+        batch_id:
+          type: integer
+          format: int64
+          description: The batch the job was created in.
+          nullable: true
         body:
           type: array
           items:
@@ -1135,6 +1514,36 @@ components:
           format: date-time
           description: The time of a schedule run by its rule, sent as `Irisqo-Scheduled-At`.
           nullable: true
+    JobStatus:
+      type: string
+      description: The state of a job.
+      enum:
+      - scheduled
+      - retrying
+      - waiting
+      - enqueued
+      - processing
+      - completed
+      - failed
+      - cancelled
+      - unknown
+    PagingResult_Batch:
+      type: object
+      required:
+      - limit
+      - offset
+      - data
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Batch'
+        limit:
+          type: integer
+          format: int32
+        offset:
+          type: integer
+          format: int32
     PagingResult_FlowRow:
       type: object
       required:
@@ -1234,7 +1643,7 @@ components:
           description: 'What is wrong, for a human: "must be a number of seconds".'
         parameter:
           type: string
-          description: The field, as JSON names it (`delay`, `callback.url`), however the job came.
+          description: The field, as JSON names it (`delay`, `callback.url`, `jobs[3].url`), however the job came.
     Problem:
       type: object
       description: |-
@@ -1252,7 +1661,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ParamError'
-          description: Every invalid parameter, with the `type` of invalid parameters (docs/problems.md).
+          description: |-
+            Every invalid parameter, with the `type` of invalid parameters (docs/problems.md), or every
+            key of a new batch that is taken (409).
           nullable: true
         status:
           type: integer
@@ -1322,6 +1733,63 @@ components:
           type: integer
           format: int64
           description: Enqueued, waiting for a free place; counted up to 101.
+    UnsuccessfulJob:
+      type: object
+      description: A job of a batch that did not complete.
+      required:
+      - id
+      - status
+      properties:
+        id:
+          type: integer
+          format: int64
+        key:
+          type: string
+          nullable: true
+        status:
+          type: string
+          description: '`failed` or `cancelled`.'
+          example: failed
+    WebhookBatch:
+      type: object
+      required:
+      - id
+      - created_at
+      - total
+      - completed
+      - failed
+      - cancelled
+      - deleted
+      - succeeded
+      properties:
+        cancelled:
+          type: integer
+          format: int32
+        completed:
+          type: integer
+          format: int32
+        created_at:
+          type: string
+          format: date-time
+        deleted:
+          type: integer
+          format: int32
+          description: Deleted by hand before the batch finished.
+        failed:
+          type: integer
+          format: int32
+        id:
+          type: integer
+          format: int64
+        key:
+          type: string
+          nullable: true
+        succeeded:
+          type: boolean
+          description: Every job completed.
+        total:
+          type: integer
+          format: int32
     WebhookData:
       type: object
       required:

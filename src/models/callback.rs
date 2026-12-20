@@ -199,6 +199,21 @@ impl JobCallback {
         }
     }
 
+    /// The callback as the API shows it: the values of the headers meant for the receiver hidden.
+    #[must_use]
+    pub fn shown(mut self) -> Self {
+        self.headers = self.headers.map(|headers| {
+            headers
+                .into_iter()
+                .map(|(name, value)| {
+                    let value = super::headers::shown_value(&name, &value).to_owned();
+                    (name, value)
+                })
+                .collect()
+        });
+        self
+    }
+
     pub fn method(&self) -> Method {
         self.method.clone().unwrap_or(Method::POST)
     }

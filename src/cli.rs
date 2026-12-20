@@ -23,6 +23,9 @@ xflags::xflags! {
         optional -p,--port n: u16
         /// Maximum HTTP request body size in bytes. Default: 65536 (64 KiB)
         optional --max-body-size n: usize
+        /// Maximum size of a whole POST /api/v1/batches request in bytes; the body of each of its jobs
+        /// is up to --max-body-size. Default: 4194304 (4 MiB), or --max-body-size when that is more
+        optional --max-batch-body-size n: usize
         /// Maximum size of a target's response body in bytes; a longer one fails the job (it is
         /// not retried). Default: 65536 (64 KiB)
         optional --max-response-size n: usize
@@ -194,6 +197,7 @@ impl Serve {
         let Serve {
             port,
             max_body_size,
+            max_batch_body_size,
             max_response_size,
             db_url,
             db_connections,
@@ -223,6 +227,7 @@ impl Serve {
         } = self;
         take(port, "IRISQO_PORT", &var)?;
         take(max_body_size, "IRISQO_MAX_BODY_SIZE", &var)?;
+        take(max_batch_body_size, "IRISQO_MAX_BATCH_BODY_SIZE", &var)?;
         take(max_response_size, "IRISQO_MAX_RESPONSE_SIZE", &var)?;
         take(db_url, "IRISQO_DB_URL", &var)?;
         take(db_connections, "IRISQO_DB_CONNECTIONS", &var)?;
@@ -257,6 +262,7 @@ impl Serve {
         let db_url = self.db_url.ok_or("--db-url or IRISQO_DB_URL must be set")?;
         let d = Options::new(db_url);
         let max_timeout = self.max_timeout.unwrap_or(d.worker.max_timeout);
+        let max_body_size = self.max_body_size.unwrap_or(d.max_body_size);
         let options = Options {
             db: DbOptions {
                 url: d.db.url,
@@ -267,7 +273,11 @@ impl Serve {
             },
             port: self.port.unwrap_or(d.port),
             environment: self.env.unwrap_or(d.environment),
-            max_body_size: self.max_body_size.unwrap_or(d.max_body_size),
+            max_body_size,
+            // a job that the API takes alone fits in a batch
+            max_batch_body_size: self
+                .max_batch_body_size
+                .unwrap_or(d.max_batch_body_size.max(max_body_size)),
             api_tokens: self.api_token,
             trace_url: self.trace_url.filter(|url| url.contains("{trace_id}")),
             public_url: self.public_url,
@@ -399,10 +409,24 @@ mod tests {
     }
 
     #[test]
+    fn max_batch_body_size_defaults_to_4_mib_or_max_body_size() {
+        const MIB: usize = 1024 * 1024;
+        let size = |args: &[&str]| {
+            let args = [&["--db-url", "postgres://localhost/x"], args].concat();
+            let options = serve(&args).expect("args").into_options().expect("options");
+            options.max_batch_body_size
+        };
+        assert_eq!(size(&[]), 4 * MIB);
+        assert_eq!(size(&["--max-body-size", "8388608"]), 8 * MIB);
+        assert_eq!(size(&["--max-batch-body-size", "1048576"]), MIB);
+    }
+
+    #[test]
     fn options_fall_back_to_the_environment() {
         let vars = |name: &str| match name {
             "IRISQO_PORT" => Some("9000".to_owned()),
             "IRISQO_MAX_BODY_SIZE" => Some("131072".to_owned()),
+            "IRISQO_MAX_BATCH_BODY_SIZE" => Some("262144".to_owned()),
             "IRISQO_MAX_RESPONSE_SIZE" => Some("10485760".to_owned()),
             "IRISQO_MAX_TIMEOUT" => Some("1000".to_owned()),
             "IRISQO_RETENTION_FAILED" => Some("2d10h".to_owned()),
@@ -414,6 +438,7 @@ mod tests {
         serve.fill_from(vars).expect("valid");
         assert_eq!(serve.port, Some(8000), "the command line wins");
         assert_eq!(serve.max_body_size, Some(131072));
+        assert_eq!(serve.max_batch_body_size, Some(262_144));
         assert_eq!(serve.max_response_size, Some(10_485_760));
         assert_eq!(serve.max_timeout, Some(1000));
         assert_eq!(serve.db_statement_timeout, Some(250));

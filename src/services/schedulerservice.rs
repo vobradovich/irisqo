@@ -4,11 +4,13 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     db::{self, pool::Operation},
+    features::batches::db::{self as batches, QueuedCallback},
     models::{AppState, INSTANCE_EXPIRE},
     otel::metrics::metrics,
     services::drain_batches,
 };
 use std::{num::NonZeroU16, sync::Arc};
+use tokio::time::Instant;
 
 /// Lock reaper batch: stuck locks are rare, a few per tick is enough.
 const REAP_LIMIT: i32 = 1000;
@@ -76,6 +78,54 @@ impl SchedulerService {
             .inspect_err(|err| error!({ instance_id }, "reap_expired_locks error {:?}", err));
         self.enqueue_due().await;
         self.promote_flows_sweep().await;
+        self.finish_batches().await;
+    }
+
+    /// Finishes the ended batches, the oldest first, for up to `poll_interval`: the next tick starts
+    /// at the oldest again.
+    async fn finish_batches(&self) {
+        let state = &self.app_state;
+        let deadline = Instant::now() + state.options.scheduler.poll_interval;
+        let mut after = 0;
+        while let Some(id) = self.next_ended_batch(after).await {
+            self.finish_batch(id).await;
+            after = id;
+            if Instant::now() >= deadline || state.shutdown_token.is_cancelled() {
+                break;
+            }
+        }
+    }
+
+    async fn next_ended_batch(&self, after: i64) -> Option<i64> {
+        let state = &self.app_state;
+        let instance_id = &state.instance_id;
+        state
+            .service_pool
+            .run(Operation::FinishBatches, async |conn| {
+                batches::next_ended(conn, after).await
+            })
+            .await
+            .inspect_err(|err| error!({ instance_id }, "next_ended error {:?}", err))
+            .ok()
+            .flatten()
+    }
+
+    /// One that fails is left to the next tick.
+    async fn finish_batch(&self, id: i64) {
+        let state = &self.app_state;
+        let instance_id = &state.instance_id;
+        let public_url = state.options.public_url.as_ref();
+        let finished = state
+            .service_pool
+            .run(Operation::FinishBatches, async |conn| {
+                batches::finish(conn, id, public_url).await
+            });
+        match finished.await {
+            Ok(QueuedCallback::Waiting(flow_key)) => state.wake_promoter([flow_key]),
+            Ok(QueuedCallback::Enqueued) => state.wake_workers(),
+            Ok(QueuedCallback::None) => {}
+            Err(err) => error!({ instance_id, batch_id = id }, "finish batch error {:?}", err),
+        }
     }
 
     /// Repeats `promote_sweep` while it moves jobs, until the next tick.

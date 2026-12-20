@@ -650,6 +650,10 @@ fn error_type(err: &Error) -> &'static str {
         | Error::ResultNotFound(_)
         | Error::ScheduleNotFound(_)
         | Error::FlowNotFound(_)
+        | Error::BatchNotFound(_)
+        | Error::BatchFinished(_)
+        | Error::KeysTaken(_)
+        | Error::TooManyJobs(_)
         | Error::DbDeadline
         | Error::DbError(_)
         | Error::HttpError(_)
@@ -719,6 +723,10 @@ fn retry_or_error(
         | Error::ResultNotFound(_)
         | Error::ScheduleNotFound(_)
         | Error::FlowNotFound(_)
+        | Error::BatchNotFound(_)
+        | Error::BatchFinished(_)
+        | Error::KeysTaken(_)
+        | Error::TooManyJobs(_)
         | Error::DbDeadline
         | Error::DbError(_)
         | Error::IoError(_)
@@ -755,6 +763,10 @@ fn error_message(err: &Error) -> String {
         | Error::ResultNotFound(_)
         | Error::ScheduleNotFound(_)
         | Error::FlowNotFound(_)
+        | Error::BatchNotFound(_)
+        | Error::BatchFinished(_)
+        | Error::KeysTaken(_)
+        | Error::TooManyJobs(_)
         | Error::DbDeadline
         | Error::DbError(_)
         | Error::IoError(_)

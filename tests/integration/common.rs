@@ -114,6 +114,20 @@ pub async fn text(response: hyper::Response<hyper::body::Incoming>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Sends a JSON body: the status and the JSON of the answer, `Null` when it has none.
+pub async fn send_json(
+    state: &AppState,
+    method: hyper::Method,
+    uri: &str,
+    body: &str,
+) -> (hyper::StatusCode, serde_json::Value) {
+    let headers = [("content-type", "application/json")];
+    let response = send(state, method, uri, &headers, body).await;
+    let status = response.status();
+    let body = text(response).await;
+    (status, serde_json::from_str(&body).unwrap_or_default())
+}
+
 /// Inserts `n` jobs of the flow `flow`, waiting for a place of it; returns their ids.
 pub async fn insert_in_flow(pool: &PgPool, flow: &str, n: i32) -> Vec<i64> {
     sqlx::query_scalar(

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use utoipa::openapi::{Array, Ref, RefOr, Schema};
 
+pub mod batches;
 pub mod callbacks;
 pub mod echo;
 pub mod flows;
