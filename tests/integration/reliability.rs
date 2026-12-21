@@ -2130,7 +2130,7 @@ async fn enqueue_v1_body_is_a_string_or_json(pool: PgPool) -> anyhow::Result<()>
 
 /// Runs `work` while another transaction (a cancel, a session stuck in a failover) holds a row it
 /// touches: it must finish without waiting for that row.
-async fn without_waiting<T>(work: impl Future<Output = T>) -> T {
+pub async fn without_waiting<T>(work: impl Future<Output = T>) -> T {
     // a wait never ends: the limit only rides out a slow server under the whole suite
     tokio::time::timeout(Duration::from_secs(5), work)
         .await

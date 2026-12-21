@@ -225,6 +225,7 @@ All paths below start with `/api/v1`. See [JSON v1](docs/json-v1.md) for fields 
 | `GET /jobs/{id}/result`, `GET /jobs/{id}/result/raw` | Read the result or raw response body |
 | `GET /jobs/{id}/history` | Read job history |
 | `POST /jobs/{id}/cancel` | Cancel a pending job, otherwise return 409 |
+| `POST /jobs/{id}/run` | Run a scheduled or retrying job now, otherwise return 409 |
 | `POST /jobs/{id}/retry` | Run a processed job again, otherwise return 409 |
 | `DELETE /jobs/{id}` | Delete a job |
 | `POST /batches` | Queue up to 1000 jobs, all or none, with one callback when all have ended |

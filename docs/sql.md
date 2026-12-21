@@ -214,6 +214,10 @@ so the queue lag counts from the moment the job was due. Its cached plan can rea
 
 A retry with a delay goes back to `scheduled`, whatever its flow.
 
+`POST /api/v1/jobs/{id}/run` (`run_job_now`) moves one job early, with the same `attempt`: to `enqueued`, or `waiting`
+with a flow. A future `at` becomes now, or the queue lag would be negative. A locked row is a `409`, not a wait. A run
+of a schedule uses its slot: `advance` counts the next one from `next_at`.
+
 ### 2. waiting: a job of a flow without a free place
 
 A job with a `flow_key` enters here (from `scheduled`, the API, `enqueue_v1`, a callback, a requeue, a retry, a
@@ -522,7 +526,7 @@ the instance `$2` with `until = clock_timestamp() + $3`, and returns the jobs wi
 `waited`: seconds from `enqueued.at` to the claim. `flow_declared`: `true` declared, `false` undeclared, `NULL` without
 a flow. The service records both as `irisqo.job.queue.duration{job.flow}`. `late`: on a first attempt (`attempt = 0`),
 seconds from `jobs.scheduled_at` (the time of the schedule's rule; `NULL` for the other jobs and a run now) to the
-claim, recorded as `irisqo.schedule.lateness`.
+claim, recorded as `irisqo.schedule.lateness`. `late` is `NULL` for a run claimed early.
 
 It reads `jobs` in the same statement: a second statement would use another snapshot, and a job enqueued meanwhile
 could be claimed without its row, stay in `claimed` and wait for the reaper.

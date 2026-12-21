@@ -29,6 +29,7 @@ mod compat;
         jobs::delete_by_id,
         jobs::cancel,
         jobs::retry,
+        jobs::run,
         batches::http::create,
         batches::http::list,
         batches::http::get_by_id,
@@ -234,7 +235,7 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), operations, "{ids:?}");
-        assert_eq!(operations, 29);
+        assert_eq!(operations, 30);
         let schemas = &doc["components"]["schemas"];
         let job = schemas["JobRequest"]["properties"]
             .as_object()

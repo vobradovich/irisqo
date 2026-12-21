@@ -375,7 +375,8 @@ pub const CLAIM_SQL: &str = "
     )
     SELECT j.id, j.meta, j.headers, j.body, j.schedule_id, j.key, j.scheduled_at, b.attempt,
            extract(epoch FROM now() - b.at)::float8 AS waited,
-           CASE WHEN b.attempt = 0 THEN extract(epoch FROM now() - j.scheduled_at)::float8 END AS late,
+           CASE WHEN b.attempt = 0 AND j.scheduled_at <= now()
+                THEN extract(epoch FROM now() - j.scheduled_at)::float8 END AS late,
            CASE WHEN b.flow_key IS NULL THEN NULL
                 ELSE EXISTS (SELECT 1 FROM flows AS f WHERE f.flow_id = b.flow_key) END AS flow_declared
     FROM b
@@ -412,9 +413,9 @@ pub async fn fetch_job_with_attempt(
                 .job_queue_duration
                 .record(waited, &[KeyValue::new("job.flow", class)]);
         }
-        // a schedule run, its first attempt: a run now and a retry have no time of a rule
+        // a schedule run, its first attempt: a run now, one before its time and a retry are not late
         if let Ok(Some(late)) = row.try_get::<Option<f64>, _>("late") {
-            metrics().schedule_lateness.record(late.max(0.0), &[]);
+            metrics().schedule_lateness.record(late, &[]);
         }
         match JobWithAttempt::from_row(&row) {
             Ok(job) => jobs.push(job),
@@ -615,6 +616,37 @@ pub async fn cancel_job(
     };
     let outcome = outcome(pool, flows.is_some(), job_id).await?;
     Ok((outcome, flows.unwrap_or_default()))
+}
+
+/// Runs a `scheduled` job (a delay, a retry, a run of a schedule) now, with the same attempt.
+/// With the flow to promote, the job's: it still waits for a place.
+pub async fn run_job_now(
+    pool: &Pool<Postgres>,
+    job_id: i64,
+    instance_id: &str,
+) -> Result<(ActionOutcome, Vec<String>), Error> {
+    // a locked row is being promoted or cancelled: a conflict, not a wait
+    const SQL: &str = "
+    WITH s AS (
+        DELETE FROM scheduled
+        WHERE id = (SELECT id FROM scheduled WHERE id = $1 FOR UPDATE SKIP LOCKED)
+        RETURNING id, attempt, least(at, now()) AS at, flow_key, priority
+    ), e AS (
+        INSERT INTO enqueued(id, attempt, at, priority) SELECT id, attempt, at, priority FROM s WHERE flow_key IS NULL
+    ), w AS (
+        INSERT INTO waiting(id, attempt, at, flow_key, priority) SELECT id, attempt, at, flow_key, priority FROM s WHERE flow_key IS NOT NULL
+    ), h AS (
+        INSERT INTO history(id, attempt, kind, instance_id, message)
+        SELECT id, attempt, CASE WHEN flow_key IS NULL THEN 'enqueued' ELSE 'waiting' END, $2, 'run now by a user' FROM s
+    )
+    SELECT flow_key FROM s";
+    let moved = sqlx::query_scalar::<_, Option<String>>(SQL)
+        .bind(job_id)
+        .bind(instance_id)
+        .fetch_optional(pool)
+        .await?;
+    let outcome = outcome(pool, moved.is_some(), job_id).await?;
+    Ok((outcome, moved.flatten().into_iter().collect()))
 }
 
 /// Runs a processed job (completed, failed or cancelled) once more, now.

@@ -397,23 +397,20 @@ pub async fn job_live(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -
 #[derive(Clone, Copy)]
 enum Action {
     Retry,
+    Run,
     Cancel,
 }
 
 async fn act(state: &AppState, id: i64, headers: &HeaderMap, action: Action) -> Response {
     let outcome = match action {
         Action::Retry => db::jobqueue::requeue_job(&state.pool, id, &state.instance_id).await,
+        Action::Run => db::jobqueue::run_job_now(&state.pool, id, &state.instance_id).await,
         Action::Cancel => db::jobqueue::cancel_job(&state.pool, id, &state.instance_id).await,
     };
-    let (outcome, flows) = match outcome {
-        Ok(outcome) => outcome,
+    let outcome = match outcome {
+        Ok(done) => state.wake_after(done),
         Err(err) => return server_error(&err),
     };
-    // queued again, a callback of the cancel, a freed place of the flow
-    if outcome == ActionOutcome::Done {
-        state.wake_workers();
-        state.wake_promoter(flows);
-    }
     if !is_htmx(headers) {
         return Redirect::to(&format!("/ui/jobs/{id}")).into_response();
     }
@@ -426,6 +423,7 @@ async fn act(state: &AppState, id: i64, headers: &HeaderMap, action: Action) -> 
         (Action::Retry, ActionOutcome::Done) => {
             ("success", "Queued again: it runs now.".to_owned())
         }
+        (Action::Run, ActionOutcome::Done) => ("success", "Queued to run now.".to_owned()),
         (Action::Cancel, ActionOutcome::Done) => ("success", "Cancelled.".to_owned()),
         (_, ActionOutcome::Conflict) => (
             "error",
@@ -448,6 +446,14 @@ pub async fn job_retry(
     headers: HeaderMap,
 ) -> Response {
     act(&state, id, &headers, Action::Retry).await
+}
+
+pub async fn job_run(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
+    act(&state, id, &headers, Action::Run).await
 }
 
 pub async fn job_cancel(

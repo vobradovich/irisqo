@@ -148,7 +148,7 @@ Over OTLP or at `/metrics`, where `irisqo.jobs.created` is `irisqo_jobs_created_
 | `irisqo.jobs.created` | counter | `job.type` (`immediate`, `delayed`, `scheduled`): jobs created by requests, not the ones that create none |
 | `irisqo.job.attempt.duration` | histogram, s | `job.outcome` (`completed`, `failed`, `retry`) |
 | `irisqo.job.queue.duration` | histogram, s | `job.flow` (`none`, `declared`, `undeclared`): from due (a job of a flow: promoted) to claimed |
-| `irisqo.schedule.lateness` | histogram, s | how late the first attempt of a schedule run is claimed after the time of its rule (a run now has none) |
+| `irisqo.schedule.lateness` | histogram, s | how late the first attempt of a schedule run is claimed after the time of its rule (none for a run now or an early run) |
 | `irisqo.jobs.in_flight` | up-down counter | attempts running on the instance |
 | `irisqo.db.operation.duration` | histogram, s | `operation.name` (below), `error.type` (`timeout`, `connection`, the SQLSTATE or `_OTHER`) when it failed: the database calls of the background services, the wait for a connection included |
 | `irisqo.queue.depth` | gauge | `job.state` (`scheduled`, `waiting`, `enqueued`, `processing`), the whole queue, every 15 s |

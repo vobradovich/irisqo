@@ -129,7 +129,8 @@ to 282 characters (the limit of 1 to 255 is for a key the client sets).
 The runs missed while irisqo was down are not made up: the waiting run starts once, late, and the
 next one is the first time of the rule after it. A target for which a late run is of no use
 compares `Irisqo-Scheduled-At` (the time of the run by its rule) with its clock and answers `2xx`
-without doing the work: only it knows how late is too late.
+without doing the work: only it knows how late is too late. After
+`POST /api/v1/jobs/{id}/run` that time may be ahead of the clock.
 
 `PUT /api/v1/schedules/{id}` takes the same body: the path `id` is the `key`, and `cron` or
 `interval` is required. An invalid id is the error of `id`.

@@ -784,6 +784,37 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+  /api/v1/jobs/{id}/run:
+    post:
+      tags:
+      - jobs
+      summary: |-
+        Runs a scheduled or retrying job now; 409 in any other status. A job of a flow still waits for
+        its place; the next run of a schedule keeps its time.
+      operationId: run_job
+      parameters:
+      - name: id
+        in: path
+        description: The id of the job
+        required: true
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '204':
+          description: Queued to run now
+        '404':
+          description: No such job
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The job is queued, running or processed, or is being changed right now
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/schedules:
     get:
       tags:

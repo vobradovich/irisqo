@@ -34,6 +34,7 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/jobs/{id}", get(get_by_id).delete(delete_by_id))
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/jobs/{id}/retry", post(retry))
+        .route("/jobs/{id}/run", post(run))
         .with_state(state)
 }
 
@@ -223,13 +224,38 @@ pub(crate) async fn cancel(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, Problem> {
-    let (outcome, flows) = db::jobqueue::cancel_job(&state.pool, id, &state.instance_id).await?;
-    // a callback of the cancel, a freed place of the flow
-    if outcome == ActionOutcome::Done {
-        state.wake_workers();
-        state.wake_promoter(flows);
-    }
-    action_status(id, outcome, "is running or already processed")
+    let done = db::jobqueue::cancel_job(&state.pool, id, &state.instance_id).await?;
+    action_status(
+        id,
+        state.wake_after(done),
+        "is running or already processed",
+    )
+}
+
+/// Runs a scheduled or retrying job now; 409 in any other status. A job of a flow still waits for
+/// its place; the next run of a schedule keeps its time.
+#[utoipa::path(
+    post,
+    path = "/api/v1/jobs/{id}/run",
+    operation_id = "run_job",
+    tag = "jobs",
+    params(("id" = i64, Path, description = "The id of the job")),
+    responses(
+        (status = 204, description = "Queued to run now"),
+        (status = 409, description = "The job is queued, running or processed, or is being changed right now", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such job", body = Problem, content_type = "application/problem+json"),
+    )
+)]
+pub(crate) async fn run(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, Problem> {
+    let done = db::jobqueue::run_job_now(&state.pool, id, &state.instance_id).await?;
+    action_status(
+        id,
+        state.wake_after(done),
+        "is already queued, running or processed, or is being changed right now",
+    )
 }
 
 /// Runs a processed job once more; 409 when it is still pending or running.
@@ -249,10 +275,6 @@ pub(crate) async fn retry(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, Problem> {
-    let (outcome, flows) = db::jobqueue::requeue_job(&state.pool, id, &state.instance_id).await?;
-    if outcome == ActionOutcome::Done {
-        state.wake_workers();
-        state.wake_promoter(flows);
-    }
-    action_status(id, outcome, "is still pending or running")
+    let done = db::jobqueue::requeue_job(&state.pool, id, &state.instance_id).await?;
+    action_status(id, state.wake_after(done), "is still pending or running")
 }

@@ -130,6 +130,7 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/ui/jobs/{id}/history", get(jobs::job_history))
         .route("/ui/jobs/{id}/live", get(jobs::job_live))
         .route("/ui/jobs/{id}/retry", post(jobs::job_retry))
+        .route("/ui/jobs/{id}/run", post(jobs::job_run))
         .route("/ui/jobs/{id}/cancel", post(jobs::job_cancel))
         .route("/ui/jobs/{id}/delete", post(jobs::job_delete))
         .route("/ui/jobs/{id}/clone", get(job_clone))

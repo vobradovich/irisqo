@@ -202,6 +202,10 @@ async fn schedule_runs_start_linked_traces(pool: PgPool) -> anyhow::Result<()> {
 
     // two runs: each one in its own new trace, linked to the request
     for _ in 0..2 {
+        // the time of the rule has passed: a run before it is not late
+        sqlx::query("UPDATE jobs SET scheduled_at = now() - interval '1 second'")
+            .execute(&pool)
+            .await?;
         common::enqueue_all_scheduled(&state).await;
         assert_eq!(common::run_enqueued(&state).await, 1);
     }

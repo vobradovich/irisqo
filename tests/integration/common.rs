@@ -232,6 +232,15 @@ pub fn header(response: &hyper::Response<hyper::body::Incoming>, name: &str) -> 
         .map(str::to_owned)
 }
 
+/// Queues a job by `/to/{target}`: its id.
+pub async fn job_id(state: &AppState, addr: SocketAddr, target: &str) -> i64 {
+    let response = create(state, addr, target).await;
+    assert_eq!(response.status(), hyper::StatusCode::CREATED, "{target}");
+    header(&response, "irisqo-job-id")
+        .and_then(|v| v.parse().ok())
+        .expect("job-id")
+}
+
 /// Makes every scheduled job due and moves it to `enqueued`.
 pub async fn enqueue_all_scheduled(state: &AppState) -> u64 {
     sqlx::query("UPDATE scheduled SET at = to_timestamp(1)")
