@@ -1,12 +1,10 @@
-use std::{
-    sync::LazyLock,
-    time::{Duration, Instant},
-};
+use std::{sync::LazyLock, time::Duration};
 
 use chrono::{DateTime, Utc};
-use sqlx::{Acquire, PgConnection, PgExecutor, PgPool, types::Json};
+use sqlx::{Acquire, PgConnection, PgExecutor, types::Json};
 
-use crate::models::Error;
+use super::jobview::JobStatus;
+use crate::models::{Error, JobMeta};
 
 /// The whole queue (all instances).
 #[derive(Debug, Clone, Copy, sqlx::FromRow)]
@@ -67,7 +65,7 @@ pub const BUCKET: Duration = Duration::from_secs(60);
 /// of its transaction; a later one is not counted.
 pub const MARGIN: Duration = Duration::from_secs(30);
 /// How long `stats` keeps a bucket.
-pub const STATS_KEPT: Duration = Duration::from_secs(30 * 86_400);
+pub const STATS_KEPT: chrono::Duration = chrono::Duration::days(30);
 /// How long `stats_top` keeps a bucket: the tops are of 24 hours at most.
 pub const TOP_KEPT: chrono::Duration = chrono::Duration::days(1);
 /// Jobs of a bucket kept in `stats_top`, by duration and by attempts each.
@@ -93,11 +91,22 @@ macro_rules! moved {
     };
 }
 
-/// The end of the last closed bucket; none yet: the last one due, the past before is not counted.
-macro_rules! closed_end {
+/// The end of the last closed bucket, null when none is.
+macro_rules! last_closed {
     () => {
-        "coalesce((SELECT bucket + span FROM stats ORDER BY bucket DESC LIMIT 1),
-            date_bin($1, now() - $2 - $1, TIMESTAMPTZ '2000-01-01'))"
+        "(SELECT bucket + span FROM stats ORDER BY bucket DESC LIMIT 1)"
+    };
+}
+
+/// Where the next bucket to close starts: none closed yet, the last one due, the past before is
+/// not counted.
+macro_rules! next_open {
+    () => {
+        concat!(
+            "coalesce(",
+            last_closed!(),
+            ", date_bin($1, now() - $2 - $1, TIMESTAMPTZ '2000-01-01'))"
+        )
     };
 }
 
@@ -137,7 +146,7 @@ const CLOSE_SQL: &str = concat!(
 pub async fn close_bucket(conn: &mut PgConnection) -> Result<bool, Error> {
     const SQL_NEXT: &str = concat!(
         "SELECT f FROM (SELECT ",
-        closed_end!(),
+        next_open!(),
         " AS f) AS n WHERE f + $1 <= now() - $2"
     );
     const SQL_PURGE: &str = "
@@ -219,9 +228,12 @@ pub async fn slots(
 }
 
 /// The minutes not closed yet, counted on request: from the end of the last closed bucket.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Tail {
-    /// Where the closed buckets end; the closed ones from here on are in `rows`.
+    /// Where the closed buckets end: before `since` when the scheduler stood still, and the
+    /// minutes between are counted by neither. None: no bucket is closed yet.
+    pub closed_until: Option<DateTime<Utc>>,
+    /// The start of `rows`.
     pub since: DateTime<Utc>,
     /// By minute.
     pub rows: Vec<SlotRow>,
@@ -231,11 +243,11 @@ pub struct Tail {
 /// count on every refresh.
 const TAIL_MAX: Duration = Duration::from_secs(5 * 60);
 
-// where the closed buckets end, at most `TAIL_MAX` back
+// where the closed buckets end, and the same at most `TAIL_MAX` back
 const TAIL_SINCE_SQL: &str = concat!(
-    "SELECT greatest(",
-    closed_end!(),
-    ", date_bin($1, now() - $3, TIMESTAMPTZ '2000-01-01'))"
+    "SELECT f, greatest(f, date_bin($1, now() - $2, TIMESTAMPTZ '2000-01-01')) FROM (SELECT ",
+    last_closed!(),
+    " AS f) AS n"
 );
 
 const TAIL_SQL: &str = concat!(
@@ -263,52 +275,31 @@ const TAIL_SQL: &str = concat!(
     ORDER BY slot"
 );
 
-async fn tail(db: &PgPool) -> Result<Tail, Error> {
-    // no JIT: 70 ms against 25 at 1000 jobs a second; a deadline: the requests of the page wait
-    // for this one under the lock of the cache
-    let mut tx = super::begin_read(db, "5s").await?;
-    let since: DateTime<Utc> = sqlx::query_scalar(TAIL_SINCE_SQL)
-        .bind(BUCKET)
-        .bind(MARGIN)
-        .bind(TAIL_MAX)
-        .fetch_one(&mut *tx)
-        .await?;
+/// Its two statements in one transaction of [`super::begin_read`]: no JIT, 70 ms against 25 at 1000
+/// jobs a second.
+pub async fn tail(conn: &mut PgConnection) -> Result<Tail, Error> {
+    let (closed_until, since): (Option<DateTime<Utc>>, DateTime<Utc>) =
+        sqlx::query_as(TAIL_SINCE_SQL)
+            .bind(BUCKET)
+            .bind(TAIL_MAX)
+            .fetch_one(&mut *conn)
+            .await?;
     let rows = sqlx::query_as(TAIL_SQL)
         .bind(BUCKET)
         .bind(since)
-        .fetch_all(&mut *tx)
+        .fetch_all(conn)
         .await?;
-    tx.commit().await?;
-    Ok(Tail { since, rows })
-}
-
-/// How long a counted tail is served again: a page refreshed by many at once costs one count a
-/// second.
-const TAIL_FRESH: Duration = Duration::from_secs(1);
-
-/// The tail of this process, counted at most once a [`TAIL_FRESH`]; the requests that come
-/// while it is counted wait for that count, not run their own.
-#[derive(Debug, Default)]
-pub struct TailCache(tokio::sync::Mutex<Option<(Instant, Tail)>>);
-
-impl TailCache {
-    pub async fn get(&self, db: &PgPool) -> Result<Tail, Error> {
-        let mut cached = self.0.lock().await;
-        if let Some((at, tail)) = cached.as_ref()
-            && at.elapsed() < TAIL_FRESH
-        {
-            return Ok(tail.clone());
-        }
-        let tail = tail(db).await?;
-        *cached = Some((Instant::now(), tail.clone()));
-        Ok(tail)
-    }
+    Ok(Tail {
+        closed_until,
+        since,
+        rows,
+    })
 }
 
 /// A job run again is in the buckets of each run: its best run only, then the first 20; only
 /// those 20 are joined with their job.
 fn top_sql(by: TopBy) -> String {
-    let column = by.column();
+    let column = by.as_str();
     format!(
         "
     SELECT t.id, t.duration, t.attempt, t.status, j.meta
@@ -327,16 +318,21 @@ fn top_sql(by: TopBy) -> String {
 static TOP_BY_DURATION: LazyLock<String> = LazyLock::new(|| top_sql(TopBy::Duration));
 static TOP_BY_ATTEMPT: LazyLock<String> = LazyLock::new(|| top_sql(TopBy::Attempt));
 
-/// What a top of jobs is ranked by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// what a top of jobs is ranked by: no doc comment, it would describe `by` in the API
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum TopBy {
+    #[default]
     Duration,
     Attempt,
 }
 
 impl TopBy {
-    /// Its column of `stats_top`: a fixed name, never a value from a request, in the SQL text.
-    const fn column(self) -> &'static str {
+    pub const ALL: [TopBy; 2] = [TopBy::Duration, TopBy::Attempt];
+
+    /// Its name in the API and its column of `stats_top`: a fixed name, never a value from a
+    /// request, in the SQL text.
+    pub const fn as_str(self) -> &'static str {
         match self {
             TopBy::Duration => "duration",
             TopBy::Attempt => "attempt",
@@ -344,14 +340,33 @@ impl TopBy {
     }
 }
 
-/// A job of a top, with the status of its run; `meta` is gone once the retention deleted the job.
-#[derive(Debug, Clone, sqlx::FromRow)]
+/// A finished run of a job.
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 pub struct TopJob {
     pub id: i64,
-    pub duration: f64,
+    /// Of this run: the job may have run again since.
+    pub status: JobStatus,
+    /// The attempt that finished it, from 0.
     pub attempt: i32,
-    pub status: String,
-    pub meta: Option<Json<serde_json::Value>>,
+    /// Of that attempt.
+    #[serde(rename = "duration_seconds")]
+    pub duration: f64,
+    /// Absent once the job is deleted.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_shown"
+    )]
+    pub meta: Option<JobMeta>,
+}
+
+fn serialize_shown<S: serde::Serializer>(
+    meta: &Option<JobMeta>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match meta {
+        Some(meta) => crate::models::job::serialize_meta_shown(meta, serializer),
+        None => serializer.serialize_none(),
+    }
 }
 
 /// The 20 jobs of the closed buckets in `[since, until)` that ran longest or most often, each
@@ -366,11 +381,20 @@ pub async fn top_jobs(
         TopBy::Duration => TOP_BY_DURATION.as_str(),
         TopBy::Attempt => TOP_BY_ATTEMPT.as_str(),
     };
-    Ok(sqlx::query_as(sql)
+    type Row = (i64, f64, i32, String, Option<Json<serde_json::Value>>);
+    let rows: Vec<Row> = sqlx::query_as(sql)
         .bind(since)
         .bind(until)
         .fetch_all(db)
-        .await?)
+        .await?;
+    let job = |(id, duration, attempt, status, meta): Row| TopJob {
+        id,
+        status: JobStatus::from(status),
+        attempt,
+        duration,
+        meta: meta.map(JobMeta::from),
+    };
+    Ok(rows.into_iter().map(job).collect())
 }
 
 /// A schedule whose last run failed.
@@ -436,7 +460,7 @@ static RUN_SLOTS_SQL: LazyLock<String> = LazyLock::new(|| {
 /// The finished runs of a schedule from `since` to `until` by slots of `step` of the time of
 /// their run, counted on request: retention keeps them 7 days (30 failed).
 pub async fn run_slots(
-    db: &PgPool,
+    db: impl PgExecutor<'_>,
     schedule_id: &str,
     since: DateTime<Utc>,
     step: chrono::Duration,
@@ -445,14 +469,11 @@ pub async fn run_slots(
     let step = step
         .to_std()
         .map_err(|_| Error::invalid("step", "is negative"))?;
-    let mut tx = super::begin_read(db, "5s").await?;
-    let rows = sqlx::query_as(sqlx::AssertSqlSafe(RUN_SLOTS_SQL.as_str()))
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(RUN_SLOTS_SQL.as_str()))
         .bind(schedule_id)
         .bind(since)
         .bind(Some(until))
         .bind(step)
-        .fetch_all(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(rows)
+        .fetch_all(db)
+        .await?)
 }

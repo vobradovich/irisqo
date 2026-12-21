@@ -655,6 +655,7 @@ fn error_type(err: &Error) -> &'static str {
         | Error::KeysTaken(_)
         | Error::TooManyJobs(_)
         | Error::DbDeadline
+        | Error::Unavailable
         | Error::DbError(_)
         | Error::HttpError(_)
         | Error::InvalidParams(_)
@@ -728,6 +729,7 @@ fn retry_or_error(
         | Error::KeysTaken(_)
         | Error::TooManyJobs(_)
         | Error::DbDeadline
+        | Error::Unavailable
         | Error::DbError(_)
         | Error::IoError(_)
         | Error::HttpError(_)
@@ -768,6 +770,7 @@ fn error_message(err: &Error) -> String {
         | Error::KeysTaken(_)
         | Error::TooManyJobs(_)
         | Error::DbDeadline
+        | Error::Unavailable
         | Error::DbError(_)
         | Error::IoError(_)
         | Error::HttpError(_)

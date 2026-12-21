@@ -154,6 +154,7 @@ impl JobResult {
             | Error::KeysTaken(_)
             | Error::TooManyJobs(_)
             | Error::DbDeadline
+            | Error::Unavailable
             | Error::DbError(_)
             | Error::IoError(_)
             | Error::HttpError(_)

@@ -73,6 +73,7 @@ fn api_routes(state: &Arc<AppState>) -> Router {
         .nest("/api/v1", features::history::routes(Arc::clone(state)))
         .nest("/api/v1", features::results::routes(Arc::clone(state)))
         .nest("/api/v1", features::schedules::routes(Arc::clone(state)))
+        .nest("/api/v1", features::stats::routes(Arc::clone(state)))
         .nest("/api/v1", features::flows::routes(Arc::clone(state)))
         .nest("/api/v1", features::instances::routes(Arc::clone(state)))
         .route_layer(axum::middleware::from_fn_with_state(

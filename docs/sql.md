@@ -368,7 +368,7 @@ old table is then dropped whole once its rows are past the retention.
 
 ### Stats
 
-The finished jobs of the whole queue by minute, for the Stats page. A bucket is closed once, 30 seconds after its end,
+The finished jobs of the whole queue by minute, for the Stats page and `/api/v1/stats`. A bucket is closed once, 30 seconds after its end,
 and is not changed after.
 
 ```sql
@@ -399,8 +399,13 @@ CREATE INDEX ix_history_retried ON history (at) WHERE kind IN ('retried', 'relea
 closes the bucket after `bucket + span` of the last one (none: the last one due) and deletes what is past its period.
 A tick repeats it while buckets are due, starting none after 1 s; each is its own transaction.
 
-`db::stats::TailCache`: the minutes after the last closed bucket (5 at most), counted on request from `processed` and
-`history`, at most once a second per instance, with a 5 s `statement_timeout`.
+The API and the UI read the statistics through one cache per instance (`features::stats::Stats`): requests for the same
+period share one read, served for 1 s (the tops and the failing schedules 15 s, a failure 1 s). It keeps up to 256
+periods of each kind besides those being read; past that the oldest go. Every statement has a `statement_timeout` of 5 s.
+
+`db::stats::tail`: the minutes after the last closed bucket (5 at most), counted on request from `processed` and
+`history`. After a longer stop of the scheduler the minutes between are in neither until it closes them: `closed_until`
+is the end of the last closed bucket, none when there is none; the API answers `since` then.
 
 `db::stats::failed_schedules`: the active schedules whose newest finished run of their last 10 failed.
 
@@ -410,12 +415,13 @@ off and a 5 s `statement_timeout`; `retried` counts the runs with `attempt > 0`.
 the order of their times, the next one ahead of its time, and a run now of the period after the last of them before
 it: `ix_jobs_schedule_runs` is read back from the newest to that one, not through every run
 (`db::jobview::RUNS_IN`, also of the list of runs). A run now is not the bound: one made while the next run waits
-has the greater id. Each
+has the greater id. The bound compares the pair `(schedule_id, id)`, not `id` alone: with `id` a plan may walk the
+primary key through every job of the queue since then (3.5 million in the last hour at 1000 jobs a second). Each
 is looked up in `processed` by its key (`OFFSET 0`): a join reads every job of the queue finished in the period.
 Measured with one run a second (600 000 in 7 days) on a queue of 1000 jobs a second: the last hour 3–7 ms, 24 hours
 65–75 ms, 7 days 0.5 s, an hour 6 days ago 55 ms. Only what the retention keeps: completed runs 7 days, failed 30.
 
-The counters of the queue are counted on request (`db::stats::queue_stats`): rows per state, `lag_seconds` (age of the
+The counters of the queue are counted on request, at most once a second per instance (`db::stats::queue_stats`): rows per state, `lag_seconds` (age of the
 oldest due job), `instances`; `processed_24h` and `failed_24h` are the sums of the buckets of `stats` of the last
 24 hours, a few minutes behind.
 `waiting` and `enqueued` count the rows of their tables. `lag_seconds` is the age of the oldest row of `enqueued` or

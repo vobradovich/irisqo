@@ -487,11 +487,12 @@ async fn page(
 /// the rule, or of the creation for a run now. The runs of the rule are created in the order of
 /// their times, and a run now of the period after the last of them before `$2`: the index is read
 /// back from the newest to that one, not through every run. A run now is not a bound: one made
-/// while the next run waits for its time has the greater id.
+/// while the next run waits for its time has the greater id. The bound is of the pair, which only
+/// `ix_jobs_schedule_runs` serves: by `j.id >` a plan may read every job of the queue since then.
 pub(crate) const RUNS_IN: &str = "
     j.schedule_id = $1
-    AND j.id > coalesce((SELECT id FROM jobs WHERE schedule_id = $1 AND scheduled_at < $2
-        ORDER BY schedule_id DESC, id DESC LIMIT 1), 0)
+    AND (j.schedule_id, j.id) > ($1, coalesce((SELECT id FROM jobs WHERE schedule_id = $1 AND scheduled_at < $2
+        ORDER BY schedule_id DESC, id DESC LIMIT 1), 0))
     AND coalesce(j.scheduled_at, j.created_at) >= $2
     AND ($3::timestamptz IS NULL OR coalesce(j.scheduled_at, j.created_at) < $3)";
 
@@ -577,7 +578,7 @@ pub struct RecentStats {
 
 /// The 24 hours are the closed buckets of `stats`: a few minutes behind, and a refresh of the page
 /// reads 1440 rows, not the jobs of a day.
-pub async fn recent_stats(pool: &Pool<Postgres>) -> Result<RecentStats, Error> {
+pub async fn recent_stats(db: impl PgExecutor<'_>) -> Result<RecentStats, Error> {
     const SQL: &str = "
     SELECT
         coalesce(sum(failed), 0)::bigint AS failed_24h,
@@ -585,8 +586,6 @@ pub async fn recent_stats(pool: &Pool<Postgres>) -> Result<RecentStats, Error> {
         (SELECT count(*) FROM instances WHERE stopped_at IS NULL) AS instances
     FROM stats
     WHERE bucket > now() - interval '24 hours'";
-    let stats = sqlx::query_as::<_, RecentStats>(SQL)
-        .fetch_one(pool)
-        .await?;
+    let stats = sqlx::query_as::<_, RecentStats>(SQL).fetch_one(db).await?;
     Ok(stats)
 }

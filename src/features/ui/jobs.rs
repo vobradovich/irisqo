@@ -23,7 +23,7 @@ use crate::{
         jobqueue::ActionOutcome,
         jobview::{JobList, JobQuery, JobRows, JobStatus, SourceFilter, StatusFilter, is_number},
     },
-    features::{history, results},
+    features::{history, results, stats::QueueNow},
     models::{AppState, Error},
 };
 
@@ -205,11 +205,15 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
         before: params.before,
         limit: i32::from(PAGE_SIZE) + 1,
     };
-    let (jobs, queue, recent) = tokio::try_join!(
+    let (jobs, counted) = tokio::try_join!(
         db::jobview::list(&state.pool, &query),
-        db::stats::queue_stats(&state.pool),
-        db::jobview::recent_stats(&state.pool),
+        state.stats.queue(&state.pool),
     )?;
+    let QueueNow {
+        at: _,
+        queue,
+        recent,
+    } = *counted;
     let now = Utc::now();
     let (mut page, past_deadline) = match jobs {
         JobList::Page(page) => (page, false),

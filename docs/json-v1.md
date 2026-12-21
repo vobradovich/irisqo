@@ -242,9 +242,57 @@ A search by URL, or a `source` among finished jobs, that takes over 3 seconds is
 
 `GET /api/v1/batches/{id}/jobs` answers the same, oldest first, with `status`, `limit` and `cursor` only.
 
-Every list of the API pages so: `limit` (100 by default, 1000 at most; for batches 10 and 100) and `cursor` in,
+Every list with a `cursor` pages so: `limit` (100 by default, 1000 at most; for batches 10 and 100) and `cursor` in,
 `{ limit, cursor, next_cursor, data }` out. The cursor is a number for the lists of jobs, batches and the history of a
 job, the last name for schedules, flows and instances; a client passes it back as it came.
+
+## Statistics
+
+- `GET /api/v1/stats/queue`: the jobs by state now, the lag and the live instances.
+- `GET /api/v1/stats/jobs`: the finished jobs of the whole queue by slots of time.
+- `GET /api/v1/stats/top-jobs`: up to 20 jobs, the longest (`by=duration`, the default) or those with the most
+  attempts (`by=attempt`, only the ones tried again). Of the closed minutes only.
+- `GET /api/v1/stats/failing-schedules`: up to 50 active schedules whose last finished run failed. It looks at the last
+  10 runs of each and skips the cancelled ones.
+- `GET /api/v1/schedules/{id}/stats`: the finished runs of a schedule by the time they were due. The runs now are
+  counted apart (`manual`); `retried` counts the runs that needed a retry, not the retries.
+
+```http
+GET /api/v1/stats/jobs?period=24h&at=2026-12-14T00:00:00Z
+```
+
+| `period` | Slot | Slots | Jobs | Top jobs | Schedule |
+|---|---|---|---|---|---|
+| `1h` | 1 minute | 60 | yes | yes | yes |
+| `6h` | 5 minutes | 72 | yes | yes | yes |
+| `24h` (default) | 1 hour | 24 | yes | yes | yes |
+| `7d` | 6 hours | 28 | yes | | yes |
+| `30d` | 1 day | 30 | yes | | |
+
+`at` is the start of the period, rounded down to a UTC slot; without it the last slot is the current one. For the period
+before, pass `since` minus the length of the period. A start after the latest period, or before what is kept (30 days of
+the job statistics, 24 hours of the top), is a `400`. A schedule has the runs that the retention has not deleted.
+
+```json
+{
+  "period": "24h",
+  "since": "2026-12-14T00:00:00Z",
+  "until": "2026-12-15T00:00:00Z",
+  "step_seconds": 3600,
+  "closed_until": "2026-12-15T00:00:00Z",
+  "totals": {
+    "completed": 9120, "failed": 14, "cancelled": 2, "retried": 31, "released": 0,
+    "duration_avg_seconds": 0.21, "duration_max_seconds": 14.2
+  },
+  "slots": [{ "at": "2026-12-14T00:00:00Z", "completed": 380 }]
+}
+```
+
+Every slot is there, the empty ones too, with the counts of `totals` (shortened above). A slot that ends after
+`closed_until` may still grow: while the scheduler stands still, some of its minutes are not counted until it catches up.
+
+Each instance caches an answer for a second, the top and the failing schedules for 15, and the `404` of a schedule for a
+second too. After a `503` wait for `Retry-After`.
 
 ## `/to/`
 

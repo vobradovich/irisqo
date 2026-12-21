@@ -1001,6 +1001,215 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+  /api/v1/schedules/{id}/stats:
+    get:
+      tags:
+      - schedules
+      summary: Get the statistics of a schedule over a period.
+      description: |-
+        Its finished runs by slots, of `1h` a minute, `6h` 5 minutes, `24h` an hour, `7d` 6 hours: only
+        the ones that the retention has not deleted. Cached for a second.
+      operationId: get_schedule_stats
+      parameters:
+      - name: id
+        in: path
+        description: The id of the schedule
+        required: true
+        schema:
+          type: string
+      - name: period
+        in: query
+        required: false
+        schema:
+          type: string
+          default: 24h
+          enum:
+          - 1h
+          - 6h
+          - 24h
+          - 7d
+      - name: at
+        in: query
+        description: The start of a past period, rounded down to a UTC slot. The latest period when absent.
+        required: false
+        schema:
+          type: string
+          format: date-time
+      responses:
+        '200':
+          description: The runs of the period
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScheduleStats'
+        '400':
+          description: Invalid parameters
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: No such schedule
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: 'The database failed or was too slow: retry after `Retry-After`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/stats/failing-schedules:
+    get:
+      tags:
+      - stats
+      summary: List the failing schedules.
+      description: |-
+        Up to 50 active schedules whose last finished run failed, the latest failure first. It looks at
+        the last 10 runs of each and skips the cancelled ones. Cached for 15 seconds.
+      operationId: list_failing_schedules
+      responses:
+        '200':
+          description: The failing schedules
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FailingSchedules'
+        '503':
+          description: 'The database failed or was too slow: retry after `Retry-After`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/stats/jobs:
+    get:
+      tags:
+      - stats
+      summary: Get the statistics of the finished jobs over a period.
+      description: |-
+        The jobs of the whole queue by slots: of `1h` a minute, `6h` 5 minutes, `24h` an hour, `7d`
+        6 hours, `30d` a day. Cached for a second.
+      operationId: get_job_stats
+      parameters:
+      - name: period
+        in: query
+        required: false
+        schema:
+          type: string
+          default: 24h
+          enum:
+          - 1h
+          - 6h
+          - 24h
+          - 7d
+          - 30d
+      - name: at
+        in: query
+        description: |-
+          The start of a past period, at most 30 days ago, rounded down to a UTC slot. The latest
+          period when absent.
+        required: false
+        schema:
+          type: string
+          format: date-time
+      responses:
+        '200':
+          description: The jobs of the period
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobStats'
+        '400':
+          description: Invalid parameters
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: 'The database failed or was too slow: retry after `Retry-After`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/stats/queue:
+    get:
+      tags:
+      - stats
+      summary: Get the statistics of the queue now.
+      description: Cached for a second.
+      operationId: get_queue_stats
+      responses:
+        '200':
+          description: The counts
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueueStats'
+        '503':
+          description: 'The database failed or was too slow: retry after `Retry-After`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/stats/top-jobs:
+    get:
+      tags:
+      - stats
+      summary: List the jobs of a period by duration or attempts.
+      description: |-
+        Up to 20 jobs, each once by its best run. Only of the closed minutes: the latest ones come a
+        little later. Cached for 15 seconds.
+      operationId: list_top_jobs
+      parameters:
+      - name: by
+        in: query
+        required: false
+        schema:
+          type: string
+          description: '`duration`: the longest jobs. `attempt`: those with the most attempts, only the ones tried again.'
+          default: duration
+          enum:
+          - duration
+          - attempt
+      - name: period
+        in: query
+        required: false
+        schema:
+          type: string
+          default: 24h
+          enum:
+          - 1h
+          - 6h
+          - 24h
+      - name: at
+        in: query
+        description: |-
+          The start of a past period, at most 24 hours ago, rounded down to a UTC slot. The latest
+          period when absent.
+        required: false
+        schema:
+          type: string
+          format: date-time
+      responses:
+        '200':
+          description: The jobs, best first
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TopJobs'
+        '400':
+          description: Invalid parameters
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: 'The database failed or was too slow: retry after `Retry-After`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/undeclared-flows:
     get:
       tags:
@@ -1369,6 +1578,34 @@ components:
           type: string
           description: The `cursor` of the next page, null on the last one.
           nullable: true
+    FailingSchedule:
+      type: object
+      description: A schedule whose last finished run failed.
+      required:
+      - schedule_id
+      - job_id
+      - failed_at
+      properties:
+        failed_at:
+          type: string
+          format: date-time
+        job_id:
+          type: integer
+          format: int64
+          description: The run that failed.
+        schedule_id:
+          type: string
+    FailingSchedules:
+      type: object
+      description: The schedules whose last finished run failed.
+      required:
+      - data
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/FailingSchedule'
+          maxItems: 50
     FlowKey:
       type: string
       description: 'The key of a flow: 1 to 128 characters of `a-z 0-9 . _ : -`, the first a letter or a digit.'
@@ -1504,6 +1741,44 @@ components:
           nullable: true
         url:
           type: string
+    JobCounts:
+      type: object
+      description: The finished jobs of a slot or of a period, by the time they finished.
+      required:
+      - completed
+      - failed
+      - cancelled
+      - retried
+      - released
+      - duration_avg_seconds
+      - duration_max_seconds
+      properties:
+        cancelled:
+          type: integer
+          format: int64
+        completed:
+          type: integer
+          format: int64
+        duration_avg_seconds:
+          type: number
+          format: double
+          description: Of the last attempt; null when no job has a duration.
+          nullable: true
+        duration_max_seconds:
+          type: number
+          format: double
+          nullable: true
+        failed:
+          type: integer
+          format: int64
+        released:
+          type: integer
+          format: int64
+          description: Jobs a stopping instance gave back.
+        retried:
+          type: integer
+          format: int64
+          description: Attempts that failed and were tried again.
     JobCreateRow:
       type: object
       required:
@@ -1832,6 +2107,92 @@ components:
           format: date-time
           description: When a `scheduled` or `retrying` job is due; since when the job is in any other status.
           nullable: true
+    JobSlot:
+      type: object
+      required:
+      - completed
+      - failed
+      - cancelled
+      - retried
+      - released
+      - duration_avg_seconds
+      - duration_max_seconds
+      - at
+      properties:
+        cancelled:
+          type: integer
+          format: int64
+        completed:
+          type: integer
+          format: int64
+        duration_avg_seconds:
+          type: number
+          format: double
+          description: Of the last attempt; null when no job has a duration.
+          nullable: true
+        duration_max_seconds:
+          type: number
+          format: double
+          nullable: true
+        failed:
+          type: integer
+          format: int64
+        released:
+          type: integer
+          format: int64
+          description: Jobs a stopping instance gave back.
+        retried:
+          type: integer
+          format: int64
+          description: Attempts that failed and were tried again.
+        at:
+          type: string
+          format: date-time
+          description: The start of the slot.
+    JobStats:
+      type: object
+      description: The finished jobs of a period.
+      required:
+      - period
+      - since
+      - until
+      - step_seconds
+      - closed_until
+      - totals
+      - slots
+      properties:
+        closed_until:
+          type: string
+          format: date-time
+          description: 'A slot that ends after this may still grow: `since` when no minute is closed yet.'
+        period:
+          type: string
+          description: |-
+            A period of the statistics, by slots: an hour by the minute, 6 hours by 5 minutes, 24 hours by
+            the hour, 7 days by 6 hours, 30 days by the day.
+          enum:
+          - 1h
+          - 6h
+          - 24h
+          - 7d
+          - 30d
+        since:
+          type: string
+          format: date-time
+        slots:
+          type: array
+          items:
+            $ref: '#/components/schemas/JobSlot'
+          description: The empty ones too.
+        step_seconds:
+          type: integer
+          format: int64
+        totals:
+          $ref: '#/components/schemas/JobCounts'
+        until:
+          type: string
+          format: date-time
+          description: 'The end of the last slot: of the latest period, after now.'
     JobStatus:
       type: string
       description: The state of a job.
@@ -1895,6 +2256,125 @@ components:
         type:
           type: string
           nullable: true
+    QueueStats:
+      type: object
+      description: 'The queue now: its jobs by state.'
+      required:
+      - at
+      - scheduled
+      - waiting
+      - enqueued
+      - processing
+      - lag_seconds
+      - instances
+      properties:
+        at:
+          type: string
+          format: date-time
+          description: When it was counted.
+        enqueued:
+          type: integer
+          format: int64
+          description: Jobs ready for a worker.
+        instances:
+          type: integer
+          format: int64
+          description: Instances not stopped.
+        lag_seconds:
+          type: number
+          format: double
+          description: How long the oldest job ready for a worker has waited, 0 when none; `waiting` is no lag.
+        processing:
+          type: integer
+          format: int64
+        scheduled:
+          type: integer
+          format: int64
+          description: Jobs that wait for their time, the retries too.
+        waiting:
+          type: integer
+          format: int64
+          description: Jobs that wait for a place in their flow.
+    RunCounts:
+      type: object
+      description: The finished runs of a slot or of a period, by the time they were due.
+      required:
+      - completed
+      - failed
+      - cancelled
+      - manual
+      - retried
+      - duration_avg_seconds
+      - duration_max_seconds
+      properties:
+        cancelled:
+          type: integer
+          format: int64
+        completed:
+          type: integer
+          format: int64
+        duration_avg_seconds:
+          type: number
+          format: double
+          description: Of the last attempt; null when no run has a duration.
+          nullable: true
+        duration_max_seconds:
+          type: number
+          format: double
+          nullable: true
+        failed:
+          type: integer
+          format: int64
+        manual:
+          type: integer
+          format: int64
+          description: Runs now, whatever their outcome; not in the counts above.
+        retried:
+          type: integer
+          format: int64
+          description: Runs that needed a retry, not the retries.
+    RunSlot:
+      type: object
+      required:
+      - completed
+      - failed
+      - cancelled
+      - manual
+      - retried
+      - duration_avg_seconds
+      - duration_max_seconds
+      - at
+      properties:
+        cancelled:
+          type: integer
+          format: int64
+        completed:
+          type: integer
+          format: int64
+        duration_avg_seconds:
+          type: number
+          format: double
+          description: Of the last attempt; null when no run has a duration.
+          nullable: true
+        duration_max_seconds:
+          type: number
+          format: double
+          nullable: true
+        failed:
+          type: integer
+          format: int64
+        manual:
+          type: integer
+          format: int64
+          description: Runs now, whatever their outcome; not in the counts above.
+        retried:
+          type: integer
+          format: int64
+          description: Runs that needed a retry, not the retries.
+        at:
+          type: string
+          format: date-time
+          description: The start of the slot.
     ScheduleRow:
       type: object
       required:
@@ -1929,6 +2409,98 @@ components:
           type: string
           format: date-time
           nullable: true
+    ScheduleStats:
+      type: object
+      description: The finished runs of a schedule in a period.
+      required:
+      - period
+      - since
+      - until
+      - step_seconds
+      - totals
+      - slots
+      properties:
+        period:
+          type: string
+          enum:
+          - 1h
+          - 6h
+          - 24h
+          - 7d
+        since:
+          type: string
+          format: date-time
+        slots:
+          type: array
+          items:
+            $ref: '#/components/schemas/RunSlot'
+          description: The empty ones too.
+        step_seconds:
+          type: integer
+          format: int64
+        totals:
+          $ref: '#/components/schemas/RunCounts'
+        until:
+          type: string
+          format: date-time
+          description: 'The end of the last slot: of the latest period, after now.'
+    TopJob:
+      type: object
+      description: A finished run of a job.
+      required:
+      - id
+      - status
+      - attempt
+      - duration_seconds
+      properties:
+        attempt:
+          type: integer
+          format: int32
+          description: The attempt that finished it, from 0.
+        duration_seconds:
+          type: number
+          format: double
+          description: Of that attempt.
+        id:
+          type: integer
+          format: int64
+        meta:
+          $ref: '#/components/schemas/JobMeta'
+        status:
+          $ref: '#/components/schemas/JobStatus'
+    TopJobs:
+      type: object
+      description: The first 20 jobs of a period.
+      required:
+      - by
+      - period
+      - since
+      - until
+      - data
+      properties:
+        by:
+          type: string
+          enum:
+          - duration
+          - attempt
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/TopJob'
+          maxItems: 20
+        period:
+          type: string
+          enum:
+          - 1h
+          - 6h
+          - 24h
+        since:
+          type: string
+          format: date-time
+        until:
+          type: string
+          format: date-time
+          description: 'The end of the last slot: of the latest period, after now.'
     UndeclaredFlowRow:
       type: object
       description: |-

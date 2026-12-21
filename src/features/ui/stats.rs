@@ -18,35 +18,13 @@ use super::{
 };
 use crate::{
     db::jobview::JobStatus,
-    db::stats::{self, FailedSchedule, SlotRow, TopBy, TopJob},
-    models::{AppState, Error, JobMeta},
+    db::stats::{FailedSchedule, STATS_KEPT, TOP_KEPT, TopBy, TopJob},
+    features::stats::{Period, Slots, Totals},
+    models::{AppState, Error},
 };
 
-/// The period of the page: an hour by the minute, 6 hours by 5 minutes, 24 hours by the hour,
-/// 7 or 30 days by the day.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum Period {
-    Hour,
-    SixHours,
-    #[default]
-    Day,
-    Week,
-    Month,
-}
-
+/// What only the pages know of a period.
 impl Period {
-    const ALL: [Period; 5] = [
-        Period::Hour,
-        Period::SixHours,
-        Period::Day,
-        Period::Week,
-        Period::Month,
-    ];
-
-    /// The periods of a schedule: its completed runs are kept 7 days.
-    pub(super) const SCHEDULE: [Period; 4] =
-        [Period::Hour, Period::SixHours, Period::Day, Period::Week];
-
     /// The period and the start of a past one (`at`, RFC 3339) of the query; an invalid value is
     /// ignored.
     pub(super) fn parse(query: Option<&str>, periods: &[Period]) -> (Self, Option<DateTime<Utc>>) {
@@ -84,24 +62,6 @@ impl Period {
         }
     }
 
-    /// The tops of jobs are of 24 hours at most: `stats_top` keeps a day.
-    const fn has_tops(self) -> bool {
-        match self {
-            Period::Hour | Period::SixHours | Period::Day => true,
-            Period::Week | Period::Month => false,
-        }
-    }
-
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Period::Hour => "1h",
-            Period::SixHours => "6h",
-            Period::Day => "24h",
-            Period::Week => "7d",
-            Period::Month => "30d",
-        }
-    }
-
     pub(super) const fn label(self) -> &'static str {
         match self {
             Period::Hour => "1 hour",
@@ -109,17 +69,6 @@ impl Period {
             Period::Day => "24 hours",
             Period::Week => "7 days",
             Period::Month => "30 days",
-        }
-    }
-
-    /// The width of a bar and the number of bars.
-    pub(super) const fn slots(self) -> (Duration, i32) {
-        match self {
-            Period::Hour => (Duration::minutes(1), 60),
-            Period::SixHours => (Duration::minutes(5), 72),
-            Period::Day => (Duration::hours(1), 24),
-            Period::Week => (Duration::hours(6), 28),
-            Period::Month => (Duration::days(1), 30),
         }
     }
 
@@ -131,81 +80,20 @@ impl Period {
             Period::Month => at.format("%b %d").to_string(),
         }
     }
-
-    /// The start of the first bar: `at`, a past period, or the latest one when `at` is not before it.
-    pub(super) fn since(self, now: DateTime<Utc>, at: Option<DateTime<Utc>>) -> DateTime<Utc> {
-        let latest = self.latest(now);
-        at.map_or(latest, |at| {
-            let (step, _) = self.slots();
-            at.duration_trunc(step).unwrap_or(at).min(latest)
-        })
-    }
-
-    /// The start of the latest period: its last bar is the current one, the minutes not closed
-    /// yet counted live.
-    pub(super) fn latest(self, now: DateTime<Utc>) -> DateTime<Utc> {
-        let (step, n) = self.slots();
-        now.duration_trunc(step).unwrap_or(now) + step - step * n
-    }
-}
-
-/// Finished jobs of a bar or of the period.
-#[derive(Debug, Clone, Default)]
-pub struct Totals {
-    pub completed: i64,
-    pub failed: i64,
-    pub cancelled: i64,
-    pub retried: i64,
-    pub released: i64,
-    /// Runs of a schedule made by a run now, whatever their outcome; none in the queue stats.
-    pub manual: i64,
-    dur_sum: f64,
-    dur_count: i64,
-    dur_max: f64,
 }
 
 impl Totals {
-    pub(super) fn add(&mut self, row: &SlotRow) {
-        // every column: a new one of `stats` must be added here or ignored by name
-        let SlotRow {
-            slot: _,
-            completed,
-            failed,
-            cancelled,
-            retried,
-            released,
-            dur_sum,
-            dur_count,
-            dur_max,
-        } = row;
-        self.completed += completed;
-        self.failed += failed;
-        self.cancelled += cancelled;
-        self.retried += retried;
-        self.released += released;
-        self.dur_sum += dur_sum;
-        self.dur_count += dur_count;
-        self.dur_max = self.dur_max.max(*dur_max);
-    }
-
     pub fn total(&self) -> i64 {
         self.completed + self.failed + self.cancelled + self.manual
     }
 
     /// The average duration of the jobs that have one.
     pub fn avg(&self) -> String {
-        if self.dur_count == 0 {
-            return "-".to_owned();
-        }
-        #[allow(clippy::cast_precision_loss)]
-        elapsed(self.dur_sum / self.dur_count as f64)
+        self.avg_seconds().map_or_else(|| "-".to_owned(), elapsed)
     }
 
     pub fn max(&self) -> String {
-        if self.dur_count == 0 {
-            return "-".to_owned();
-        }
-        elapsed(self.dur_max)
+        self.max_seconds().map_or_else(|| "-".to_owned(), elapsed)
     }
 }
 
@@ -279,7 +167,7 @@ pub(super) fn when(at: DateTime<Utc>, step: Duration) -> String {
 const BAR_STEP: u32 = 10;
 const CHART_HEIGHT: f64 = 100.0;
 
-/// `open_from`: where the closed buckets end, for the latest period; `href`: the page of a
+/// `open_from`: where the closed buckets end; `href`: the page of a
 /// shorter period from its start.
 fn bars(
     slots: &[(DateTime<Utc>, Totals)],
@@ -325,29 +213,6 @@ fn bars(
             }
         })
         .collect()
-}
-
-/// The bars of a period from its rows, each with the runs now of it (none on Stats), and their sum.
-pub(super) fn fill<'a>(
-    period: Period,
-    since: DateTime<Utc>,
-    rows: impl IntoIterator<Item = (&'a SlotRow, i64)>,
-) -> (Vec<(DateTime<Utc>, Totals)>, Totals) {
-    let (step, n) = period.slots();
-    let mut slots: Vec<(DateTime<Utc>, Totals)> = (0..n)
-        .map(|i| (since + step * i, Totals::default()))
-        .collect();
-    let mut totals = Totals::default();
-    for (row, manual) in rows {
-        let slot = (row.slot - since).num_seconds() / step.num_seconds();
-        if let Some((_, t)) = usize::try_from(slot).ok().and_then(|i| slots.get_mut(i)) {
-            for t in [t, &mut totals] {
-                t.add(row);
-                t.manual += manual;
-            }
-        }
-    }
-    (slots, totals)
 }
 
 /// The chart of a period (`partials/chart.html`): its bars and the times under them.
@@ -467,7 +332,7 @@ pub struct TopJobView {
 }
 
 impl TopJobView {
-    fn new(job: TopJob) -> Self {
+    fn new(job: &TopJob) -> Self {
         let TopJob {
             id,
             duration,
@@ -475,20 +340,19 @@ impl TopJobView {
             status,
             meta,
         } = job;
-        let meta = meta.map(JobMeta::from);
         let (method, url) = meta
             .as_ref()
             .map(|meta| method_url(&meta.sink))
             .unwrap_or_default();
         // a job deleted since its run has no retry policy left: its attempt alone
         let max = meta.as_ref().map(|meta| max_attempts(meta.retry));
-        let (attempt, segments) = attempts(attempt, max);
+        let (attempt, segments) = attempts(*attempt, max);
         TopJobView {
-            id,
-            took: elapsed(duration),
+            id: *id,
+            took: elapsed(*duration),
             attempt,
             segments,
-            status: JobStatus::from(status),
+            status: *status,
             method,
             url,
         }
@@ -508,7 +372,7 @@ pub struct StatsPage {
     chart: Chart,
     /// None: a period longer than a day, or older than `stats_top` keeps.
     tops: Option<Tops>,
-    failed_schedules: Vec<FailedSchedule>,
+    failed_schedules: Arc<Vec<FailedSchedule>>,
 }
 
 pub struct Tops {
@@ -525,45 +389,27 @@ async fn load(
     let since = period.since(now, at);
     let past = since < period.latest(now);
     let (step, n) = period.slots();
-    let until = since + step * n;
-    // the latest period: the closed buckets up to the tail, the tail from there
-    let counts = async {
-        let tail = if past {
-            None
-        } else {
-            Some(state.stats_tail.get(&state.pool).await?)
-        };
-        let closed_until = tail.as_ref().map_or(until, |t| t.since.clamp(since, until));
-        let rows = stats::slots(&state.pool, since, step, closed_until).await?;
-        Ok::<_, Error>((tail, rows))
-    };
-    let kept = now - stats::TOP_KEPT;
+    let (db, stats) = (&state.pool, &state.stats);
     let tops = async {
-        if !period.has_tops() || since < kept {
+        if !Period::TOP.contains(&period) || since < now - TOP_KEPT {
             return Ok(None);
         }
-        // the tops are of the bars: the minutes closed after the last bar are left for the next
         let (slowest, retried) = tokio::try_join!(
-            stats::top_jobs(&state.pool, since, until, TopBy::Duration),
-            stats::top_jobs(&state.pool, since, until, TopBy::Attempt),
+            stats.top_jobs(db, TopBy::Duration, period, since),
+            stats.top_jobs(db, TopBy::Attempt, period, since),
         )?;
+        let view = |jobs: &[TopJob]| jobs.iter().map(TopJobView::new).collect();
         Ok::<_, Error>(Some(Tops {
-            slowest: slowest.into_iter().map(TopJobView::new).collect(),
-            retried: retried
-                .into_iter()
-                .filter(|job| job.attempt > 0)
-                .map(TopJobView::new)
-                .collect(),
+            slowest: view(&slowest),
+            retried: view(&retried),
         }))
     };
-    let ((tail, rows), tops, failed_schedules) =
-        tokio::try_join!(counts, tops, stats::failed_schedules(&state.pool))?;
-    let tail_rows = tail.as_ref().map_or(&[][..], |t| t.rows.as_slice());
-    let (slots, totals) = fill(
-        period,
-        since,
-        rows.iter().chain(tail_rows).map(|row| (row, 0)),
-    );
+    let (jobs, tops, failed_schedules) = tokio::try_join!(
+        stats.jobs(db, period, since),
+        tops,
+        stats.failing_schedules(db),
+    )?;
+    let Slots { slots, totals } = &jobs.slots;
     let range = if past {
         when(since, step * n)
     } else {
@@ -572,9 +418,9 @@ async fn load(
     let chart = Chart::new(
         ChartOf::Jobs,
         &range,
-        &slots,
+        slots,
         period,
-        tail.as_ref().map(|t| t.since),
+        Some(jobs.closed_until),
         |p, at| href(p, Some(at)),
     );
     Ok(StatsPage {
@@ -587,18 +433,13 @@ async fn load(
                 current: p == period && !past,
             })
             .collect(),
-        steps: steps(period, since, now, kept_stats(), |at| href(period, at)),
+        steps: steps(period, since, now, STATS_KEPT, |at| href(period, at)),
         range,
         chart,
-        totals,
+        totals: totals.clone(),
         tops,
         failed_schedules,
     })
-}
-
-/// How far back `stats` goes, as the earliest period the arrows reach.
-fn kept_stats() -> Duration {
-    Duration::from_std(stats::STATS_KEPT).unwrap_or(Duration::days(30))
 }
 
 pub async fn stats_page(State(state): State<Arc<AppState>>, RawQuery(query): RawQuery) -> Response {
@@ -612,6 +453,7 @@ pub async fn stats_page(State(state): State<Arc<AppState>>, RawQuery(query): Raw
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::stats::SlotRow;
 
     fn row(completed: i64, failed: i64) -> SlotRow {
         SlotRow {
@@ -625,39 +467,6 @@ mod tests {
             dur_count: 0,
             dur_max: 0.0,
         }
-    }
-
-    #[test]
-    fn the_latest_bars_end_with_the_current_one() {
-        let at = |s: &str| s.parse::<DateTime<Utc>>().expect("time");
-        let now = at("2026-12-15T10:30:20Z");
-        // the last bar holds 10:30
-        assert_eq!(Period::Hour.since(now, None), at("2026-12-15T09:31:00Z"));
-        assert_eq!(
-            Period::SixHours.since(now, None),
-            at("2026-12-15T04:35:00Z")
-        );
-        assert_eq!(Period::Day.since(now, None), at("2026-12-14T11:00:00Z"));
-        assert_eq!(Period::Week.since(now, None), at("2026-12-08T12:00:00Z"));
-    }
-
-    #[test]
-    fn a_past_period_starts_at_its_bar_and_one_after_the_latest_is_the_latest() {
-        let at = |s: &str| s.parse::<DateTime<Utc>>().expect("time");
-        let now = at("2026-12-15T10:30:20Z");
-        assert_eq!(
-            Period::Day.since(now, Some(at("2026-12-10T00:00:00Z"))),
-            at("2026-12-10T00:00:00Z")
-        );
-        // cut to its step
-        assert_eq!(
-            Period::Hour.since(now, Some(at("2026-12-10T05:07:30Z"))),
-            at("2026-12-10T05:07:00Z")
-        );
-        assert_eq!(
-            Period::Day.since(now, Some(at("2026-12-15T09:00:00Z"))),
-            Period::Day.since(now, None)
-        );
     }
 
     #[test]
