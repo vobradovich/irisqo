@@ -397,9 +397,23 @@ paths:
     get:
       tags:
       - instances
-      summary: A page of the instances, newest id first.
+      summary: List the instances.
+      description: The last started first.
       operationId: list_instances
       parameters:
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          description: '`live`: the `running` and the `stale` ones.'
+          default: all
+          enum:
+          - live
+          - running
+          - stale
+          - stopped
+          - all
       - name: cursor
         in: query
         description: The `next_cursor` of the previous page.
@@ -1028,7 +1042,7 @@ paths:
           - 6h
           - 24h
           - 7d
-      - name: at
+      - name: since
         in: query
         description: The start of a past period, rounded down to a UTC slot. The latest period when absent.
         required: false
@@ -1104,7 +1118,7 @@ paths:
           - 24h
           - 7d
           - 30d
-      - name: at
+      - name: since
         in: query
         description: |-
           The start of a past period, at most 30 days ago, rounded down to a UTC slot. The latest
@@ -1182,7 +1196,7 @@ paths:
           - 1h
           - 6h
           - 24h
-      - name: at
+      - name: since
         in: query
         description: |-
           The start of a past period, at most 24 hours ago, rounded down to a UTC slot. The latest
@@ -1684,20 +1698,50 @@ components:
       - unknown
     InstanceRow:
       type: object
-      description: Row entity for `instances` queries.
+      description: An irisqo process.
       required:
       - instance_id
+      - version
+      - roles
+      - status
+      - started_at
       - seen_at
+      - stopped_at
+      - processing
       properties:
         instance_id:
           type: string
+        processing:
+          type: integer
+          format: int64
+          description: The jobs it holds now.
+        roles:
+          type: array
+          items:
+            type: string
+          description: 'What it runs: `api`, `ui`, `worker`, `scheduler`, `retention`.'
         seen_at:
           type: string
           format: date-time
+          description: The last heartbeat.
+        started_at:
+          type: string
+          format: date-time
+        status:
+          $ref: '#/components/schemas/InstanceStatus'
         stopped_at:
           type: string
           format: date-time
           nullable: true
+        version:
+          type: string
+    InstanceStatus:
+      type: string
+      description: '`stale`: not stopped, but over 10 seconds without a heartbeat.'
+      enum:
+      - running
+      - stale
+      - stopped
     JobCallback:
       type: object
       description: 'The request that irisqo makes when the job reaches its outcome: `meta.callback` of the job.'
@@ -2156,7 +2200,6 @@ components:
       - period
       - since
       - until
-      - step_seconds
       - closed_until
       - totals
       - slots
@@ -2184,9 +2227,6 @@ components:
           items:
             $ref: '#/components/schemas/JobSlot'
           description: The empty ones too.
-        step_seconds:
-          type: integer
-          format: int64
         totals:
           $ref: '#/components/schemas/JobCounts'
         until:
@@ -2416,7 +2456,6 @@ components:
       - period
       - since
       - until
-      - step_seconds
       - totals
       - slots
       properties:
@@ -2435,9 +2474,6 @@ components:
           items:
             $ref: '#/components/schemas/RunSlot'
           description: The empty ones too.
-        step_seconds:
-          type: integer
-          format: int64
         totals:
           $ref: '#/components/schemas/RunCounts'
         until:
@@ -2472,17 +2508,11 @@ components:
       type: object
       description: The first 20 jobs of a period.
       required:
-      - by
       - period
       - since
       - until
       - data
       properties:
-        by:
-          type: string
-          enum:
-          - duration
-          - attempt
         data:
           type: array
           items:

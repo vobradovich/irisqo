@@ -399,13 +399,19 @@ CREATE INDEX ix_history_retried ON history (at) WHERE kind IN ('retried', 'relea
 closes the bucket after `bucket + span` of the last one (none: the last one due) and deletes what is past its period.
 A tick repeats it while buckets are due, starting none after 1 s; each is its own transaction.
 
-The API and the UI read the statistics through one cache per instance (`features::stats::Stats`): requests for the same
-period share one read, served for 1 s (the tops and the failing schedules 15 s, a failure 1 s). It keeps up to 256
-periods of each kind besides those being read; past that the oldest go. Every statement has a `statement_timeout` of 5 s.
+The API and the UI share one cache per instance (`features::stats::Stats`): requests for the same key at once share one
+read. A result is cached for 1 s, or 15 s for the top jobs, the failing schedules and the results of the instances; a
+failure for 1 s, or 15 s for the results of the instances.
+
+Each kind keeps up to 256 keys besides those being read: the expired ones go first, then the oldest. Every statement has
+a `statement_timeout` of 5 s.
 
 `db::stats::tail`: the minutes after the last closed bucket (5 at most), counted on request from `processed` and
 `history`. After a longer stop of the scheduler the minutes between are in neither until it closes them: `closed_until`
 is the end of the last closed bucket, none when there is none; the API answers `since` then.
+
+`db::stats::instance_results`: the results of the last 24 hours by instance, for the Instances page. It reads every job
+finished in that time; when it fails, the page shows a dash.
 
 `db::stats::failed_schedules`: the active schedules whose newest finished run of their last 10 failed.
 

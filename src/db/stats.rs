@@ -1,4 +1,4 @@
-use std::{sync::LazyLock, time::Duration};
+use std::{collections::HashMap, sync::LazyLock, time::Duration};
 
 use chrono::{DateTime, Utc};
 use sqlx::{Acquire, PgConnection, PgExecutor, types::Json};
@@ -318,9 +318,8 @@ fn top_sql(by: TopBy) -> String {
 static TOP_BY_DURATION: LazyLock<String> = LazyLock::new(|| top_sql(TopBy::Duration));
 static TOP_BY_ATTEMPT: LazyLock<String> = LazyLock::new(|| top_sql(TopBy::Attempt));
 
-// what a top of jobs is ranked by: no doc comment, it would describe `by` in the API
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "snake_case")]
+/// What a top of jobs is ranked by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TopBy {
     #[default]
     Duration,
@@ -423,6 +422,32 @@ pub async fn failed_schedules(db: impl PgExecutor<'_>) -> Result<Vec<FailedSched
     WHERE l.status = 'failed' AND NOT s.paused AND s.next_at IS NOT NULL
     ORDER BY l.at DESC, s.schedule_id LIMIT 50";
     Ok(sqlx::query_as(SQL).fetch_all(db).await?)
+}
+
+/// The results of an instance in the last 24 hours.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InstanceResults {
+    pub completed: i64,
+    pub failed: i64,
+}
+
+/// By the id of the instance, none without a result. It reads every job finished in 24 hours: read
+/// it through the cache.
+pub async fn instance_results(
+    db: impl PgExecutor<'_>,
+) -> Result<HashMap<String, InstanceResults>, Error> {
+    const SQL: &str = "
+    SELECT instance_id,
+        count(*) FILTER (WHERE status = 'completed') AS completed,
+        count(*) FILTER (WHERE status = 'failed') AS failed
+    FROM processed
+    WHERE status IN ('completed', 'failed') AND at > now() - interval '24 hours'
+    GROUP BY instance_id";
+    let rows: Vec<(String, i64, i64)> = sqlx::query_as(SQL).fetch_all(db).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, completed, failed)| (id, InstanceResults { completed, failed }))
+        .collect())
 }
 
 /// The finished runs of a schedule summed by a slot of a chart: a run now apart.

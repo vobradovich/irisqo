@@ -524,3 +524,117 @@ async fn a_run_that_finishes_during_a_declaration_does_not_continue_the_old_sche
     assert_eq!(next_id, Some(new_run));
     Ok(())
 }
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn instances_api_lists_state_and_work(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    // by start: c, b, a; not by id
+    sqlx::query(
+        "INSERT INTO instances (instance_id, roles, version, started_at, seen_at, stopped_at) VALUES
+            ('x:c', '{worker,api}', '2', now(), now(), NULL),
+            ('z:b', '{worker}', '1', now() - interval '1 hour', now() - interval '20 seconds', NULL),
+            ('y:a', '{ui}', '1', now() - interval '2 hours', now() - interval '1 hour', now() - interval '1 hour')",
+    )
+    .execute(&pool)
+    .await?;
+    let ids = common::insert_enqueued(&pool, 2).await;
+    sqlx::query(
+        "INSERT INTO claimed (id, attempt, instance_id, until)
+        SELECT id, 0, 'x:c', now() + interval '1 minute' FROM unnest($1::bigint[]) AS id",
+    )
+    .bind(&ids)
+    .execute(&pool)
+    .await?;
+    let get = async |query: &str| {
+        let url = format!("http://{addr}/api/v1/instances{query}");
+        common::send_json(&state, Method::GET, &url, "").await
+    };
+    let listed = |page: &serde_json::Value| -> Vec<(String, String, i64)> {
+        let rows = page["data"].as_array().expect("data");
+        rows.iter()
+            .map(|row| {
+                let text = |field: &str| row[field].as_str().expect("text").to_owned();
+                let processing = row["processing"].as_i64().expect("number");
+                (text("instance_id"), text("status"), processing)
+            })
+            .collect()
+    };
+    let row = |id: &str, status: &str, n| (id.to_owned(), status.to_owned(), n);
+    let (status, page) = get("").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        listed(&page),
+        [
+            row("x:c", "running", 2),
+            row("z:b", "stale", 0),
+            row("y:a", "stopped", 0)
+        ]
+    );
+    assert_eq!(
+        page["data"][0]["roles"],
+        serde_json::json!(["worker", "api"])
+    );
+    assert_eq!(page["data"][0]["version"], "2");
+    assert!(page["data"][0]["started_at"].is_string());
+
+    let (_, page) = get("?limit=1&status=live").await;
+    let next = page["next_cursor"]
+        .as_str()
+        .expect("a next page")
+        .to_owned();
+    let (_, page) = get(&format!("?limit=1&status=live&cursor={next}")).await;
+    assert_eq!(page["cursor"], next);
+    assert_eq!(listed(&page), [row("z:b", "stale", 0)]);
+    assert!(page["next_cursor"].is_null(), "the stopped one is left out");
+
+    for (status, id) in [("running", "x:c"), ("stale", "z:b"), ("stopped", "y:a")] {
+        let (_, page) = get(&format!("?status={status}")).await;
+        let rows = listed(&page);
+        assert_eq!(rows.len(), 1, "{status}");
+        assert_eq!((rows[0].0.as_str(), rows[0].1.as_str()), (id, status));
+    }
+    for (query, parameter) in [("?status=dead", "status"), ("?cursor=x:c", "cursor")] {
+        let (status, problem) = get(query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+        assert_eq!(problem["errors"][0]["parameter"], parameter);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn instances_api_pages_past_deleted_one(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    // a microsecond apart, two at the same time
+    sqlx::query(
+        "INSERT INTO instances (instance_id, roles, version, started_at)
+        SELECT id, '{worker}', '1', now() - n * interval '1 microsecond'
+        FROM (VALUES ('a', 0), ('b', 1), ('d', 2), ('c', 2), ('e', 3)) AS v(id, n)",
+    )
+    .execute(&pool)
+    .await?;
+    let mut listed = Vec::new();
+    let mut query = "?limit=1".to_owned();
+    loop {
+        let url = format!("http://{addr}/api/v1/instances{query}");
+        let (status, page) = common::send_json(&state, Method::GET, &url, "").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let id = page["data"][0]["instance_id"]
+            .as_str()
+            .expect("a row")
+            .to_owned();
+        // as the retention does between two pages
+        sqlx::query("DELETE FROM instances WHERE instance_id = $1")
+            .bind(&id)
+            .execute(&pool)
+            .await?;
+        listed.push(id);
+        match page["next_cursor"].as_str() {
+            Some(next) => query = format!("?limit=1&cursor={next}"),
+            None => break,
+        }
+    }
+    assert_eq!(listed, ["a", "b", "d", "c", "e"]);
+    Ok(())
+}

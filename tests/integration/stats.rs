@@ -423,10 +423,14 @@ async fn job_stats_api_sums_closed_and_live_minutes_by_slot(pool: PgPool) -> any
         let (status, stats) = get(&state, addr, &format!("stats/jobs?period={period}")).await;
         assert_eq!(status, StatusCode::OK, "{stats}");
         assert_eq!(stats["period"], period);
-        assert_eq!(stats["step_seconds"], step, "{period}");
         let rows = stats["slots"].as_array().expect("slots");
         assert_eq!(rows.len(), slots, "{period}: the empty ones too");
         assert_eq!(rows[0]["at"], stats["since"], "{period}");
+        assert_eq!(
+            time(&rows[1]["at"]) - time(&rows[0]["at"]),
+            chrono::Duration::seconds(step),
+            "{period}"
+        );
         let (since, until) = (time(&stats["since"]), time(&stats["until"]));
         assert_eq!(
             until - since,
@@ -460,7 +464,7 @@ async fn job_stats_api_sums_closed_and_live_minutes_by_slot(pool: PgPool) -> any
     // a past day without jobs, from a time inside of a slot
     let day = Utc::now() - chrono::Duration::days(5);
     let at = day.format("%Y-%m-%dT05:07:30Z");
-    let (status, stats) = get(&state, addr, &format!("stats/jobs?at={at}")).await;
+    let (status, stats) = get(&state, addr, &format!("stats/jobs?since={at}")).await;
     assert_eq!(status, StatusCode::OK, "{stats}");
     assert_eq!(stats["since"], day.format("%Y-%m-%dT05:00:00Z").to_string());
     assert_eq!(stats["closed_until"], stats["until"], "all closed");
@@ -494,7 +498,7 @@ async fn job_stats_api_counts_open_minutes_of_past_period(pool: PgPool) -> anyho
         .await?;
     let since = minute - chrono::Duration::hours(1);
     let path = format!(
-        "stats/jobs?period=1h&at={}",
+        "stats/jobs?period=1h&since={}",
         since.format("%Y-%m-%dT%H:%M:%SZ")
     );
     let (status, stats) = get(&state, addr, &path).await;
@@ -587,10 +591,7 @@ async fn top_jobs_api_ranks_runs_by_duration_or_attempt(pool: PgPool) -> anyhow:
     };
     let (status, top) = get(&state, addr, "stats/top-jobs").await;
     assert_eq!(status, StatusCode::OK, "{top}");
-    assert_eq!(
-        (&top["by"], &top["period"]),
-        (&"duration".into(), &"24h".into())
-    );
+    assert_eq!(top["period"], "24h");
     assert_eq!(ranked(&top), [999, ids[0], ids[1]]);
     assert!(top["data"][0].get("meta").is_none(), "the job is deleted");
     assert_eq!(top["data"][1]["status"], "completed");
@@ -658,10 +659,10 @@ async fn stats_api_refuses_wrong_period(pool: PgPool) -> anyhow::Result<()> {
         ("stats/top-jobs?period=7d".to_owned(), "period"),
         ("schedules/x/stats?period=30d".to_owned(), "period"),
         ("stats/top-jobs?by=url".to_owned(), "by"),
-        ("stats/jobs?at=yesterday".to_owned(), "at"),
-        (format!("stats/jobs?at={}", ago(-1)), "at"),
-        (format!("stats/jobs?at={}", ago(31)), "at"),
-        (format!("stats/top-jobs?at={}", ago(2)), "at"),
+        ("stats/jobs?since=yesterday".to_owned(), "since"),
+        (format!("stats/jobs?since={}", ago(-1)), "since"),
+        (format!("stats/jobs?since={}", ago(31)), "since"),
+        (format!("stats/top-jobs?since={}", ago(2)), "since"),
     ] {
         let (status, problem) = get(&state, addr, &path).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");

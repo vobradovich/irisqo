@@ -22,7 +22,7 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// `period` and `at` of a request: the period and the start of its first slot.
+/// `period` and `since` of a request: the period and the start of its first slot.
 fn read_period(
     p: &mut Params<'_>,
     periods: &[Period],
@@ -33,19 +33,19 @@ fn read_period(
         .one_of("period", periods, Period::as_str)
         .unwrap_or_default();
     let latest = period.latest(now);
-    let at = p.parse(
-        "at",
+    let since = p.parse(
+        "since",
         "must be an RFC 3339 time, as 2026-12-14T00:00:00Z",
-        |at| DateTime::parse_from_rfc3339(at).ok(),
+        |since| DateTime::parse_from_rfc3339(since).ok(),
     );
-    let Some(at) = at else {
+    let Some(since) = since else {
         return (period, latest);
     };
-    let since = period.cut(at.to_utc());
+    let since = period.cut(since.to_utc());
     let shown = |at: DateTime<Utc>| at.format("%Y-%m-%dT%H:%M:%SZ");
     if since > latest {
         p.error(
-            "at",
+            "since",
             format!(
                 "must not be after {}, the start of the latest period",
                 shown(latest)
@@ -56,7 +56,7 @@ fn read_period(
         && since < oldest
     {
         p.error(
-            "at",
+            "since",
             format!(
                 "must not be before {}: older ones are not kept",
                 shown(oldest)
@@ -74,13 +74,13 @@ pub(crate) struct JobsPeriod {
     /// The start of a past period, at most 30 days ago, rounded down to a UTC slot. The latest
     /// period when absent.
     #[param(required = false, nullable = false)]
-    at: DateTime<Utc>,
+    since: DateTime<Utc>,
 }
 
 impl FromQuery for JobsPeriod {
     fn from_query(p: &mut Params<'_>) -> Self {
-        let (period, at) = read_period(p, &Period::ALL, Some(stats::STATS_KEPT));
-        JobsPeriod { period, at }
+        let (period, since) = read_period(p, &Period::ALL, Some(stats::STATS_KEPT));
+        JobsPeriod { period, since }
     }
 }
 
@@ -94,7 +94,7 @@ pub(crate) struct TopPeriod {
     /// The start of a past period, at most 24 hours ago, rounded down to a UTC slot. The latest
     /// period when absent.
     #[param(required = false, nullable = false)]
-    at: DateTime<Utc>,
+    since: DateTime<Utc>,
 }
 
 impl FromQuery for TopPeriod {
@@ -102,8 +102,8 @@ impl FromQuery for TopPeriod {
         let by = p
             .one_of("by", &TopBy::ALL, TopBy::as_str)
             .unwrap_or_default();
-        let (period, at) = read_period(p, &Period::TOP, Some(stats::TOP_KEPT));
-        TopPeriod { by, period, at }
+        let (period, since) = read_period(p, &Period::TOP, Some(stats::TOP_KEPT));
+        TopPeriod { by, period, since }
     }
 }
 
@@ -114,14 +114,14 @@ pub(crate) struct RunsPeriod {
     period: Period,
     /// The start of a past period, rounded down to a UTC slot. The latest period when absent.
     #[param(required = false, nullable = false)]
-    at: DateTime<Utc>,
+    since: DateTime<Utc>,
 }
 
 impl FromQuery for RunsPeriod {
     fn from_query(p: &mut Params<'_>) -> Self {
         // no limit back: how long the runs are kept is an option of the retention
-        let (period, at) = read_period(p, &Period::SCHEDULE, None);
-        RunsPeriod { period, at }
+        let (period, since) = read_period(p, &Period::SCHEDULE, None);
+        RunsPeriod { period, since }
     }
 }
 
@@ -246,7 +246,6 @@ pub(crate) struct JobStats {
     since: DateTime<Utc>,
     /// The end of the last slot: of the latest period, after now.
     until: DateTime<Utc>,
-    step_seconds: i64,
     /// A slot that ends after this may still grow: `since` when no minute is closed yet.
     closed_until: DateTime<Utc>,
     totals: JobCounts,
@@ -313,7 +312,6 @@ pub(crate) struct ScheduleStats {
     since: DateTime<Utc>,
     /// The end of the last slot: of the latest period, after now.
     until: DateTime<Utc>,
-    step_seconds: i64,
     totals: RunCounts,
     /// The empty ones too.
     slots: Vec<RunSlot>,
@@ -322,8 +320,6 @@ pub(crate) struct ScheduleStats {
 /// The first 20 jobs of a period.
 #[derive(Serialize, utoipa::ToSchema)]
 pub(crate) struct TopJobs {
-    #[schema(inline)]
-    by: TopBy,
     #[schema(schema_with = top_periods)]
     period: Period,
     since: DateTime<Utc>,
@@ -400,7 +396,7 @@ pub(crate) async fn queue(State(state): State<Arc<AppState>>) -> Result<Json<Que
 )]
 pub(crate) async fn jobs(
     State(state): State<Arc<AppState>>,
-    Query(JobsPeriod { period, at: since }): Query<JobsPeriod>,
+    Query(JobsPeriod { period, since }): Query<JobsPeriod>,
 ) -> Result<Json<JobStats>, Problem> {
     let jobs = state.stats.jobs(&state.pool, period, since).await?;
     let Slots { slots, totals } = &jobs.slots;
@@ -408,7 +404,6 @@ pub(crate) async fn jobs(
         period,
         since,
         until: period.until(since),
-        step_seconds: period.slots().0.num_seconds(),
         closed_until: jobs.closed_until,
         totals: totals.into(),
         slots: slots
@@ -439,15 +434,10 @@ pub(crate) async fn jobs(
 )]
 pub(crate) async fn top_jobs(
     State(state): State<Arc<AppState>>,
-    Query(TopPeriod {
-        by,
-        period,
-        at: since,
-    }): Query<TopPeriod>,
+    Query(TopPeriod { by, period, since }): Query<TopPeriod>,
 ) -> Result<Json<TopJobs>, Problem> {
     let jobs = state.stats.top_jobs(&state.pool, by, period, since).await?;
     Ok(Json(TopJobs {
-        by,
         period,
         since,
         until: period.until(since),
@@ -510,7 +500,7 @@ pub(crate) async fn failing_schedules(
 pub(crate) async fn schedule(
     State(state): State<Arc<AppState>>,
     Path(schedule_id): Path<String>,
-    Query(RunsPeriod { period, at: since }): Query<RunsPeriod>,
+    Query(RunsPeriod { period, since }): Query<RunsPeriod>,
 ) -> Result<Json<ScheduleStats>, Problem> {
     let runs = state
         .stats
@@ -523,7 +513,6 @@ pub(crate) async fn schedule(
         period,
         since,
         until: period.until(since),
-        step_seconds: period.slots().0.num_seconds(),
         totals: totals.into(),
         slots: slots
             .iter()

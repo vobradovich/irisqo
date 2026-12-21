@@ -496,6 +496,26 @@ async fn instances_page_shows_heartbeats_and_work(pool: PgPool) -> anyhow::Resul
         .execute(&pool)
         .await?;
 
+    // this one: 3 completed and a failed; the quiet one: a completed, and another before the 24 hours
+    let ids = common::insert_enqueued(&pool, 6).await;
+    let (this, quiet) = (
+        state.instance_id.as_str(),
+        "quiet-host:01jc0000000000000000000000",
+    );
+    sqlx::query(
+        "WITH v AS (
+            SELECT * FROM unnest($1::bigint[], $2::text[], $3::text[], $4::int[]) AS v(id, instance_id, status, hours)
+        ), d AS (DELETE FROM enqueued WHERE id = ANY($1))
+        INSERT INTO processed (id, attempt, instance_id, status, at)
+        SELECT id, 0, instance_id, status, now() - hours * interval '1 hour' FROM v",
+    )
+    .bind(&ids)
+    .bind([this, this, this, this, quiet, quiet])
+    .bind(["completed", "completed", "completed", "failed", "completed", "completed"])
+    .bind([0, 1, 23, 1, 1, 25])
+    .execute(&pool)
+    .await?;
+
     let (status, _, html) = send(
         &state,
         Method::GET,
@@ -521,6 +541,18 @@ async fn instances_page_shows_heartbeats_and_work(pool: PgPool) -> anyhow::Resul
         html.contains("<td class=\"num mono\">2</td>"),
         "jobs it holds"
     );
+    let results = |host: &str| -> String {
+        let row = html.split("<tr>").find(|row| row.contains(host));
+        let cell = row.and_then(|row| row.rsplit("<td class=\"num mono\">").next());
+        cell.and_then(|cell| cell.split("</td>").next())
+            .expect("the last cell of its row")
+            .to_owned()
+    };
+    assert_eq!(
+        results(this),
+        "3 <span class=\"failed-count\">· 1 failed</span>"
+    );
+    assert_eq!(results(quiet), "1", "of 24 hours only");
 
     let (status, _, html) = send(
         &state,
@@ -544,6 +576,17 @@ async fn instances_page_shows_heartbeats_and_work(pool: PgPool) -> anyhow::Resul
     .await;
     assert!(html.contains("old-host"));
     assert!(html.contains("<span class=\"status stopped\"><span>Stopped</span>"));
+
+    // not counted: the list is still there
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    sqlx::query("ALTER TABLE processed RENAME TO gone")
+        .execute(&pool)
+        .await?;
+    let uri = format!("http://{addr}/ui/instances");
+    let (status, _, html) = send(&state, Method::GET, &uri, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("quiet-host") && html.contains("Not counted in time"));
     Ok(())
 }
 
@@ -575,7 +618,7 @@ async fn a_list_links_a_page_that_has_rows_and_says_when_there_are_no_more(
     let jobs = format!("/ui/jobs?cursor={oldest}");
     for (path, text) in [
         (jobs.as_str(), "No older jobs."),
-        ("/ui/instances?cursor=host-50", "No older instances."),
+        ("/ui/instances?cursor=0,host-50", "No older instances."),
         ("/ui/flows?cursor=q", "No more flows."),
     ] {
         let html = get(path).await;
@@ -601,7 +644,7 @@ async fn a_list_links_a_page_that_has_rows_and_says_when_there_are_no_more(
         "/ui/jobs?q=abc%00",
         "/ui/schedules?q=a%00&cursor=s%00",
         "/ui/flows?cursor=q%00",
-        "/ui/instances?cursor=host-1%00",
+        "/ui/instances?cursor=1,host-1%00",
     ] {
         get(path).await;
     }

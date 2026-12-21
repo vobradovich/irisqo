@@ -11,7 +11,7 @@ use std::{
 
 use super::Error;
 
-/// A failure is served no longer than this: the `Retry-After` of [`Error::Unavailable`].
+/// A failure is served no longer than this by default: the `Retry-After` of [`Error::Unavailable`].
 const FAILED_FRESH: Duration = Duration::from_secs(1);
 /// Keys come from requests: more than this and the oldest result makes room.
 const KEYS_MAX: usize = 256;
@@ -28,6 +28,7 @@ type Slot<V> = Arc<tokio::sync::Mutex<Option<Read<V>>>>;
 
 pub struct Cached<K, V> {
     fresh: Duration,
+    failed_fresh: Duration,
     slots: Mutex<HashMap<K, Slot<V>>>,
 }
 
@@ -40,18 +41,27 @@ impl<K, V> fmt::Debug for Cached<K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V> Cached<K, V> {
-    /// A result is served for `fresh` from the end of its read.
+    /// A result is served for `fresh` from the end of its read, a failure for a second at most.
     pub fn new(fresh: Duration) -> Self {
         Cached {
             fresh,
+            failed_fresh: fresh.min(FAILED_FRESH),
             slots: Mutex::default(),
         }
+    }
+
+    /// A failure is served as long as a result: for a costly read that would fail again, and no
+    /// answer of the API with its `Retry-After`.
+    #[must_use]
+    pub fn keep_failures(mut self) -> Self {
+        self.failed_fresh = self.fresh;
+        self
     }
 
     /// The result of `key`, by `read` unless a fresh one is there; `read` runs only then.
     ///
     /// # Errors
-    /// [`Error::Unavailable`] when the read failed, now or up to a second ago.
+    /// [`Error::Unavailable`] when the read failed, now or a moment ago.
     pub async fn get(
         &self,
         key: K,
@@ -62,7 +72,7 @@ impl<K: Eq + Hash + Clone, V> Cached<K, V> {
         if let Some(Read { at, value }) = last.as_ref() {
             let fresh = match value {
                 Some(_) => self.fresh,
-                None => self.fresh.min(FAILED_FRESH),
+                None => self.failed_fresh,
             };
             if at.elapsed() < fresh {
                 return value.clone().ok_or(Error::Unavailable);
@@ -160,6 +170,18 @@ mod tests {
         assert!(matches!(failed, Err(Error::Unavailable)));
         let again = cached.get((), async { Ok(1) }).await;
         assert!(matches!(again, Err(Error::Unavailable)), "not read");
+    }
+
+    #[tokio::test]
+    async fn failed_read_is_repeated_after_second_unless_kept() {
+        let (short, kept) = (Cached::new(LONG), Cached::new(LONG).keep_failures());
+        for cached in [&short, &kept] {
+            let failed = cached.get((), async { Err(Error::DbDeadline) }).await;
+            assert!(failed.is_err());
+        }
+        tokio::time::sleep(FAILED_FRESH).await;
+        assert!(short.get((), async { Ok(1) }).await.is_ok(), "read again");
+        assert!(kept.get((), async { Ok(1) }).await.is_err(), "kept");
     }
 
     #[tokio::test]
