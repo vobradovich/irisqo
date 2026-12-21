@@ -25,7 +25,8 @@ const LOG_EXPORT_DENY: &str = "hyper=off,h2=off,reqwest=off,rustls=off,tonic=off
 #[derive(Debug)]
 pub struct Telemetry {
     tracer_provider: SdkTracerProvider,
-    meter_provider: SdkMeterProvider,
+    /// `None` without an exporter: the global one does nothing.
+    meter_provider: Option<SdkMeterProvider>,
     logger_provider: SdkLoggerProvider,
 }
 
@@ -78,19 +79,26 @@ impl MetricsExporter {
     }
 }
 
-#[must_use = "build the meter provider"]
-pub fn with_metric_readers(
+/// `None` when none of `exporters` reads the metrics: the SDK logs an error for every observable
+/// gauge of a provider without a reader.
+#[must_use = "set the meter provider"]
+pub fn meter_provider(
     mut metrics: MeterProviderBuilder,
     exporters: &[MetricsExporter],
-) -> MeterProviderBuilder {
+) -> Option<SdkMeterProvider> {
+    let mut is_read = false;
     for exporter in exporters {
-        match exporter {
+        is_read |= match exporter {
             MetricsExporter::Otlp => {
                 let exporter = opentelemetry_otlp::MetricExporter::builder()
                     .with_http()
                     .build();
-                if let Some(exporter) = report("metrics", exporter) {
-                    metrics = metrics.with_reader(PeriodicReader::builder(exporter).build());
+                match report("metrics", exporter) {
+                    Some(exporter) => {
+                        metrics = metrics.with_reader(PeriodicReader::builder(exporter).build());
+                        true
+                    }
+                    None => false,
                 }
             }
             MetricsExporter::Console => {
@@ -98,15 +106,22 @@ pub fn with_metric_readers(
                     PeriodicReader::builder(opentelemetry_stdout::MetricExporter::default())
                         .build(),
                 );
+                true
             }
             MetricsExporter::Prometheus => match prometheus::install() {
-                Ok(reader) => metrics = metrics.with_reader(reader),
-                Err(err) => eprintln!("prometheus reader error, /metrics is not served: {err}"),
+                Ok(reader) => {
+                    metrics = metrics.with_reader(reader);
+                    true
+                }
+                Err(err) => {
+                    eprintln!("prometheus reader error, /metrics is not served: {err}");
+                    false
+                }
             },
-            MetricsExporter::None => {}
-        }
+            MetricsExporter::None => false,
+        };
     }
-    metrics
+    is_read.then(|| metrics.build())
 }
 
 impl Telemetry {
@@ -148,7 +163,7 @@ impl Telemetry {
             _ => {}
         }
 
-        let metrics = with_metric_readers(
+        let meter_provider = meter_provider(
             SdkMeterProvider::builder()
                 .with_resource(resource.clone())
                 .with_view(limit_targets),
@@ -173,12 +188,14 @@ impl Telemetry {
 
         let telemetry = Telemetry {
             tracer_provider: traces.build(),
-            meter_provider: metrics.build(),
+            meter_provider,
             logger_provider: logs.build(),
         };
         opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
         opentelemetry::global::set_tracer_provider(telemetry.tracer_provider.clone());
-        opentelemetry::global::set_meter_provider(telemetry.meter_provider.clone());
+        if let Some(meter_provider) = &telemetry.meter_provider {
+            opentelemetry::global::set_meter_provider(meter_provider.clone());
+        }
 
         // the errors of every crate: a failed export is logged by the crates of the exporter.
         // RUST_LOG filters the logs only; the exported spans are the `otel::tracing` ones
@@ -206,7 +223,12 @@ impl Telemetry {
     pub fn shutdown(&self) {
         let results = [
             ("traces", self.tracer_provider.shutdown()),
-            ("metrics", self.meter_provider.shutdown()),
+            (
+                "metrics",
+                self.meter_provider
+                    .as_ref()
+                    .map_or(Ok(()), SdkMeterProvider::shutdown),
+            ),
             ("logs", self.logger_provider.shutdown()),
         ];
         for (signal, res) in results {
@@ -220,6 +242,14 @@ impl Telemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meter_provider_without_exporter_is_none() {
+        let provider = |exporters| meter_provider(SdkMeterProvider::builder(), exporters);
+        assert!(provider(&[]).is_none());
+        assert!(provider(&[MetricsExporter::None]).is_none());
+        assert!(provider(&[MetricsExporter::None, MetricsExporter::Console]).is_some());
+    }
 
     #[test]
     fn an_unknown_metrics_exporter_is_skipped() {

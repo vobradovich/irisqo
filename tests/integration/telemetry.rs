@@ -30,12 +30,12 @@ pub fn telemetry() -> &'static TestTelemetry {
             .with_simple_exporter(spans.clone())
             .build();
         let metrics = InMemoryMetricExporter::default();
-        let meter_provider = irisqo::otel::with_metric_readers(
+        let meter_provider = irisqo::otel::meter_provider(
             SdkMeterProvider::builder()
                 .with_reader(PeriodicReader::builder(metrics.clone()).build()),
             &[irisqo::otel::MetricsExporter::Prometheus],
         )
-        .build();
+        .expect("a reader");
         let logs = InMemoryLogExporter::default();
         let logger_provider = SdkLoggerProvider::builder()
             .with_simple_exporter(logs.clone())

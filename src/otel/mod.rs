@@ -4,7 +4,7 @@ pub mod prometheus;
 mod telemetry;
 
 pub use headerinjector::{HeaderExtractor, HeaderInjector};
-pub use telemetry::{MetricsExporter, Telemetry, with_metric_readers};
+pub use telemetry::{MetricsExporter, Telemetry, meter_provider};
 
 use std::{borrow::Cow, collections::HashMap};
 
