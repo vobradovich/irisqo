@@ -165,7 +165,8 @@ WHERE m.version = v.version AND m.checksum = decode(v.crlf, 'hex');
 ## Privileges
 
 The migrations and the servers connect as the same role, which owns the tables and functions; the
-migrations grant nothing to other roles.
+migrations grant nothing to other roles. When another role ran them (another tool), the servers need `USAGE` on all the
+sequences of the schema besides the rights on its tables: they take the ids of a batch with `nextval`.
 
 `CREATE SCHEMA IF NOT EXISTS` needs `CREATE` on the database even when the schema exists. Without it the
 run fails with `permission denied for database`: a DBA creates the schema, and the migrations (and

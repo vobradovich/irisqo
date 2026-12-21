@@ -214,13 +214,21 @@ async fn concurrent_creates_of_one_key_make_one_batch(pool: PgPool) -> anyhow::R
     Ok(())
 }
 
-/// Each batch waits for the keys the other has: Postgres ends one of them (`40P01`).
+/// Two batches with the same job keys in another order: neither waits for a key while it holds one
+/// that the other waits for.
 #[sqlx::test(migrations = "./sql/migrations")]
 async fn batches_with_crossed_job_keys_make_one_and_conflict(pool: PgPool) -> anyhow::Result<()> {
     let state = state(pool.clone());
     let addr = spawn_app(&state).await;
-    for round in 0..5 {
-        let mut jobs: Vec<_> = (0..500)
+    // slow inserts: each batch is in the middle of its keys while the other goes through them
+    sqlx::raw_sql(
+        "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(0.001); RETURN NEW; END';
+        CREATE TRIGGER slow BEFORE INSERT ON jobs FOR EACH ROW EXECUTE FUNCTION slow()",
+    )
+    .execute(&pool)
+    .await?;
+    for round in 0..3 {
+        let mut jobs: Vec<_> = (0..200)
             .map(|n| json!({ "url": "noop://x", "key": format!("{round}-{n}") }))
             .collect();
         let batch = json!({ "jobs": jobs });
@@ -234,7 +242,80 @@ async fn batches_with_crossed_job_keys_make_one_and_conflict(pool: PgPool) -> an
         statuses.sort_unstable();
         assert_eq!(statuses, [201, 409], "round {round}");
     }
-    assert_eq!(count(&pool, "SELECT count(*) FROM jobs").await, 2500);
+    assert_eq!(count(&pool, "SELECT count(*) FROM jobs").await, 600);
+    let deadlocks = count(
+        &pool,
+        "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()",
+    );
+    assert_eq!(deadlocks.await, 0);
+    Ok(())
+}
+
+/// The jobs are inserted by key; their ids and rows are still those of the request.
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn create_keeps_order_of_request(pool: PgPool) -> anyhow::Result<()> {
+    let state = state(pool.clone());
+    let addr = spawn_app(&state).await;
+    let batch = json!({ "jobs": [
+        { "url": "noop://x", "key": "c", "priority": 3 },
+        { "url": "noop://x", "priority": 9 },
+        { "url": "noop://x", "key": "a", "priority": 1 },
+        { "url": "noop://x", "key": "b", "priority": 2 },
+    ] });
+    let (status, body) = post(&state, addr, "/batches", &batch).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let rows: Vec<(i64, Option<String>, i32)> = sqlx::query_as(
+        "SELECT j.id, j.key, e.priority FROM jobs AS j JOIN enqueued AS e USING (id) ORDER BY j.id",
+    )
+    .fetch_all(&pool)
+    .await?;
+    let ids: Vec<i64> = rows.iter().map(|(id, _, _)| *id).collect();
+    assert_eq!(body["job_ids"], json!(ids));
+    let jobs: Vec<_> = rows
+        .iter()
+        .map(|(_, key, n)| (key.as_deref(), *n))
+        .collect();
+    assert_eq!(
+        jobs,
+        [(Some("c"), 3), (None, 9), (Some("a"), 1), (Some("b"), 2)]
+    );
+    Ok(())
+}
+
+/// A transaction of SQL takes the keys as it likes: Postgres ends the batch (`40P01`).
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn batch_deadlocked_with_sql_is_repeated_and_conflicts(pool: PgPool) -> anyhow::Result<()> {
+    let state = state(pool.clone());
+    let addr = spawn_app(&state).await;
+    let mut tx = pool.begin().await?;
+    // the batch looks for the deadlock first
+    sqlx::query("SET LOCAL deadlock_timeout = '1min'")
+        .execute(&mut *tx)
+        .await?;
+    let enqueue = "SELECT enqueue_v1(jsonb_build_object('url', 'noop://x', 'key', $1::text))";
+    sqlx::query(enqueue).bind("b").execute(&mut *tx).await?;
+    let batch = json!({ "jobs": [
+        { "url": "noop://x", "key": "a" },
+        { "url": "noop://x", "key": "b" },
+    ] });
+    let sql = async {
+        // the batch has `a` and waits for `b`: of this database, others run on the server
+        let waits = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        let waiting = async {
+            while count(&pool, waits).await == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("the batch waits for a key");
+        sqlx::query(enqueue).bind("a").execute(&mut *tx).await?;
+        tx.commit().await
+    };
+    let ((status, body), committed) = tokio::join!(post(&state, addr, "/batches", &batch), sql);
+    committed?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(count(&pool, "SELECT count(*) FROM jobs").await, 2);
     Ok(())
 }
 
