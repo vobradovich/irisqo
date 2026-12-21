@@ -231,6 +231,8 @@ pub struct JobQuery {
     pub search: Option<String>,
     /// The jobs made by this one: its callbacks.
     pub parent_id: Option<i64>,
+    /// The runs of this schedule.
+    pub schedule_id: Option<String>,
     /// Keyset paging: jobs with a smaller id.
     pub before: Option<i64>,
     pub limit: i32,
@@ -390,7 +392,9 @@ pub enum JobList {
 /// Newest first, `query.limit` at most.
 pub async fn list(pool: &Pool<Postgres>, query: &JobQuery) -> Result<JobList, Error> {
     let is_search = query.key.is_some() || query.url.is_some() || query.search.is_some();
-    let reads_much = query.source != SourceFilter::Any && query.status.reads_finished();
+    // a rare status of a schedule: through all its runs
+    let reads_much = query.schedule_id.is_some()
+        || query.source != SourceFilter::Any && query.status.reads_finished();
     if !is_search && !reads_much {
         // one statement, as the poll repeats it
         return Ok(JobList::Page(JobRows {
@@ -425,7 +429,12 @@ async fn list_by_deadline(pool: &Pool<Postgres>, query: &JobQuery) -> Result<Job
         }
     }
     let url = url.map(super::like_pattern);
-    if url.is_none() || ids.is_some() || !query.status.reads_finished() {
+    // the runs of a schedule are read by its index: a window of the whole queue has few of them
+    if url.is_none()
+        || ids.is_some()
+        || query.schedule_id.is_some()
+        || !query.status.reads_finished()
+    {
         return Ok(JobRows {
             jobs: page(&mut *tx, query, ids, url, 0).await?,
             searched_from: None,
@@ -452,8 +461,21 @@ async fn page(
     url: Option<String>,
     from: i64,
 ) -> Result<Vec<JobView>, sqlx::Error> {
+    // every filter: a new one must be applied here or ignored by name, or the list shows every job
+    let JobQuery {
+        status,
+        source,
+        // `ids` and `url` are made of them
+        key: _,
+        url: _,
+        search: _,
+        parent_id,
+        schedule_id,
+        before,
+        limit,
+    } = query;
     // start from the rows of the status asked for, then the same view as `get`
-    let view = match query.status.candidates() {
+    let view = match status.candidates() {
         Some(ids) => VIEW.replacen(
             "FROM jobs AS j",
             &format!("FROM jobs AS j INNER JOIN ({ids}) AS cand ON cand.id = j.id"),
@@ -463,22 +485,31 @@ async fn page(
     };
     // each filter is in the text only when given: one statement for all of them gets one generic
     // plan, which walks the whole of `jobs` for an id or a parent
-    let source = query.source.condition();
-    let by_parent = query.parent_id.map_or("", |_| "AND j.parent_id = $4");
+    let source = source.condition();
+    let by_parent = parent_id.map_or("", |_| "AND j.parent_id = $4");
     let by_id = ids.as_ref().map_or("", |_| "AND j.id = ANY($5)");
     let by_url = url.as_ref().map_or("", |_| "AND j.meta->>'url' ILIKE $6");
+    // the runs of a schedule by the pair, which only `ix_jobs_schedule_runs` serves: by `j.id` and
+    // an equal schedule a plan may walk every job of the queue
+    let (range, order) = match schedule_id {
+        Some(_) => (
+            "j.schedule_id IS NOT NULL AND (j.schedule_id, j.id) < ($7, $1) AND (j.schedule_id, j.id) >= ($7, $2)",
+            "j.schedule_id DESC, j.id DESC",
+        ),
+        None => ("j.id < $1 AND j.id >= $2", "j.id DESC"),
+    };
     let sql = format!(
-        "{view} WHERE j.id < $1 AND j.id >= $2 {source} {by_parent} {by_id} {by_url}
-        ORDER BY j.id DESC LIMIT $3"
+        "{view} WHERE {range} {source} {by_parent} {by_id} {by_url} ORDER BY {order} LIMIT $3"
     );
     sqlx::query_as::<_, JobView>(sqlx::AssertSqlSafe(sql))
         // a bound always, not `$1 IS NULL OR`: a generic plan would read the index to the page
-        .bind(query.before.unwrap_or(i64::MAX))
+        .bind(before.unwrap_or(i64::MAX))
         .bind(from)
-        .bind(query.limit)
-        .bind(query.parent_id)
+        .bind(limit)
+        .bind(parent_id)
         .bind(ids)
         .bind(url)
+        .bind(schedule_id)
         .fetch_all(db)
         .await
 }

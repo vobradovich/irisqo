@@ -169,6 +169,18 @@ async fn a_search_by_url_reads_a_window_of_ids_and_links_the_next(
     let pending = page(&pool, &pending).await;
     assert_eq!(pending.jobs.iter().map(|j| j.id).collect::<Vec<_>>(), [old]);
     assert_eq!(pending.searched_from, None);
+    // nor for the runs of a schedule
+    sqlx::query("WITH s AS (INSERT INTO schedules(schedule_id, rule, meta) VALUES ('nightly', '60', '{}')) UPDATE jobs SET schedule_id = 'nightly' WHERE id = $1")
+        .bind(old)
+        .execute(&pool)
+        .await?;
+    let runs = JobQuery {
+        schedule_id: Some("nightly".to_owned()),
+        ..search("rare=partner", None)
+    };
+    let runs = page(&pool, &runs).await;
+    assert_eq!(runs.jobs.iter().map(|j| j.id).collect::<Vec<_>>(), [old]);
+    assert_eq!(runs.searched_from, None);
 
     // two characters are no search yet: the whole list
     let (_, _, short) = send(
@@ -1089,32 +1101,44 @@ async fn search_by_key_finds_job_older_than_window(pool: PgPool) -> anyhow::Resu
 
 /// Postgres keeps one plan for all the values of a statement that is repeated.
 #[sqlx::test(migrations = "./sql/migrations")]
-async fn search_by_key_or_id_reads_index_under_generic_plan(pool: PgPool) -> anyhow::Result<()> {
+async fn search_by_key_id_or_schedule_reads_index_under_generic_plan(
+    pool: PgPool,
+) -> anyhow::Result<()> {
     sqlx::query(
-        r#"INSERT INTO jobs(meta, key)
-           SELECT '{"sink":"noop"}'::jsonb, 'k' || n FROM generate_series(1, 5000) AS n"#,
+        r#"WITH s AS (INSERT INTO schedules(schedule_id, rule, meta) VALUES ('nightly', '60', '{}'))
+           INSERT INTO jobs(meta, key, schedule_id)
+           SELECT '{"sink":"noop"}'::jsonb, 'k' || n, CASE WHEN n = 7 THEN 'nightly' END
+           FROM generate_series(1, 5000) AS n"#,
     )
     .execute(&pool)
     .await?;
     sqlx::query("ANALYZE jobs").execute(&pool).await?;
-    for search in ["k7", "7"] {
+    let search = |text: &str| JobQuery {
+        search: Some(text.to_owned()),
+        ..query(StatusFilter::All)
+    };
+    let runs = JobQuery {
+        schedule_id: Some("nightly".to_owned()),
+        ..query(StatusFilter::All)
+    };
+    for (q, index_cond) in [
+        (search("k7"), "(id = ANY ("),
+        (search("7"), "(id = ANY ("),
+        (runs, "(ROW(schedule_id, id) < ROW("),
+    ] {
         // one connection: it holds the statement to explain
         let options = pool.connect_options().as_ref().clone();
         let one = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .connect_with(options.options([("plan_cache_mode", "force_generic_plan")]))
             .await?;
-        let q = JobQuery {
-            search: Some(search.to_owned()),
-            ..query(StatusFilter::All)
-        };
-        assert_eq!(page(&one, &q).await.jobs.len(), 1, "{search}");
+        assert_eq!(page(&one, &q).await.jobs.len(), 1, "{q:?}");
         let name: String = sqlx::query_scalar(
-            "SELECT name FROM pg_prepared_statements WHERE statement LIKE '%SELECT j.id, %ORDER BY j.id DESC%' AND statement NOT LIKE '%prepared%'",
+            "SELECT name FROM pg_prepared_statements WHERE statement LIKE '%SELECT j.id, %ORDER BY j.%id DESC%' AND statement NOT LIKE '%prepared%'",
         )
         .fetch_one(&one)
         .await?;
-        let explain = format!("EXPLAIN EXECUTE {name}(null, null, null, null, null, null)");
+        let explain = format!("EXPLAIN EXECUTE {name}(null, null, null, null, null, null, null)");
         let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
             .persistent(false)
             .fetch_all(&one)
@@ -1122,8 +1146,8 @@ async fn search_by_key_or_id_reads_index_under_generic_plan(pool: PgPool) -> any
         one.close().await;
         let is_looked_up = plan
             .iter()
-            .any(|line| line.contains("Index Cond: ") && line.contains("(id = ANY ("));
-        assert!(is_looked_up, "{search}: {}", plan.join("\n"));
+            .any(|line| line.contains("Index Cond: ") && line.contains(index_cond));
+        assert!(is_looked_up, "{q:?}: {}", plan.join("\n"));
     }
     Ok(())
 }
@@ -1146,6 +1170,7 @@ async fn api_lists_refuse_wrong_values(pool: PgPool) -> anyhow::Result<()> {
         ("jobs?url=".into(), "url"),
         ("jobs?key=a%20b".into(), "key"),
         ("jobs?parent_id=0".into(), "parent_id"),
+        ("jobs?schedule_id=".into(), "schedule_id"),
         ("jobs?cursor=x".into(), "cursor"),
         ("jobs?cursor=-9223372036854775808".into(), "cursor"),
         ("jobs?url=none&cursor=0".into(), "cursor"),
@@ -1210,11 +1235,12 @@ async fn list_past_deadline_asks_to_narrow_it(pool: PgPool) -> anyhow::Result<()
         let (state, uri) = (&state, format!("http://{addr}{path}"));
         async move { send(state, Method::GET, &uri, false).await }
     };
-    let (url, source) = tokio::join!(
+    let (url, source, schedule) = tokio::join!(
         get("/api/v1/jobs?url=partner"),
         get("/api/v1/jobs?source=direct&status=completed"),
+        get("/api/v1/jobs?schedule_id=nightly"),
     );
-    for (answer, parameter) in [(url, "url"), (source, "source")] {
+    for (answer, parameter) in [(url, "url"), (source, "source"), (schedule, "schedule_id")] {
         let (status, _, text) = answer;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{parameter}: {text}");
         let problem: serde_json::Value = serde_json::from_str(&text)?;
@@ -1433,5 +1459,63 @@ async fn job_page_offers_run_now_until_queued(pool: PgPool) -> anyhow::Result<()
     let page = format!("http://{addr}/ui/jobs/{run}");
     let (_, _, html) = send(&state, Method::GET, &page, false).await;
     assert!(html.contains(&format!("hx-confirm=\"Run job {run} now")));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn api_list_by_schedule_shows_its_runs(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let jobs = common::insert_enqueued(&pool, 6).await;
+    // jobs of no schedule, of `night` and `nightly2` beside the runs of `nightly`
+    sqlx::query(
+        "WITH s AS (INSERT INTO schedules (schedule_id, rule, meta)
+            VALUES ('night', '60', '{}'), ('nightly', '60', '{}'), ('nightly2', '60', '{}'))
+        UPDATE jobs AS j SET schedule_id = v.schedule_id
+        FROM unnest($1::bigint[], $2::text[]) AS v(id, schedule_id) WHERE j.id = v.id",
+    )
+    .bind(&jobs)
+    .bind([
+        None,
+        Some("nightly"),
+        Some("night"),
+        Some("nightly"),
+        Some("nightly2"),
+        Some("nightly"),
+    ])
+    .execute(&pool)
+    .await?;
+    sqlx::query("WITH d AS (DELETE FROM enqueued WHERE id = $1) INSERT INTO processed (id, attempt, instance_id, status) VALUES ($1, 0, 'i', 'failed')")
+        .bind(jobs[3])
+        .execute(&pool)
+        .await?;
+    let get = async |query: &str| {
+        let (page, next) = api_page(&state, addr, query).await;
+        (ids(&page), next)
+    };
+    let (first, second, last) = (jobs[1], jobs[3], jobs[5]);
+    assert_eq!(
+        get("schedule_id=nightly").await,
+        (vec![last, second, first], None)
+    );
+    let page = get("schedule_id=nightly&limit=2").await;
+    assert_eq!(page, (vec![last, second], Some(second)));
+    let page = get(&format!("schedule_id=nightly&limit=2&cursor={second}")).await;
+    assert_eq!(page, (vec![first], None));
+    assert_eq!(get("schedule_id=nightly&status=failed").await.0, [second]);
+    assert_eq!(
+        get("schedule_id=nightly&status=active").await.0,
+        [last, first]
+    );
+    assert!(get("schedule_id=nightly&source=direct").await.0.is_empty());
+    assert!(get("schedule_id=none").await.0.is_empty());
+
+    // the runs of a deleted schedule stay, as jobs of none
+    let uri = format!("http://{addr}/api/v1/schedules/nightly");
+    let (status, _) = common::send_json(&state, Method::DELETE, &uri, "").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(get("schedule_id=nightly").await.0.is_empty());
+    let direct = get("source=direct").await.0;
+    assert_eq!(direct, [last, second, first, jobs[0]]);
     Ok(())
 }

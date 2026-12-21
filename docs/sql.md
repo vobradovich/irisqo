@@ -421,8 +421,9 @@ off and a 5 s `statement_timeout`; `retried` counts the runs with `attempt > 0`.
 the order of their times, the next one ahead of its time, and a run now of the period after the last of them before
 it: `ix_jobs_schedule_runs` is read back from the newest to that one, not through every run
 (`db::jobview::RUNS_IN`, also of the list of runs). A run now is not the bound: one made while the next run waits
-has the greater id. The bound compares the pair `(schedule_id, id)`, not `id` alone: with `id` a plan may walk the
-primary key through every job of the queue since then (3.5 million in the last hour at 1000 jobs a second). Each
+has the greater id. The bound compares the pair `(schedule_id, id)`, not `id` alone, as
+`GET /api/v1/jobs?schedule_id=` does: with `id` a plan may walk the primary key through every job of the queue since then
+(3.5 million in the last hour at 1000 jobs a second). Each run
 is looked up in `processed` by its key (`OFFSET 0`): a join reads every job of the queue finished in the period.
 Measured with one run a second (600 000 in 7 days) on a queue of 1000 jobs a second: the last hour 3–7 ms, 24 hours
 65–75 ms, 7 days 0.5 s, an hour 6 days ago 55 ms. Only what the retention keeps: completed runs 7 days, failed 30.
