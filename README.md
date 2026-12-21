@@ -257,7 +257,7 @@ default UTC), as cron does when the clock changes: a fixed time that is there tw
 the first; one that is not there runs when the clock jumps over it; a frequent rule (`*/15 * * * *`,
 `0 * * * *`) runs at the times the clock shows.
 
-The API also lists instances and undeclared flows, and lets you list, read, create, update, pause,
+The API also lists [instances](docs/json-v1.md#instances) and undeclared flows, and lets you list, read, create, update, pause,
 resume and delete flows. See [OpenAPI 3.1](docs/openapi.yaml), `GET /api/v1/openapi.json` or
 `irisqo openapi`. Run `UPDATE_SPEC=1 cargo test` to refresh the specs.
 [OpenAPI 3.0](docs/openapi-3.0.yaml) simplifies unions for code generators. It uses objects for

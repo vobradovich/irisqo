@@ -1,5 +1,5 @@
-pub use db::{InstanceFilter, InstanceView, list_view, live};
+pub use db::{InstanceCursor, InstanceFilter, InstanceRow, InstanceStatus, list, live};
 pub use http::routes;
 
-pub(crate) mod db;
+mod db;
 pub(crate) mod http;

@@ -18,7 +18,7 @@
           <td title="{{ r.seen_at|utc }}">{{ r.seen }}</td>
           <td title="{{ r.started_at|utc }}">{{ r.started }}</td>
           <td class="num mono">{{ r.processing }}</td>
-          <td class="num mono">{{ r.completed_24h }}{% if r.failed_24h > 0 %} <span class="failed-count">· {{ r.failed_24h }} failed</span>{% endif %}</td>
+          <td class="num mono">{% if let Some(results) = r.results %}{{ results.completed }}{% if results.failed > 0 %} <span class="failed-count">· {{ results.failed }} failed</span>{% endif %}{% else %}<span title="Not counted in time">–</span>{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>

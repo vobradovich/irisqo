@@ -1,7 +1,7 @@
 //! The statistics of the queue, for the API and the UI: every read goes through a cache, so a page
 //! or a dashboard opened by many costs one read a second.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -10,7 +10,7 @@ use crate::{
     db::{
         self,
         jobview::RecentStats,
-        stats::{FailedSchedule, QueueStats, Tail, TopBy, TopJob},
+        stats::{FailedSchedule, InstanceResults, QueueStats, Tail, TopBy, TopJob},
     },
     features::schedules,
     models::{Cached, Error},
@@ -25,7 +25,7 @@ mod period;
 /// How long a count of the queue, of its latest minutes or of a schedule is served again.
 const FRESH: Duration = Duration::from_secs(1);
 /// The tops change when a minute is closed, every 15 s at most; the failing schedules are read
-/// through all the schedules.
+/// through all the schedules, the results of the instances through the jobs of a day.
 const FRESH_SLOW: Duration = Duration::from_secs(15);
 /// `statement_timeout` of every read.
 const DEADLINE: &str = "5s";
@@ -55,6 +55,7 @@ pub struct Stats {
     jobs: Cached<(Period, DateTime<Utc>), JobsOf>,
     top: Cached<(TopBy, Period, DateTime<Utc>), Vec<TopJob>>,
     failing: Cached<(), Vec<FailedSchedule>>,
+    instances: Cached<(), HashMap<String, InstanceResults>>,
     /// None: no such schedule.
     schedules: Cached<(String, Period, DateTime<Utc>), Option<Slots>>,
 }
@@ -67,6 +68,7 @@ impl Default for Stats {
             jobs: Cached::new(FRESH),
             top: Cached::new(FRESH_SLOW),
             failing: Cached::new(FRESH_SLOW),
+            instances: Cached::new(FRESH_SLOW).keep_failures(),
             schedules: Cached::new(FRESH),
         }
     }
@@ -157,6 +159,20 @@ impl Stats {
             Ok(schedules)
         };
         self.failing.get((), read).await
+    }
+
+    /// The results of the last 24 hours by instance.
+    pub async fn instance_results(
+        &self,
+        db: &PgPool,
+    ) -> Result<Arc<HashMap<String, InstanceResults>>, Error> {
+        let read = async {
+            let mut tx = db::begin_read(db, DEADLINE).await?;
+            let results = db::stats::instance_results(&mut *tx).await?;
+            tx.commit().await?;
+            Ok(results)
+        };
+        self.instances.get((), read).await
     }
 
     /// The finished runs of a schedule in `period` from `since`; none when there is no such schedule.

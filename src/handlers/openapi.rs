@@ -216,6 +216,37 @@ mod tests {
         }
     }
 
+    /// A generated client has only the values and the fields that an answer may have.
+    #[test]
+    fn stats_schemas_say_what_answers_have() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).expect("json");
+        let schemas = &doc["components"]["schemas"];
+        for (schema, periods) in [
+            ("TopJobs", &["1h", "6h", "24h"][..]),
+            ("ScheduleStats", &["1h", "6h", "24h", "7d"]),
+            ("JobStats", &["1h", "6h", "24h", "7d", "30d"]),
+        ] {
+            let period = &schemas[schema]["properties"]["period"];
+            assert_eq!(period["enum"], serde_json::json!(periods), "{schema}");
+        }
+        // null, but always there
+        for (schema, field) in [
+            ("JobCounts", "duration_avg_seconds"),
+            ("JobCounts", "duration_max_seconds"),
+            ("RunCounts", "duration_avg_seconds"),
+            ("RunCounts", "duration_max_seconds"),
+            ("InstanceRow", "stopped_at"),
+        ] {
+            let required = schemas[schema]["required"].as_array().expect("required");
+            assert!(required.contains(&field.into()), "{schema}.{field}");
+            let kind = &schemas[schema]["properties"][field]["type"];
+            let nullable = kind
+                .as_array()
+                .is_some_and(|kinds| kinds.contains(&"null".into()));
+            assert!(nullable, "{schema}.{field}: {kind}");
+        }
+    }
+
     #[test]
     fn the_description_has_the_job_api() {
         let doc = serde_json::to_value(ApiDoc::openapi()).expect("json");

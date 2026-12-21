@@ -17,7 +17,8 @@ use super::{
 };
 use crate::models::cut_page;
 use crate::{
-    features::instances::{self, InstanceFilter, InstanceView},
+    db::stats::InstanceResults,
+    features::instances::{self, InstanceCursor, InstanceFilter, InstanceRow, InstanceStatus},
     models::{AppState, Error},
     models::{HEARTBEAT_INTERVAL, INSTANCE_EXPIRE},
 };
@@ -35,48 +36,44 @@ pub struct InstanceRowView {
     pub seen: String,
     pub seen_at: DateTime<Utc>,
     pub started: String,
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: DateTime<Utc>,
     pub processing: i64,
-    pub completed_24h: i64,
-    pub failed_24h: i64,
+    /// Of the last 24 hours; none when they were not counted in time.
+    pub results: Option<InstanceResults>,
     pub this: bool,
 }
 
 impl InstanceRowView {
-    fn new(view: &InstanceView, now: DateTime<Utc>, this_id: &str) -> Self {
+    fn new(
+        view: &InstanceRow,
+        results: Option<InstanceResults>,
+        now: DateTime<Utc>,
+        this_id: &str,
+    ) -> Self {
         let (host, ulid) = view
             .instance_id
             .rsplit_once(':')
             .unwrap_or(("", view.instance_id.as_str()));
-        let quiet = (now - view.seen_at).num_seconds();
-        let (state, state_label) = match view.stopped_at {
-            None if quiet > i64::try_from(HEARTBEAT_INTERVAL.as_secs() * 2).unwrap_or(i64::MAX) => {
-                ("stale", "No heartbeat")
-            }
-            None => ("running", "Live"),
-            Some(_) => ("stopped", "Stopped"),
+        let state_label = match view.status {
+            InstanceStatus::Running => "Live",
+            InstanceStatus::Stale => "No heartbeat",
+            InstanceStatus::Stopped => "Stopped",
         };
-        // the instance id ends with a ULID made at start
-        let started_at = ulid::Ulid::from_string(ulid)
-            .ok()
-            .map(|u| DateTime::<Utc>::from(u.datetime()));
+        let ago = |at: DateTime<Utc>| relative((at - now).num_seconds());
         InstanceRowView {
             id: view.instance_id.clone(),
             host: host.to_owned(),
             ulid: ulid.to_owned(),
             version: view.version.clone(),
             roles: view.roles.clone(),
-            state,
+            state: view.status.as_str(),
             state_label,
-            seen: relative(-quiet),
+            seen: ago(view.seen_at),
             seen_at: view.seen_at,
-            started: started_at
-                .map(|at| relative((at - now).num_seconds()))
-                .unwrap_or_default(),
-            started_at,
+            started: ago(view.started_at),
+            started_at: view.started_at,
             processing: view.processing,
-            completed_24h: view.completed_24h,
-            failed_24h: view.failed_24h,
+            results,
             this: view.instance_id == this_id,
         }
     }
@@ -87,7 +84,7 @@ impl InstanceRowView {
 #[derive(Debug)]
 struct ListParams {
     filter: InstanceFilter,
-    before: Option<String>,
+    before: Option<InstanceCursor>,
     live: bool,
 }
 
@@ -107,7 +104,7 @@ impl ListParams {
         for (key, value) in query_pairs(query) {
             match key.as_ref() {
                 "show" => params.filter = InstanceFilter::parse(&value),
-                "cursor" if !value.is_empty() => params.before = Some(value),
+                "cursor" => params.before = InstanceCursor::parse(&value),
                 "live" => params.live = value != "0",
                 _ => {}
             }
@@ -115,11 +112,11 @@ impl ListParams {
         params
     }
 
-    fn query(filter: InstanceFilter, before: Option<&str>, live: bool) -> String {
+    fn query(filter: InstanceFilter, before: Option<&InstanceCursor>, live: bool) -> String {
         let mut out = form_urlencoded::Serializer::new(String::new());
         out.append_pair("show", filter.as_str());
         if let Some(before) = before {
-            out.append_pair("cursor", before);
+            out.append_pair("cursor", &before.to_string());
         }
         if !live {
             out.append_pair("live", "0");
@@ -151,33 +148,42 @@ pub struct InstancesPage {
 
 async fn load(state: &AppState, params: &ListParams) -> Result<InstancesList, Error> {
     let now = Utc::now();
-    let mut views = instances::list_view(
-        &state.pool,
-        params.filter,
-        params.before.as_deref(),
-        i64::from(PAGE_SIZE) + 1,
-    )
-    .await?;
+    let (mut views, results) = tokio::try_join!(
+        instances::list(
+            &state.pool,
+            params.filter,
+            params.before.as_ref(),
+            i32::from(PAGE_SIZE) + 1,
+        ),
+        // the list is shown without them too: they read the jobs of a day
+        async { Ok(state.stats.instance_results(&state.pool).await.ok()) },
+    )?;
     let more = cut_page(&mut views, PAGE_SIZE.into());
     let rows: Vec<InstanceRowView> = views
         .iter()
-        .map(|view| InstanceRowView::new(view, now, &state.instance_id))
+        .map(|view| {
+            let results = results
+                .as_ref()
+                .map(|results| results.get(&view.instance_id).copied().unwrap_or_default());
+            InstanceRowView::new(view, results, now, &state.instance_id)
+        })
         .collect();
-    let href = |path: &str, before: Option<&str>, live: bool| {
+    let href = |path: &str, before: Option<&InstanceCursor>, live: bool| {
         format!("{path}?{}", ListParams::query(params.filter, before, live))
     };
-    let older_href = more
-        .then(|| rows.last())
-        .flatten()
-        .map(|last| href("/ui/instances", Some(&last.id), params.live));
+    let older_href = views
+        .last()
+        .filter(|_| more)
+        .map(InstanceCursor::after)
+        .map(|last| href("/ui/instances", Some(&last), params.live));
     Ok(InstancesList {
         live: params.live,
-        pause_href: href("/ui/instances", params.before.as_deref(), false),
-        resume_href: href("/ui/instances", params.before.as_deref(), true),
+        pause_href: href("/ui/instances", params.before.as_ref(), false),
+        resume_href: href("/ui/instances", params.before.as_ref(), true),
         empty: match params.filter {
             _ if params.before.is_some() => "No older instances.",
             InstanceFilter::Live => "No live instances.",
-            InstanceFilter::All => "No instances yet.",
+            InstanceFilter::All | InstanceFilter::Only(_) => "No instances yet.",
         },
         newest_href: params
             .before
@@ -203,10 +209,14 @@ pub async fn instances_page(
             )),
             heartbeat_secs: HEARTBEAT_INTERVAL.as_secs(),
             expire_secs: INSTANCE_EXPIRE.as_secs(),
-            filters: InstanceFilter::ALL
+            filters: InstanceFilter::TABS
                 .into_iter()
                 .map(|filter| FilterLink {
-                    label: filter.label(),
+                    label: if filter == InstanceFilter::All {
+                        "All"
+                    } else {
+                        "Live"
+                    },
                     href: format!(
                         "/ui/instances?{}",
                         ListParams::query(filter, None, params.live)

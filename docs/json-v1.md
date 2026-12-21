@@ -244,7 +244,15 @@ A search by URL, or a `source` among finished jobs, that takes over 3 seconds is
 
 Every list with a `cursor` pages so: `limit` (100 by default, 1000 at most; for batches 10 and 100) and `cursor` in,
 `{ limit, cursor, next_cursor, data }` out. The cursor is a number for the lists of jobs, batches and the history of a
-job, the last name for schedules, flows and instances; a client passes it back as it came.
+job, a text for the others; a client passes it back as it came.
+
+## Instances
+
+`GET /api/v1/instances` lists the irisqo processes by start time, the newest first. `processing` counts the jobs an
+instance holds now.
+
+Filter by `status`: `running`, `stale`, `stopped`, `live` (running or stale) or `all` (default). An instance is stale
+after 10 seconds without a heartbeat.
 
 ## Statistics
 
@@ -258,7 +266,7 @@ job, the last name for schedules, flows and instances; a client passes it back a
   counted apart (`manual`); `retried` counts the runs that needed a retry, not the retries.
 
 ```http
-GET /api/v1/stats/jobs?period=24h&at=2026-12-14T00:00:00Z
+GET /api/v1/stats/jobs?period=24h&since=2026-12-14T00:00:00Z
 ```
 
 | `period` | Slot | Slots | Jobs | Top jobs | Schedule |
@@ -269,8 +277,8 @@ GET /api/v1/stats/jobs?period=24h&at=2026-12-14T00:00:00Z
 | `7d` | 6 hours | 28 | yes | | yes |
 | `30d` | 1 day | 30 | yes | | |
 
-`at` is the start of the period, rounded down to a UTC slot; without it the last slot is the current one. For the period
-before, pass `since` minus the length of the period. A start after the latest period, or before what is kept (30 days of
+`since` is the start of the period, rounded down to a UTC slot; without it the last slot is the current one. For the period
+before, pass the `since` of the answer minus the length of the period. A start after the latest period, or before what is kept (30 days of
 the job statistics, 24 hours of the top), is a `400`. A schedule has the runs that the retention has not deleted.
 
 ```json
@@ -278,7 +286,6 @@ the job statistics, 24 hours of the top), is a `400`. A schedule has the runs th
   "period": "24h",
   "since": "2026-12-14T00:00:00Z",
   "until": "2026-12-15T00:00:00Z",
-  "step_seconds": 3600,
   "closed_until": "2026-12-15T00:00:00Z",
   "totals": {
     "completed": 9120, "failed": 14, "cancelled": 2, "retried": 31, "released": 0,
