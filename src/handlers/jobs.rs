@@ -82,6 +82,8 @@ pub(crate) struct JobsFilter {
     /// The callbacks of this job.
     #[param(minimum = 1)]
     parent_id: Option<i64>,
+    /// The runs of this schedule, a run now too.
+    schedule_id: Option<String>,
     /// The `next_cursor` of the previous page.
     #[param(minimum = 1)]
     cursor: Option<i64>,
@@ -102,15 +104,18 @@ impl FromQuery for JobsFilter {
             key: JobKey::read(p),
             url: p.text("url"),
             parent_id: p.number("parent_id", 1..=i64::MAX),
+            schedule_id: p.text("schedule_id"),
             cursor: p.number("cursor", 1..=i64::MAX),
             limit: PageSize::read(p),
         }
     }
 }
 
-/// The jobs, newest first, without their `body`. A search by a part of the URL among finished jobs
-/// reads a window of ids at a time: its page may have fewer jobs than `limit`, even none, and still
-/// a `next_cursor`.
+/// List the jobs, newest first, without their `body`.
+///
+/// A search by a part of the URL among finished jobs reads a window of ids at a time, unless
+/// `schedule_id` is given: its page may have fewer jobs than `limit`, even none, and still a
+/// `next_cursor`.
 #[utoipa::path(
     get,
     path = "/api/v1/jobs",
@@ -126,10 +131,11 @@ pub(crate) async fn list(
     State(state): State<Arc<AppState>>,
     Query(filter): Query<JobsFilter>,
 ) -> Result<Json<CursorPage<JobView>>, Problem> {
-    let slow = match (&filter.url, &filter.key) {
-        (Some(_), _) => "url",
-        (None, Some(_)) => "key",
-        (None, None) => "source",
+    let slow = match (&filter.url, &filter.key, &filter.schedule_id) {
+        (Some(_), _, _) => "url",
+        (None, Some(_), _) => "key",
+        (None, None, Some(_)) => "schedule_id",
+        (None, None, None) => "source",
     };
     let query = JobQuery {
         status: filter.status,
@@ -138,6 +144,7 @@ pub(crate) async fn list(
         url: filter.url,
         search: None,
         parent_id: filter.parent_id,
+        schedule_id: filter.schedule_id,
         before: filter.cursor,
         limit: filter.limit.with_next(),
     };

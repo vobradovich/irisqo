@@ -230,6 +230,7 @@ GET /api/v1/jobs?status=failed&source=schedule&url=pay.example&limit=50
 - `key`: the whole key, at most one job. With an id, read `GET /api/v1/jobs/{id}`.
 - `url`: a part of the URL.
 - `parent_id`: the [callbacks](callbacks.md#api) of this job.
+- `schedule_id`: the runs of this schedule, a run now too. None once the schedule is deleted.
 
 All the filters apply: a completed job with this key is not in `status=active`, and the list is empty.
 
@@ -237,8 +238,9 @@ The answer is `{ "limit": 50, "cursor": null, "next_cursor": 1234, "data": […]
 100 jobs per page by default and 1000 at most.
 
 Pass `next_cursor` as `cursor` to get the next page; it is null on the last one. Do not stop at a short page: a search
-by URL among finished jobs reads 200,000 job IDs at a time, so its page may have few jobs, or none, and a `next_cursor`.
-A search by URL, or a `source` among finished jobs, that takes over 3 seconds is a `400`: narrow it by other filters.
+by URL among finished jobs reads 200,000 job IDs at a time, so its page may have few jobs, or none, and a `next_cursor`
+(not with `schedule_id`: it searches all the runs). A search by URL, a `schedule_id`, or a `source` among finished jobs,
+that takes over 3 seconds is a `400`: narrow it by other filters.
 
 `GET /api/v1/batches/{id}/jobs` answers the same, oldest first, with `status`, `limit` and `cursor` only.
 

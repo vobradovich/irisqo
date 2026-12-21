@@ -202,6 +202,7 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
         url: None,
         search: search.map(str::to_owned),
         parent_id: None,
+        schedule_id: None,
         before: params.before,
         limit: i32::from(PAGE_SIZE) + 1,
     };

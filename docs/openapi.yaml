@@ -447,10 +447,11 @@ paths:
     get:
       tags:
       - jobs
-      summary: |-
-        The jobs, newest first, without their `body`. A search by a part of the URL among finished jobs
-        reads a window of ids at a time: its page may have fewer jobs than `limit`, even none, and still
-        a `next_cursor`.
+      summary: List the jobs, newest first, without their `body`.
+      description: |-
+        A search by a part of the URL among finished jobs reads a window of ids at a time, unless
+        `schedule_id` is given: its page may have fewer jobs than `limit`, even none, and still a
+        `next_cursor`.
       operationId: list_jobs
       parameters:
       - name: status
@@ -504,6 +505,12 @@ paths:
           type: integer
           format: int64
           minimum: 1
+      - name: schedule_id
+        in: query
+        description: The runs of this schedule, a run now too.
+        required: false
+        schema:
+          type: string
       - name: cursor
         in: query
         description: The `next_cursor` of the previous page.
