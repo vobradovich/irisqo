@@ -179,6 +179,7 @@ a new job, not a retry: a receiver drops a repeated `Irisqo-Job-Id`.
 | `201 Created` | A new job, or the first run of a new schedule. |
 | `200 OK` | The existing job of a repeated `key`, or the run of a schedule declared again (see above). |
 | `400 Bad Request` | Invalid fields: an RFC 9457 problem with `errors`, see [problems.md](problems.md). |
+| `503 Service Unavailable` | Repeat after `Retry-After`, see [problems.md](problems.md#other-errors). |
 
 The body is the job (`id`, `key`, `schedule_id`); the same is in the `Location` and `Irisqo-*`
 headers. `/to/` answers with the same statuses and headers, without a body.

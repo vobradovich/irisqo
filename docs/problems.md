@@ -47,5 +47,8 @@ No `type` (`about:blank`): the problem is what the HTTP status says, with its re
 (`Not Found`, `Internal Server Error`). A `404` says what is missing in `detail`
 (`Job 42 does not exist.`), a `409` why the action is refused
 (`Job 42 is still pending or running.`). The `409` of a new batch whose jobs have keys of other jobs
-lists them in `errors`. After a `503` send the request again, but wait for `Retry-After`. A server error carries no details of the implementation;
-the server logs it with the `trace_id` of the response.
+lists them in `errors`. After a `503` send the request again, but wait for `Retry-After`: the database failed or was
+too slow. A new job or batch is a `503` too when it waits over 2 s for a `key`: a service has not committed its
+`enqueue_v1` with the same one. So is a batch that waits for a migration, or whose statement runs over 5 s; a job waits
+until the migration ends. A server error carries no details of the implementation; the server logs it with the
+`trace_id` of the response.

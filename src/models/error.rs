@@ -330,6 +330,14 @@ impl From<Error> for Problem {
             }
             Error::Unavailable => Problem::new(StatusCode::SERVICE_UNAVAILABLE)
                 .with_detail("The database did not answer in time or failed: try again."),
+            Error::DbError(err) if crate::db::is_past_deadline(&err) => {
+                let problem = Problem::from(Error::Unavailable);
+                tracing::warn!(
+                    trace_id = problem.trace_id,
+                    "request past its deadline: {err}"
+                );
+                problem
+            }
             Error::DbError(sqlx::Error::RowNotFound) => Problem::new(StatusCode::NOT_FOUND),
             Error::Timeout(_)
             | Error::DbDeadline

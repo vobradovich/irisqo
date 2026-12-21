@@ -62,6 +62,7 @@ of each job is up to `--max-body-size`, as in a single request.
 | `400 Bad Request` | Invalid fields, no jobs, or a job `key` twice in the batch. |
 | `409 Conflict` | A job `key` that another job already has. |
 | `413 Content Too Large` | Over 1000 jobs or over the size. |
+| `503 Service Unavailable` | Repeat after `Retry-After`, see [problems.md](problems.md#other-errors). |
 
 One invalid job refuses the batch, and nothing is stored. The problem lists every error of every job; inside a batch
 the field of a job is named with its place, from 0:
@@ -276,10 +277,9 @@ or `enqueued` and in `history`. Both inserts have `ON CONFLICT (key) WHERE key I
   tried again.
 - Fewer rows inserted in `jobs` than the batch has is the `409`, after a rollback.
 - The insert waits for another transaction that holds the same key, as `enqueue_v1` does: only its commit says whether
-  the key is taken. The API inserts the jobs in the order of their keys, so two batches with the same keys wait one way
-  and the later one gets the `409`; the ids are given before, in the order of the request. SQL inserts them as they come:
-  two transactions with the same keys in another order may deadlock. Postgres ends one: the API repeats its own once, in
-  SQL the caller repeats the transaction.
+  the key is taken.
+- The API inserts the jobs in the order of their keys, so its batches never deadlock with each other. SQL inserts them
+  as they come and may deadlock: the API repeats its own transaction once, in SQL the caller does.
 
 The workers and the promoter are woken after the commit, as for a job.
 

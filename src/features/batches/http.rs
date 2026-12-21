@@ -209,6 +209,7 @@ fn read_callback(
         (status = 400, description = "Invalid fields: `errors` name them, `jobs[3].url`", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "Other jobs have keys of its jobs: `errors` name them, `jobs[3].key`", body = Problem, content_type = "application/problem+json"),
         (status = 413, description = "Over 1000 jobs, or over the size of a request"),
+        (status = 503, description = "The database was locked or too slow: retry after `Retry-After`", body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub(crate) async fn create(

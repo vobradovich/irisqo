@@ -36,14 +36,26 @@ pub async fn create(
     }
 }
 
+/// The insert of a job. It waits for an open transaction that holds its key, for 2 s: longer, and the
+/// repeats of one request would take every connection of the API.
+// set inside of the statement: a transaction with `SET LOCAL` costs a third of the inserts a second
+macro_rules! insert_job {
+    () => {
+        "INSERT INTO jobs(meta, headers, body, key)
+        SELECT $1::jsonb, $2::jsonb, $3::bytea, $4::text WHERE set_config('lock_timeout', '2s', true) IS NOT NULL
+        RETURNING id"
+    };
+}
+
 async fn create_enqueue(
     pool: &Pool<Postgres>,
     job: &JobCreate,
     instance_id: &str,
 ) -> Result<JobCreateRow, Error> {
-    const SQL: &str = "
-    WITH a AS (
-        INSERT INTO jobs(meta, headers, body, key) VALUES ($1, $2, $3, $4) RETURNING id
+    const SQL: &str = concat!(
+        "WITH a AS (",
+        insert_job!(),
+        "
     ), hist AS (
         INSERT INTO history(id, attempt, kind, instance_id) SELECT id, 0, CASE WHEN $6::text IS NULL THEN 'enqueued' ELSE 'waiting' END, $5 FROM a
     ), e AS (
@@ -51,7 +63,8 @@ async fn create_enqueue(
     ), w AS (
         INSERT INTO waiting(id, flow_key, priority) SELECT id, $6, $7 FROM a WHERE $6::text IS NOT NULL
     )
-    SELECT id FROM a";
+    SELECT id FROM a"
+    );
 
     let body = job.body_bytes();
     let (flow_key, priority) = (
@@ -84,14 +97,16 @@ async fn create_at(
     at: DateTime<Utc>,
     instance_id: &str,
 ) -> Result<JobCreateRow, Error> {
-    const SQL: &str = "
-    WITH a AS (
-        INSERT INTO jobs(meta, headers, body, key) VALUES ($1, $2, $3, $4) RETURNING id
+    const SQL: &str = concat!(
+        "WITH a AS (",
+        insert_job!(),
+        "
     ), hist AS (
         INSERT INTO history(id, attempt, kind, instance_id) SELECT id, 0, 'scheduled', $6 FROM a
     )
     INSERT INTO scheduled(id, at, flow_key, priority) SELECT id, $5::timestamptz, $7, $8 FROM a RETURNING id
-    ";
+    "
+    );
 
     let body = job.body_bytes();
     let (flow_key, priority) = (
