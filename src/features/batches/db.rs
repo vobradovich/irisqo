@@ -52,7 +52,7 @@ pub async fn create(
     instance_id: &str,
 ) -> Result<(BatchCreateRow, Stored), Error> {
     match try_create(conn, batch, instance_id).await {
-        // two batches with the same job keys in another order: the other one has them now
+        // a transaction of SQL (the outbox) took the same job keys in another order: it has them now
         Err(Error::DbError(sqlx::Error::Database(err)))
             if err.code().as_deref() == Some("40P01") =>
         {
@@ -71,20 +71,22 @@ async fn try_create(
     INSERT INTO batches(key, meta, total) VALUES ($1, $2, $3)
     ON CONFLICT (key) WHERE key IS NOT NULL DO NOTHING RETURNING id";
     const SQL_EXISTING: &str = "SELECT id FROM batches WHERE key = $1";
-    // the ids are given in the order of `ord`, so their order is the one of the request
+    // the ids go in the order of the request, the inserts in the order of the keys: two batches with
+    // the same keys wait for each other one way only, never in a deadlock
     const SQL_JOBS: &str = "
-    WITH input AS (
-        SELECT * FROM UNNEST($2::jsonb[], $3::jsonb[], $4::bytea[], $5::text[], $6::timestamptz[], $7::text[], $8::int[])
-            WITH ORDINALITY AS t(meta, headers, body, key, at, flow_key, priority, ord)
+    WITH input AS MATERIALIZED (
+        SELECT nextval('jobs_id_seq') AS id, t.* FROM (
+            SELECT * FROM UNNEST($2::jsonb[], $3::jsonb[], $4::bytea[], $5::text[], $6::timestamptz[], $7::text[], $8::int[])
+                WITH ORDINALITY AS t(meta, headers, body, key, at, flow_key, priority, ord)
+            ORDER BY ord
+        ) AS t
     ), a AS (
-        INSERT INTO jobs(meta, headers, body, key, batch_id)
-        SELECT i.meta, i.headers, i.body, i.key, $1 FROM input AS i ORDER BY i.ord
+        INSERT INTO jobs(id, meta, headers, body, key, batch_id)
+        SELECT i.id, i.meta, i.headers, i.body, i.key, $1 FROM input AS i ORDER BY i.key, i.id
         ON CONFLICT (key) WHERE key IS NOT NULL DO NOTHING
         RETURNING id
     ), b AS (
-        SELECT n.id, i.at, i.flow_key, i.priority
-        FROM (SELECT id, row_number() OVER (ORDER BY id) AS ord FROM a) AS n
-        INNER JOIN input AS i USING (ord)
+        SELECT i.id, i.at, i.flow_key, i.priority FROM a INNER JOIN input AS i USING (id)
     ), s AS (
         INSERT INTO scheduled(id, at, flow_key, priority)
         SELECT id, at, flow_key, priority FROM b WHERE at IS NOT NULL

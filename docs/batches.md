@@ -276,8 +276,10 @@ or `enqueued` and in `history`. Both inserts have `ON CONFLICT (key) WHERE key I
   tried again.
 - Fewer rows inserted in `jobs` than the batch has is the `409`, after a rollback.
 - The insert waits for another transaction that holds the same key, as `enqueue_v1` does: only its commit says whether
-  the key is taken. Two batches with the same job keys in another order may deadlock on them; Postgres ends one, the
-  API repeats it once, and the repeat gets the `409`; in SQL the caller repeats its transaction.
+  the key is taken. The API inserts the jobs in the order of their keys, so two batches with the same keys wait one way
+  and the later one gets the `409`; the ids are given before, in the order of the request. SQL inserts them as they come:
+  two transactions with the same keys in another order may deadlock. Postgres ends one: the API repeats its own once, in
+  SQL the caller repeats the transaction.
 
 The workers and the promoter are woken after the commit, as for a job.
 
