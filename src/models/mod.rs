@@ -1,4 +1,5 @@
 pub use apitokens::ApiTokens;
+pub use cached::Cached;
 pub use environment::Environment;
 pub use error::{
     Error, FromQuery, INVALID_PARAMS_TYPE, MILLISECONDS_RULE, PRIORITY_RULE, ParamError, Params,
@@ -38,6 +39,7 @@ pub use state::{AppState, new_instance_id, new_ulid};
 pub use targets::{AllowTargets, TargetPolicy};
 
 mod apitokens;
+mod cached;
 mod callback;
 mod environment;
 mod error;

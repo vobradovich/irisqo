@@ -215,6 +215,10 @@ pub enum Error {
     #[error("database call past its deadline")]
     DbDeadline,
 
+    /// A read behind a cache failed, now or a moment ago ([`super::Cached`], which logs why).
+    #[error("temporarily unavailable")]
+    Unavailable,
+
     #[error(transparent)]
     DbError(#[from] sqlx::Error),
 
@@ -264,7 +268,7 @@ impl Error {
                 // sqlx::Error is non-exhaustive
                 _ => false,
             },
-            Error::DbDeadline => true,
+            Error::DbDeadline | Error::Unavailable => true,
             Error::JobNotFound(_)
             | Error::ResultNotFound(_)
             | Error::ScheduleNotFound(_)
@@ -324,6 +328,8 @@ impl From<Error> for Problem {
                     crate::features::batches::MAX_JOBS
                 ))
             }
+            Error::Unavailable => Problem::new(StatusCode::SERVICE_UNAVAILABLE)
+                .with_detail("The database did not answer in time or failed: try again."),
             Error::DbError(sqlx::Error::RowNotFound) => Problem::new(StatusCode::NOT_FOUND),
             Error::Timeout(_)
             | Error::DbDeadline

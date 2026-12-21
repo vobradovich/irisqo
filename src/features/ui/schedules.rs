@@ -15,7 +15,7 @@ use url::form_urlencoded;
 use super::{
     FilterLink, Live, Nav, PAGE_SIZE, back, is_htmx, not_found, query_pairs, redirect,
     server_error,
-    stats::{Chart, ChartOf, Period, Step, Totals, fill, steps, when},
+    stats::{Chart, ChartOf, Step, steps, when},
     views::{
         BODY_MAX, JobRowView, RequestView, filters, method_url, relative, rule_time, schedule_path,
         utc,
@@ -30,6 +30,7 @@ use crate::{
     features::schedules::{
         self, JobSchedule, ScheduleQuery, ScheduleRule, ScheduleView, db::ScheduleDetail,
     },
+    features::stats::{Period, Slots, Totals},
     models::{AppState, Error},
 };
 
@@ -489,7 +490,7 @@ pub struct HistoryView {
 impl HistoryView {
     fn new(
         id: &str,
-        rows: &[db::stats::RunSlotRow],
+        Slots { slots, totals }: &Slots,
         params: &PageParams,
         since: DateTime<Utc>,
         now: DateTime<Utc>,
@@ -498,7 +499,6 @@ impl HistoryView {
         let (step, n) = period.slots();
         let span = step * n;
         let past = since < period.latest(now);
-        let (slots, totals) = fill(period, since, rows.iter().map(|r| (&r.counts, r.manual)));
         let range = if past {
             when(since, span)
         } else {
@@ -513,12 +513,12 @@ impl HistoryView {
                     current: p == period && !past,
                 })
                 .collect(),
-            totals,
+            totals: totals.clone(),
             // the latest period is counted live: its current bar may still grow
             chart: Chart::new(
                 ChartOf::Runs,
                 &range,
-                &slots,
+                slots,
                 period,
                 (!past).then_some(now),
                 |p, at| params.range(id, p, Some(at)),
@@ -601,12 +601,10 @@ async fn load_detail(
 ) -> Result<Option<ScheduleDetailView>, Error> {
     let now = Utc::now();
     let since = params.period.since(now, params.at);
-    let (step, n) = params.period.slots();
-    let until = since + step * n;
     // the latest period has no end: its pending run is listed too
     let runs_in = RunsIn {
         since,
-        until: (since < params.period.latest(now)).then_some(until),
+        until: (since < params.period.latest(now)).then(|| params.period.until(since)),
     };
     let (detail, runs, slots) = tokio::try_join!(
         // one byte more than shown: it tells that the body goes on
@@ -619,10 +617,13 @@ async fn load_detail(
             runs_in,
             i32::from(PAGE_SIZE) + 1
         ),
-        db::stats::run_slots(&state.pool, id, since, step, until),
+        state.stats.schedule(&state.pool, id, params.period, since),
     )?;
     Ok(detail.map(|detail| {
-        let history = HistoryView::new(id, &slots, params, since, now);
+        // none yet: they may be read just before the schedule was created
+        let none = Slots::fill(params.period, since, []);
+        let slots = (*slots).as_ref().unwrap_or(&none);
+        let history = HistoryView::new(id, slots, params, since, now);
         ScheduleDetailView::new(&detail, runs, history, params, now)
     }))
 }
@@ -744,7 +745,13 @@ mod tests {
         let now = at("2026-12-16T13:11:00Z");
         let latest = PageParams::parse(None);
         let since = latest.period.since(now, None);
-        let h = HistoryView::new("s", &[], &latest, since, now);
+        let h = HistoryView::new(
+            "s",
+            &Slots::fill(latest.period, since, []),
+            &latest,
+            since,
+            now,
+        );
         let hrefs = |h: &HistoryView| h.steps.each_ref().map(|s| s.href.clone());
         let [earlier, later, newest] = hrefs(&h);
         assert_eq!(
@@ -756,7 +763,7 @@ mod tests {
 
         let past = PageParams::parse(Some("period=1h&at=2026-12-16T11:00:00Z&cursor=7"));
         let since = past.period.since(now, past.at);
-        let h = HistoryView::new("s", &[], &past, since, now);
+        let h = HistoryView::new("s", &Slots::fill(past.period, since, []), &past, since, now);
         let [_, later, newest] = hrefs(&h);
         assert_eq!(
             later.as_deref(),
@@ -768,7 +775,13 @@ mod tests {
 
         let oldest = PageParams::parse(Some("period=24h&at=2026-11-16T14:00:00Z"));
         let since = oldest.period.since(now, oldest.at);
-        let h = HistoryView::new("s", &[], &oldest, since, now);
+        let h = HistoryView::new(
+            "s",
+            &Slots::fill(oldest.period, since, []),
+            &oldest,
+            since,
+            now,
+        );
         assert_eq!(hrefs(&h)[0], None, "nothing is kept before 30 days");
     }
 
@@ -777,7 +790,13 @@ mod tests {
         let now = at("2026-12-16T13:11:00Z");
         let params = PageParams::parse(None);
         let since = params.period.since(now, None);
-        let h = HistoryView::new("s", &[], &params, since, now);
+        let h = HistoryView::new(
+            "s",
+            &Slots::fill(params.period, since, []),
+            &params,
+            since,
+            now,
+        );
         assert_eq!(
             h.chart.bars.first().and_then(|b| b.href.as_deref()),
             Some("/ui/schedules/s?period=1h&at=2026-12-15T14:00:00Z")

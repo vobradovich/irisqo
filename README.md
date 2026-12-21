@@ -237,6 +237,11 @@ All paths below start with `/api/v1`. See [JSON v1](docs/json-v1.md) for fields 
 | `POST /schedules/{id}/resume` | Resume a paused or stopped schedule |
 | `POST /schedules/{id}/run` | Run now without moving the next run |
 | `DELETE /schedules/{id}` | Delete a schedule |
+| `GET /schedules/{id}/stats` | Count the runs of a schedule [over a period](docs/json-v1.md#statistics) |
+| `GET /stats/queue` | Count the jobs by state |
+| `GET /stats/jobs` | Count the finished jobs over 1 hour to 30 days, by slots |
+| `GET /stats/top-jobs` | List the slowest jobs or those with the most attempts |
+| `GET /stats/failing-schedules` | List the failing schedules |
 
 A new job or schedule returns `201 Created`. An existing one returns `200 OK`.
 Reusing a job key returns the same job until retention or deletion removes it.
@@ -342,7 +347,7 @@ The UI checks `Sec-Fetch-Site` on writes and falls back to comparing `Origin` wi
   For periods up to 24 hours it lists the slowest jobs and those with the most attempts; expand a row
   for its history.
   [Minute totals](docs/sql.md#stats) close 30 seconds after each minute ends. Recent counts update
-  at most once a second. Very short retention can delete jobs before they count.
+  at most once a second, the lists every 15 seconds. The [API](docs/json-v1.md#statistics) has the same data. Very short retention can delete jobs before they count.
 - **Instances** shows roles, state, start time, last heartbeat, held jobs and results from the past 24 hours.
 - **Settings** shows this instance's options read-only and hides secrets.
 

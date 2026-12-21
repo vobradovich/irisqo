@@ -220,10 +220,14 @@ async fn the_live_tail_starts_where_the_closed_buckets_end(pool: PgPool) -> anyh
     )
     .execute(&pool)
     .await?;
-    let tail = state.stats_tail.get(&pool).await?;
+    let tail = state.stats.tail(&pool).await?;
     assert!(
         tail.since > Utc::now() - chrono::Duration::minutes(6),
         "at most 5 minutes back"
+    );
+    assert!(
+        tail.closed_until.expect("a closed bucket") < Utc::now() - chrono::Duration::minutes(8),
+        "the end of the last bucket: the minutes up to the tail are counted by neither"
     );
     assert_eq!(
         tail.rows.iter().map(|r| r.completed).sum::<i64>(),
@@ -232,7 +236,7 @@ async fn the_live_tail_starts_where_the_closed_buckets_end(pool: PgPool) -> anyh
     );
     // served again within a second, not counted again
     sqlx::query("DELETE FROM processed").execute(&pool).await?;
-    let again = state.stats_tail.get(&pool).await?;
+    let again = state.stats.tail(&pool).await?;
     assert_eq!(again.rows.iter().map(|r| r.completed).sum::<i64>(), 1);
     Ok(())
 }
@@ -346,5 +350,339 @@ async fn stats_page_shows_the_closed_buckets_the_tops_of_a_day_and_the_failing_s
         html.contains("of 9 processed"),
         "completed and failed of the bucket"
     );
+    Ok(())
+}
+
+/// `GET /api/v1/{path}` of the app: the status and the JSON.
+async fn get(
+    state: &irisqo::AppState,
+    addr: std::net::SocketAddr,
+    path: &str,
+) -> (StatusCode, serde_json::Value) {
+    common::send_json(
+        state,
+        Method::GET,
+        &format!("http://{addr}/api/v1/{path}"),
+        "",
+    )
+    .await
+}
+
+fn time(value: &serde_json::Value) -> DateTime<Utc> {
+    value.as_str().and_then(|at| at.parse().ok()).expect("time")
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn queue_stats_api_counts_states_once_a_second(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    common::insert_enqueued(&pool, 3).await;
+    common::insert_in_flow(&pool, "erp", 2).await;
+    let (status, first) = get(&state, addr, "stats/queue").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    for (field, count) in [
+        ("scheduled", 0),
+        ("waiting", 2),
+        ("enqueued", 3),
+        ("processing", 0),
+        ("instances", 0),
+    ] {
+        assert_eq!(first[field], count, "{field}");
+    }
+    assert!(first["lag_seconds"].is_number(), "{first}");
+
+    // many at once after the second: one count for all of them
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let gets = (0..10).map(|_| get(&state, addr, "stats/queue"));
+    let answers = futures::future::join_all(gets).await;
+    assert_ne!(answers[0].1["at"], first["at"], "counted again");
+    for (_, answer) in &answers {
+        assert_eq!(answer["at"], answers[0].1["at"], "the same count");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn job_stats_api_sums_closed_and_live_minutes_by_slot(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    common::insert_enqueued(&pool, 1).await;
+    common::run_enqueued(&state).await;
+    sqlx::query(
+        "INSERT INTO stats (bucket, span, completed, failed, cancelled, retried, released, dur_sum, dur_count, dur_max)
+        VALUES (date_trunc('minute', now()) - interval '1 hour', '1 minute', 7, 2, 1, 4, 3, 18, 9, 5)",
+    )
+    .execute(&pool)
+    .await?;
+    for (period, slots, step) in [
+        ("6h", 72, 300),
+        ("24h", 24, 3600),
+        ("7d", 28, 21_600),
+        ("30d", 30, 86_400),
+    ] {
+        let (status, stats) = get(&state, addr, &format!("stats/jobs?period={period}")).await;
+        assert_eq!(status, StatusCode::OK, "{stats}");
+        assert_eq!(stats["period"], period);
+        assert_eq!(stats["step_seconds"], step, "{period}");
+        let rows = stats["slots"].as_array().expect("slots");
+        assert_eq!(rows.len(), slots, "{period}: the empty ones too");
+        assert_eq!(rows[0]["at"], stats["since"], "{period}");
+        let (since, until) = (time(&stats["since"]), time(&stats["until"]));
+        assert_eq!(
+            until - since,
+            chrono::Duration::seconds(i64::try_from(slots)? * step),
+            "{period}"
+        );
+        // the scheduler stood still for an hour: what is closed ends there, not 5 minutes ago
+        let closed = Utc::now() - time(&stats["closed_until"]);
+        assert!(
+            (58..=60).contains(&closed.num_minutes()),
+            "{period}: {closed}"
+        );
+        // the closed 7 and the live one
+        let totals = &stats["totals"];
+        assert_eq!(totals["completed"], 8, "{period}");
+        assert_eq!(
+            (&totals["failed"], &totals["cancelled"]),
+            (&2.into(), &1.into())
+        );
+        assert_eq!(
+            (&totals["retried"], &totals["released"]),
+            (&4.into(), &3.into())
+        );
+        assert_eq!(totals["duration_max_seconds"], 5.0);
+        let sum: i64 = rows
+            .iter()
+            .filter_map(|row| row["completed"].as_i64())
+            .sum();
+        assert_eq!(sum, 8, "{period}: the slots sum to the totals");
+    }
+    // a past day without jobs, from a time inside of a slot
+    let day = Utc::now() - chrono::Duration::days(5);
+    let at = day.format("%Y-%m-%dT05:07:30Z");
+    let (status, stats) = get(&state, addr, &format!("stats/jobs?at={at}")).await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["since"], day.format("%Y-%m-%dT05:00:00Z").to_string());
+    assert_eq!(stats["closed_until"], stats["until"], "all closed");
+    assert_eq!(stats["totals"]["completed"], 0);
+    assert!(stats["totals"]["duration_avg_seconds"].is_null());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn job_stats_api_counts_open_minutes_of_past_period(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    common::insert_enqueued(&pool, 1).await;
+    common::run_enqueued(&state).await;
+    // every time is from this minute: the test may go on into the next one
+    let minute: DateTime<Utc> = sqlx::query_scalar("SELECT date_trunc('minute', now())")
+        .fetch_one(&pool)
+        .await?;
+    let closed = minute - chrono::Duration::minutes(2);
+    sqlx::query(
+        "INSERT INTO stats (bucket, span, completed, failed, cancelled, retried, released, dur_sum, dur_count, dur_max)
+        VALUES ($1 - interval '1 minute', '1 minute', 7, 0, 0, 0, 0, 0, 0, 0)",
+    )
+    .bind(closed)
+    .execute(&pool)
+    .await?;
+    // finished in the last minute of the hour, not closed yet
+    sqlx::query("UPDATE processed SET at = $1, started_at = $1")
+        .bind(minute - chrono::Duration::seconds(30))
+        .execute(&pool)
+        .await?;
+    let since = minute - chrono::Duration::hours(1);
+    let path = format!(
+        "stats/jobs?period=1h&at={}",
+        since.format("%Y-%m-%dT%H:%M:%SZ")
+    );
+    let (status, stats) = get(&state, addr, &path).await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(time(&stats["until"]), minute, "the hour is over");
+    assert_eq!(time(&stats["closed_until"]), closed);
+    assert_eq!(
+        stats["totals"]["completed"], 8,
+        "the closed 7 and the open one"
+    );
+    assert_eq!(stats["slots"][59]["completed"], 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn job_stats_api_without_closed_minute_closes_none(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let ids = common::insert_enqueued(&pool, 3).await;
+    common::run_enqueued(&state).await;
+    // no scheduler has run: one finished now, one 3 minutes ago, one before the live minutes
+    sqlx::query(
+        "UPDATE processed AS p SET at = now() - v.ago, started_at = now() - v.ago
+        FROM (VALUES ($1::bigint, interval '3 minutes'), ($2, interval '10 minutes')) AS v(id, ago)
+        WHERE p.id = v.id",
+    )
+    .bind(ids[0])
+    .bind(ids[1])
+    .execute(&pool)
+    .await?;
+    let (status, stats) = get(&state, addr, "stats/jobs?period=1h").await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["closed_until"], stats["since"], "nothing is closed");
+    assert_eq!(stats["totals"]["completed"], 2, "the live minutes");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn times_of_one_slot_share_cached_read(pool: PgPool) -> anyhow::Result<()> {
+    use irisqo::{db::stats::TopBy, features::stats::Period};
+    let state = common::state(pool.clone());
+    let start: DateTime<Utc> = "2026-12-14T05:00:00Z".parse()?;
+    let inside = start + chrono::Duration::seconds(1234);
+    // a read each, of a cache of 15 s: the others cut the same way
+    let read = async |since| {
+        let top = state
+            .stats
+            .top_jobs(&pool, TopBy::Duration, Period::Day, since);
+        top.await
+    };
+    let (first, second) = (read(start).await?, read(inside).await?);
+    assert!(std::sync::Arc::ptr_eq(&first, &second), "read once");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn schedule_page_opens_right_after_its_404(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool);
+    let addr = common::spawn_app(&state).await;
+    let page = format!("http://{addr}/ui/schedules/new");
+    let response = common::request(&state, Method::GET, &page).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let uri = format!("http://{addr}/api/v1/schedules/new");
+    let body = r#"{"url": "noop://x", "interval": 3600}"#;
+    let (status, answer) = common::send_json(&state, Method::PUT, &uri, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let response = common::request(&state, Method::GET, &page).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn top_jobs_api_ranks_runs_by_duration_or_attempt(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let ids = common::insert_enqueued(&pool, 2).await;
+    sqlx::query(
+        "INSERT INTO stats_top (bucket, id, duration, attempt, status)
+        SELECT date_trunc('minute', now()) - interval '1 hour', id, duration, attempt, status
+        FROM (VALUES ($1::bigint, 1.5::float8, 0, 'completed'), ($2, 0.5, 2, 'failed'), (999, 9, 0, 'cancelled'))
+            AS v(id, duration, attempt, status)",
+    )
+    .bind(ids[0])
+    .bind(ids[1])
+    .execute(&pool)
+    .await?;
+    let ranked = |top: &serde_json::Value| -> Vec<i64> {
+        let rows = top["data"].as_array().expect("data");
+        rows.iter().filter_map(|row| row["id"].as_i64()).collect()
+    };
+    let (status, top) = get(&state, addr, "stats/top-jobs").await;
+    assert_eq!(status, StatusCode::OK, "{top}");
+    assert_eq!(
+        (&top["by"], &top["period"]),
+        (&"duration".into(), &"24h".into())
+    );
+    assert_eq!(ranked(&top), [999, ids[0], ids[1]]);
+    assert!(top["data"][0].get("meta").is_none(), "the job is deleted");
+    assert_eq!(top["data"][1]["status"], "completed");
+    assert_eq!(top["data"][1]["duration_seconds"], 1.5);
+    assert!(top["data"][1]["meta"].is_object());
+    let (_, top) = get(&state, addr, "stats/top-jobs?by=attempt&period=6h").await;
+    assert_eq!(ranked(&top), [ids[1]], "only a job that was tried again");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn schedule_stats_api_counts_runs_and_lists_failing(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let ids = common::insert_enqueued(&pool, 3).await;
+    common::run_enqueued(&state).await;
+    // two runs of the rule, the last one failed, and before them a run now
+    sqlx::query(
+        "WITH s AS (INSERT INTO schedules (schedule_id, rule, meta) VALUES ('nightly', '60', '{}')),
+        r AS (INSERT INTO schedule_runs (schedule_id, next_at) VALUES ('nightly', now() + interval '1 hour')),
+        j AS (UPDATE jobs SET schedule_id = 'nightly', scheduled_at = CASE WHEN id > $1 THEN now() END)
+        UPDATE processed SET status = 'failed', attempt = 1 WHERE id = $2",
+    )
+    .bind(ids[0])
+    .bind(ids[2])
+    .execute(&pool)
+    .await?;
+    let (status, stats) = get(&state, addr, "schedules/nightly/stats?period=7d").await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["slots"].as_array().map(Vec::len), Some(28));
+    for counts in [&stats["totals"], &stats["slots"][27]] {
+        for (field, count) in [
+            ("completed", 1),
+            ("failed", 1),
+            ("cancelled", 0),
+            ("manual", 1),
+            ("retried", 1),
+        ] {
+            assert_eq!(counts[field], count, "{field}: {counts}");
+        }
+    }
+    let (status, _) = get(&state, addr, "schedules/none/stats").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, failing) = get(&state, addr, "stats/failing-schedules").await;
+    assert_eq!(status, StatusCode::OK, "{failing}");
+    assert_eq!(failing["data"].as_array().map(Vec::len), Some(1));
+    assert_eq!(failing["data"][0]["schedule_id"], "nightly");
+    assert_eq!(failing["data"][0]["job_id"], ids[2]);
+    assert!(failing["data"][0]["failed_at"].is_string());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn stats_api_refuses_wrong_period(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool);
+    let addr = common::spawn_app(&state).await;
+    let ago = |days| {
+        (Utc::now() - chrono::Duration::days(days))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    };
+    for (path, parameter) in [
+        ("stats/jobs?period=2h".to_owned(), "period"),
+        ("stats/top-jobs?period=7d".to_owned(), "period"),
+        ("schedules/x/stats?period=30d".to_owned(), "period"),
+        ("stats/top-jobs?by=url".to_owned(), "by"),
+        ("stats/jobs?at=yesterday".to_owned(), "at"),
+        (format!("stats/jobs?at={}", ago(-1)), "at"),
+        (format!("stats/jobs?at={}", ago(31)), "at"),
+        (format!("stats/top-jobs?at={}", ago(2)), "at"),
+    ] {
+        let (status, problem) = get(&state, addr, &path).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(
+            problem["errors"].as_array().map(Vec::len),
+            Some(1),
+            "{path}"
+        );
+        assert_eq!(problem["errors"][0]["parameter"], parameter, "{path}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn failed_stats_read_is_503_with_retry_after(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    sqlx::query("DROP TABLE stats_top").execute(&pool).await?;
+    let uri = format!("http://{addr}/api/v1/stats/top-jobs");
+    let response = common::request(&state, Method::GET, &uri).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "1");
     Ok(())
 }

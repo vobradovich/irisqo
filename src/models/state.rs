@@ -11,7 +11,8 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::{Held, Options, TargetPolicy, targets::GuardedResolver};
-use crate::db::{jobqueue::ActionOutcome, pool::ServicePool, setup, stats};
+use crate::db::{jobqueue::ActionOutcome, pool::ServicePool, setup};
+use crate::features::stats::Stats;
 
 #[cfg(not(any(feature = "rustls", feature = "native-tls")))]
 compile_error!("enable a TLS backend: feature `rustls` (default) or `native-tls`");
@@ -161,8 +162,8 @@ pub struct AppState {
     /// Flows that lost or got a job, for the promoter of this process.
     promote_keys: Mutex<HashSet<String>>,
     promote_wake: Notify,
-    /// The minutes of the Stats page not closed yet, counted at most once a second.
-    pub stats_tail: stats::TailCache,
+    /// The statistics for the API and the UI, read at most once a second.
+    pub stats: Stats,
 }
 
 /// More keys than this are left to the pass of the scheduler.
@@ -245,7 +246,7 @@ impl AppState {
             held: Held::default(),
             promote_keys: Mutex::default(),
             promote_wake: Notify::new(),
-            stats_tail: stats::TailCache::default(),
+            stats: Stats::default(),
         })
     }
 

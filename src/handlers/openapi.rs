@@ -6,7 +6,7 @@ use super::{job_request::JobRequest, jobs};
 use crate::features::{
     batches::{self, BatchWebhook},
     callbacks::CallbackWebhook,
-    flows, history, instances, results, schedules,
+    flows, history, instances, results, schedules, stats,
 };
 use crate::models::{JobCreateRow, ParamError, Problem};
 use axum::{Json, Router, routing::get};
@@ -42,6 +42,7 @@ mod compat;
         schedules::http::resume,
         schedules::http::run,
         schedules::http::delete,
+        stats::http::schedule,
         flows::http::get_all,
         flows::http::get_undeclared,
         flows::http::get_by_id,
@@ -50,6 +51,10 @@ mod compat;
         flows::http::resume,
         flows::http::delete,
         instances::http::get_all,
+        stats::http::queue,
+        stats::http::jobs,
+        stats::http::top_jobs,
+        stats::http::failing_schedules,
         history::get_history_by_id,
         results::http::result_by_id,
         results::http::result_by_id_raw,
@@ -235,7 +240,7 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), operations, "{ids:?}");
-        assert_eq!(operations, 30);
+        assert_eq!(operations, 35);
         let schemas = &doc["components"]["schemas"];
         let job = schemas["JobRequest"]["properties"]
             .as_object()
