@@ -51,6 +51,7 @@ pub fn routes(state: Arc<AppState>) -> Router {
         (status = 201, description = "The new job or the first run of a new schedule", body = JobCreateRow),
         (status = 200, description = "The existing job, or the run of a schedule declared again", body = JobCreateRow),
         (status = 400, description = "Invalid fields (RFC 9457 problem with `errors`)", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "The database was locked or too slow: retry after `Retry-After`", body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub(crate) async fn create(

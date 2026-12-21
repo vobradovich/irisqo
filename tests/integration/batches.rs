@@ -220,13 +220,8 @@ async fn concurrent_creates_of_one_key_make_one_batch(pool: PgPool) -> anyhow::R
 async fn batches_with_crossed_job_keys_make_one_and_conflict(pool: PgPool) -> anyhow::Result<()> {
     let state = state(pool.clone());
     let addr = spawn_app(&state).await;
-    // slow inserts: each batch is in the middle of its keys while the other goes through them
-    sqlx::raw_sql(
-        "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(0.001); RETURN NEW; END';
-        CREATE TRIGGER slow BEFORE INSERT ON jobs FOR EACH ROW EXECUTE FUNCTION slow()",
-    )
-    .execute(&pool)
-    .await?;
+    // each batch is in the middle of its keys while the other goes through them
+    slow_inserts(&pool, 0.001).await?;
     for round in 0..3 {
         let mut jobs: Vec<_> = (0..200)
             .map(|n| json!({ "url": "noop://x", "key": format!("{round}-{n}") }))
@@ -868,6 +863,98 @@ async fn create_queues_job_when_its_key_is_freed_meanwhile(pool: PgPool) -> anyh
         Ok(db::jobqueue::create(&pool, job, "i").await?)
     })
     .await?;
+    Ok(())
+}
+
+/// Every insert into `jobs` takes `seconds` more.
+async fn slow_inserts(pool: &PgPool, seconds: f64) -> sqlx::Result<()> {
+    let sql = format!(
+        "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep({seconds}); RETURN NEW; END';
+        CREATE TRIGGER slow BEFORE INSERT ON jobs FOR EACH ROW EXECUTE FUNCTION slow()"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn unavailable(state: &AppState, addr: SocketAddr, path: &str, body: &Value) {
+    let uri = format!("http://{addr}/api/v1{path}");
+    let headers = [("content-type", "application/json")];
+    let response = send(state, Method::POST, &uri, &headers, &body.to_string()).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+    assert_eq!(response.headers()["retry-after"], "1", "{path}");
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn batch_past_its_deadline_is_unavailable(pool: PgPool) -> anyhow::Result<()> {
+    let state = state(pool.clone());
+    let addr = spawn_app(&state).await;
+    slow_inserts(&pool, 6.0).await?;
+    let batch = json!({ "jobs": [{ "url": "noop://x" }] });
+    unavailable(&state, addr, "/batches", &batch).await;
+    assert_eq!(count(&pool, "SELECT count(*) FROM batches").await, 0);
+    assert_eq!(count(&pool, "SELECT count(*) FROM jobs").await, 0);
+    Ok(())
+}
+
+/// The connection goes back to the pool: its next statements must wait as before.
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn create_leaves_lock_timeout_of_connection(pool: PgPool) -> anyhow::Result<()> {
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    let timeout = async || -> sqlx::Result<String> {
+        sqlx::query_scalar("SHOW lock_timeout")
+            .fetch_one(&one)
+            .await
+    };
+    let before = timeout().await?;
+    let job = irisqo::models::JobCreate {
+        key: irisqo::models::JobKey::try_from("k".to_owned()).ok(),
+        ..Default::default()
+    };
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO jobs(meta, key) VALUES ('{}', 'k')")
+        .execute(&mut *tx)
+        .await?;
+    let refused = db::jobqueue::create(&one, job.clone(), "i");
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(5), refused).await?;
+    let Err(irisqo::models::Error::DbError(sqlx::Error::Database(err))) = refused else {
+        panic!("not a database error: {refused:?}");
+    };
+    assert_eq!(err.code().as_deref(), Some("55P03"));
+    assert_eq!(timeout().await?, before, "after an error");
+    tx.rollback().await?;
+    db::jobqueue::create(&one, job, "i").await?;
+    assert_eq!(timeout().await?, before, "after an insert");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn key_held_by_open_transaction_is_unavailable(pool: PgPool) -> anyhow::Result<()> {
+    let state = state(pool.clone());
+    let addr = spawn_app(&state).await;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT enqueue_v1('{\"url\": \"noop://x\", \"key\": \"k\"}')")
+        .execute(&mut *tx)
+        .await?;
+    let job = json!({ "url": "noop://x", "key": "k" });
+    let delayed = json!({ "url": "noop://x", "key": "k", "delay": 60 });
+    let batch = json!({ "jobs": [job] });
+    let answers = async {
+        tokio::join!(
+            unavailable(&state, addr, "/jobs", &job),
+            unavailable(&state, addr, "/jobs", &delayed),
+            unavailable(&state, addr, "/batches", &batch),
+        )
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(8), answers).await?;
+    tx.commit().await?;
+    let (status, body) = post(&state, addr, "/jobs", &job).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(count(&pool, "SELECT count(*) FROM jobs").await, 1);
     Ok(())
 }
 

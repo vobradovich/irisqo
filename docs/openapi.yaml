@@ -103,6 +103,12 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '413':
           description: Over 1000 jobs, or over the size of a request
+        '503':
+          description: 'The database was locked or too slow: retry after `Retry-After`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/batches/{id}:
     get:
       tags:
@@ -570,6 +576,12 @@ paths:
                 $ref: '#/components/schemas/JobCreateRow'
         '400':
           description: Invalid fields (RFC 9457 problem with `errors`)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: 'The database was locked or too slow: retry after `Retry-After`'
           content:
             application/problem+json:
               schema:

@@ -67,6 +67,10 @@ async fn try_create(
     batch: &BatchCreate,
     instance_id: &str,
 ) -> Result<(BatchCreateRow, Stored), Error> {
+    // a key held by an open transaction must not keep the connection for long; `SET LOCAL`: PgBouncer
+    // refuses options of the connection. The lock: over `deadlock_timeout` (1 s), to tell a deadlock
+    // from a wait; the statement: it waits for many keys
+    const BEGIN: &str = "BEGIN; SET LOCAL lock_timeout = '2s'; SET LOCAL statement_timeout = '5s'";
     const SQL_BATCH: &str = "
     INSERT INTO batches(key, meta, total) VALUES ($1, $2, $3)
     ON CONFLICT (key) WHERE key IS NOT NULL DO NOTHING RETURNING id";
@@ -106,7 +110,7 @@ async fn try_create(
     let total = i32::try_from(jobs.len()).map_err(|_| Error::TooManyJobs(jobs.len()))?;
     // a key taken when the insert looks and gone when the select does (deleted): once more
     loop {
-        let mut tx = conn.begin().await?;
+        let mut tx = conn.begin_with(BEGIN).await?;
         let id = sqlx::query_scalar::<_, i64>(SQL_BATCH)
             .bind(batch.key.as_deref())
             .bind(Json(&batch.meta))

@@ -20,9 +20,9 @@ pub async fn begin_read(
     Ok(tx)
 }
 
-/// The statement ran past its deadline (`statement_timeout`).
+/// The statement ran past its deadline (`statement_timeout`) or waited too long for a lock (`lock_timeout`).
 pub fn is_past_deadline(err: &sqlx::Error) -> bool {
-    matches!(err, sqlx::Error::Database(err) if err.code().as_deref() == Some("57014"))
+    matches!(err, sqlx::Error::Database(err) if matches!(err.code().as_deref(), Some("57014" | "55P03")))
 }
 
 /// `%` and `_` of a search term match themselves in `ILIKE`.
