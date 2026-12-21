@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::{Held, Options, TargetPolicy, targets::GuardedResolver};
-use crate::db::{pool::ServicePool, setup, stats};
+use crate::db::{jobqueue::ActionOutcome, pool::ServicePool, setup, stats};
 
 #[cfg(not(any(feature = "rustls", feature = "native-tls")))]
 compile_error!("enable a TLS backend: feature `rustls` (default) or `native-tls`");
@@ -280,6 +280,17 @@ impl AppState {
     /// Resolves when [`AppState::wake_promoter`] was called since the last wait.
     pub async fn promoter_woken(&self) {
         self.promote_wake.notified().await;
+    }
+
+    /// Wakes what a user action on a job gave work to: the job queued again or a callback of its
+    /// cancel, a freed place of the flow.
+    #[must_use]
+    pub fn wake_after(&self, (outcome, flows): (ActionOutcome, Vec<String>)) -> ActionOutcome {
+        if outcome == ActionOutcome::Done {
+            self.wake_workers();
+            self.wake_promoter(flows);
+        }
+        outcome
     }
 
     /// A job was queued by the API, the UI or the scheduler: the worker of this process polls

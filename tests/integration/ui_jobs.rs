@@ -2,7 +2,7 @@ use hyper::{Method, StatusCode};
 use irisqo::db::jobview::{self, JobQuery, JobStatus, SourceFilter, StatusFilter};
 use sqlx::PgPool;
 
-use crate::common;
+use crate::common::{self, job_id};
 
 /// A request without a body.
 async fn send(
@@ -12,14 +12,6 @@ async fn send(
     htmx: bool,
 ) -> (StatusCode, hyper::HeaderMap, String) {
     crate::ui::send(state, method, uri, htmx, "").await
-}
-
-async fn job_id(state: &irisqo::AppState, addr: std::net::SocketAddr, target: &str) -> i64 {
-    let response = common::create(state, addr, target).await;
-    assert_eq!(response.status(), StatusCode::CREATED, "{target}");
-    common::header(&response, "irisqo-job-id")
-        .and_then(|v| v.parse().ok())
-        .expect("job-id")
 }
 
 fn query(status: StatusFilter) -> JobQuery {
@@ -1374,5 +1366,29 @@ async fn api_lists_echo_cursor(pool: PgPool) -> anyhow::Result<()> {
             assert_eq!(ids(page["data"].as_array().expect("data")), shown, "{uri}");
         }
     }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn job_page_offers_run_now_until_queued(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let id = job_id(&state, addr, &format!("http://{addr}/echo?_delay=600")).await;
+    let page = format!("http://{addr}/ui/jobs/{id}");
+    let action = format!("hx-post=\"/ui/jobs/{id}/run\"");
+
+    let (_, _, html) = send(&state, Method::GET, &page, false).await;
+    assert!(html.contains(&format!("{action}>")), "no confirm: {html}");
+    let (status, _, html) = send(&state, Method::POST, &format!("{page}/run"), true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("Queued to run now.") && !html.contains(&action));
+    let (status, _, _) = send(&state, Method::POST, &format!("{page}/run"), true).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // a run of a schedule takes its slot: asked first
+    let run = job_id(&state, addr, &format!("http://{addr}/echo?_interval=60")).await;
+    let page = format!("http://{addr}/ui/jobs/{run}");
+    let (_, _, html) = send(&state, Method::GET, &page, false).await;
+    assert!(html.contains(&format!("hx-confirm=\"Run job {run} now")));
     Ok(())
 }

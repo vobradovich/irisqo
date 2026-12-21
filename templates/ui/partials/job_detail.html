@@ -13,6 +13,11 @@
         <button type="submit"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"></path><path d="M3 4v5h5"></path></svg>Retry now</button>
       </form>
       {% endif %}
+      {% if job.row.status.is_scheduled() %}
+      <form method="post" action="/ui/jobs/{{ job.row.id }}/run" hx-post="/ui/jobs/{{ job.row.id }}/run"{% if job.row.status == JobStatus::Scheduled && let Some((_, at)) = job.rule_at %} hx-confirm="Run job {{ job.row.id }} now instead of {{ at }}? The next run of its schedule keeps its time."{% endif %}>
+        <button type="submit">Run now</button>
+      </form>
+      {% endif %}
       {% if job.row.status.is_pending() %}
       <form method="post" action="/ui/jobs/{{ job.row.id }}/cancel" hx-post="/ui/jobs/{{ job.row.id }}/cancel" hx-confirm="Cancel job {{ job.row.id }}? It will not run.">
         <button type="submit" class="secondary">Cancel</button>

@@ -9,7 +9,7 @@ use irisqo::{
     models::JobWithAttempt,
     services::{jobrunner, retentionservice::RetentionService},
 };
-use sqlx::PgPool;
+use sqlx::{PgPool, Row as _};
 
 use crate::common;
 
@@ -1861,5 +1861,56 @@ async fn a_run_now_made_while_the_next_run_waits_leaves_that_run_in_its_period(
         !html.contains(&format!("/ui/jobs/{manual}\"")),
         "of the hour before: {html}"
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn run_job_now_takes_slot_of_schedule(pool: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(pool).await;
+    let json = format!(r#"{{"url":"http://{}/echo","interval":3600}}"#, api.addr);
+    let run = api.declare("early", &json).await.id;
+    let slot = api.row("early").await.next_at.expect("a slot");
+
+    assert_eq!(
+        api.post(&format!("jobs/{run}/run")).await,
+        StatusCode::NO_CONTENT
+    );
+    api.finish(common::fetch(&api.state, 10).await).await;
+
+    let row = api.row("early").await;
+    assert_ne!(row.next_id, Some(run));
+    assert_eq!(row.next_at, Some(slot + Duration::hours(1)));
+    assert_eq!(api.runs("early").await, 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn claim_gives_lateness_only_of_due_run(pool: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(pool).await;
+    let json = format!(r#"{{"url":"http://{}/echo","interval":3600}}"#, api.addr);
+    let early = api.declare("early", &json).await.id;
+    let due = api.declare("due", &json).await.id;
+    sqlx::query("UPDATE jobs SET scheduled_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(due)
+        .execute(&api.pool)
+        .await?;
+    for run in [early, due] {
+        let status = api.post(&format!("jobs/{run}/run")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    let rows = sqlx::query(db::jobqueue::CLAIM_SQL)
+        .bind(10)
+        .bind(&api.state.instance_id)
+        .bind(std::time::Duration::from_secs(60))
+        .bind(true)
+        .fetch_all(&api.pool)
+        .await?;
+    let late = |id: i64| -> Option<f64> {
+        let row = rows.iter().find(|row| row.get::<i64, _>("id") == id);
+        row.expect("claimed").get("late")
+    };
+    assert_eq!(late(early), None);
+    assert!(late(due).is_some_and(|secs| secs >= 60.0));
     Ok(())
 }

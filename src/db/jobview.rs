@@ -82,6 +82,11 @@ impl JobStatus {
         )
     }
 
+    /// Waiting for its time: it can run now.
+    pub const fn is_scheduled(self) -> bool {
+        matches!(self, JobStatus::Scheduled | JobStatus::Retrying)
+    }
+
     pub const fn is_processed(self) -> bool {
         matches!(
             self,

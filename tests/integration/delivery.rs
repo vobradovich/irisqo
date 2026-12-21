@@ -444,3 +444,70 @@ async fn shutdown_timeout_abandons_an_unfinished_request(pool: PgPool) -> anyhow
     );
     Ok(())
 }
+
+/// `POST /api/v1/jobs/{id}/run`.
+async fn run_now(state: &irisqo::AppState, addr: std::net::SocketAddr, id: i64) -> StatusCode {
+    let uri = format!("http://{addr}/api/v1/jobs/{id}/run");
+    common::request(state, hyper::Method::POST, &uri)
+        .await
+        .status()
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn run_job_now_moves_only_scheduled_job(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let echo = format!("http://{addr}/echo");
+    let delayed = common::job_id(&state, addr, &format!("{echo}?_delay=600")).await;
+    let retrying = format!("{echo}?status=503&_retry=3|fixed|600");
+    let retried = common::job_id(&state, addr, &retrying).await;
+    let in_flow = common::job_id(&state, addr, &format!("{echo}?_delay=600&_flow_key=f")).await;
+    // the first attempt of the retried one fails
+    assert_eq!(common::run_enqueued(&state).await, 1);
+
+    for id in [delayed, retried, in_flow] {
+        assert_eq!(run_now(&state, addr, id).await, StatusCode::NO_CONTENT);
+        assert_eq!(run_now(&state, addr, id).await, StatusCode::CONFLICT);
+    }
+    assert_eq!(run_now(&state, addr, 999_999).await, StatusCode::NOT_FOUND);
+
+    let queued: Vec<(i64, i32, bool)> = sqlx::query_as(
+        "SELECT id, attempt, at <= now() FROM (
+            SELECT id, attempt, at FROM enqueued UNION ALL SELECT id, attempt, at FROM waiting
+        ) AS q ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        queued,
+        [(delayed, 0, true), (retried, 1, true), (in_flow, 0, true)]
+    );
+    for (id, kind) in [
+        (delayed, "enqueued"),
+        (retried, "enqueued"),
+        (in_flow, "waiting"),
+    ] {
+        assert_eq!(
+            common::history(&pool, id).await.pop(),
+            Some((kind.to_owned(), Some("run now by a user".to_owned())))
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn run_job_now_does_not_wait_for_locked_job(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let id = common::job_id(&state, addr, &format!("http://{addr}/echo?_delay=600")).await;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM scheduled WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let locked = crate::reliability::without_waiting(run_now(&state, addr, id)).await;
+    assert_eq!(locked, StatusCode::CONFLICT);
+    tx.rollback().await?;
+    assert_eq!(run_now(&state, addr, id).await, StatusCode::NO_CONTENT);
+    Ok(())
+}
