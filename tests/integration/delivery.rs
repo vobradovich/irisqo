@@ -415,6 +415,44 @@ async fn shutdown_timeout_abandons_running_jobs(pool: PgPool) -> anyhow::Result<
 }
 
 #[sqlx::test(migrations = "./sql/migrations")]
+async fn shutdown_finishes_running_job_and_releases_unstarted_one(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let state = common::state_with(pool.clone(), &["--workers", "1", "--prefetch", "1"]);
+    let addr = common::spawn_app(&state).await;
+    let target = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/?_timeout=10000", target.local_addr()?);
+    for _ in 0..2 {
+        common::create(&state, addr, &url).await;
+    }
+    let worker = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move { WorkerService::new(state).run().await }
+    });
+    // one runs until the target answers, the other is claimed and waits for the worker
+    let limit = Duration::from_secs(5);
+    let (mut request, _) = tokio::time::timeout(limit, target.accept()).await??;
+    let deadline = tokio::time::Instant::now() + limit;
+    while common::count(&pool, "SELECT count(*) FROM claimed").await < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "jobs not claimed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    state.shutdown_token.cancel();
+    _ = request.read(&mut [0; 1024]).await?;
+    request
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+        .await?;
+    tokio::time::timeout(limit, worker).await??;
+    db::instances::kill(&pool, &state.instance_id).await?;
+    let done = "SELECT count(*) FROM processed WHERE status = 'completed'";
+    assert_eq!(common::count(&pool, done).await, 1);
+    let released = "SELECT count(*) FROM enqueued WHERE attempt = 0";
+    assert_eq!(common::count(&pool, released).await, 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
 async fn shutdown_timeout_abandons_an_unfinished_request(pool: PgPool) -> anyhow::Result<()> {
     let state = common::state_with(pool, &["--shutdown-timeout", "1"]);
     let listener = TcpListener::bind("127.0.0.1:0").await?;

@@ -496,7 +496,7 @@ Only the current attempt can finish a job. Late results are discarded.
 Background database calls have a 10-second deadline including connection acquisition.
 A timeout closes the connection and the service treats the answer as lost.
 
-On `SIGINT` or `SIGTERM`, the instance stops claiming jobs. It waits up to `--shutdown-timeout`
+On `SIGINT` or `SIGTERM`, the instance stops claiming and starting jobs. It waits up to `--shutdown-timeout`
 for running jobs and open HTTP requests, writes results and releases unfinished jobs for another attempt.
 
 ## Development
