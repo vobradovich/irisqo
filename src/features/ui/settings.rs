@@ -204,20 +204,8 @@ impl SettingsView {
                 Field::new("Prefetch", scheduler.prefetch.to_string()),
             ],
             network: vec![
-                Field::new(
-                    "Allowed private targets",
-                    if options.allow_targets.0.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        options
-                            .allow_targets
-                            .0
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    },
-                ),
+                Field::new("Allowed private targets", listed(&options.allow_targets.0)),
+                Field::new("Kafka clusters", listed(options.kafka.keys())),
                 Field::new(
                     "CA file",
                     options
@@ -257,6 +245,15 @@ pub async fn settings_page(State(state): State<Arc<AppState>>) -> SettingsPage {
     SettingsPage {
         nav: Nav::new(&state, "settings"),
         view: SettingsView::new(&state.options),
+    }
+}
+
+fn listed(items: impl IntoIterator<Item: ToString>) -> String {
+    let items: Vec<_> = items.into_iter().map(|item| item.to_string()).collect();
+    if items.is_empty() {
+        "none".to_owned()
+    } else {
+        items.join(", ")
     }
 }
 

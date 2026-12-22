@@ -116,6 +116,7 @@ Delivery is [at least once](#delivery-guarantees). Jobs can run out of order.
   Undeclared flow keys allow one job at a time.
 - [Send callbacks](docs/callbacks.md) as Standard Webhooks or relay the response to another service.
   Optionally sign deliveries and callbacks.
+- Send a job to a [Kafka topic](docs/kafka.md) instead of a URL: an outbox for Kafka (beta).
 - Queue jobs as a [batch](docs/batches.md) and get one callback when all of them have ended (beta).
 - Manage jobs, schedules and flows through the [API](#api) or [UI](#ui).
 - Restrict [targets](#targets) and require [authentication](#authentication).
@@ -125,7 +126,6 @@ Delivery is [at least once](#delivery-guarantees). Jobs can run out of order.
 
 #### Planned
 
-- [ ] Kafka sink: deliver a job to a Kafka topic
 - [ ] Bulk actions (cancel, retry, delete by a filter)
 - [ ] .NET SDK
 
@@ -135,6 +135,7 @@ Delivery is [at least once](#delivery-guarantees). Jobs can run out of order.
 - [SQL](docs/sql.md): the schema, transactional enqueue (`enqueue_v1`) and the Postgres settings
 - [Outbox](docs/outbox.md): ordering, permissions and deployment
 - [Callbacks](docs/callbacks.md): `webhook` and `relay`, signatures, delivery
+- [Kafka](docs/kafka.md): messages as jobs, the clusters, rolling it out (beta)
 - [Batches](docs/batches.md): many jobs, one callback (beta)
 - [Flow control v1](docs/flow-control-v1.md): flows, concurrency and rate (beta)
 - [Deploy and runbook](docs/deploy.md): Kubernetes (the chart, a sidecar), upgrades, alerts, what to do when something is wrong
@@ -221,7 +222,7 @@ All paths below start with `/api/v1`. See [JSON v1](docs/json-v1.md) for fields 
 | Request | Action |
 |---|---|
 | `GET /jobs`, `GET /jobs/{id}` | List jobs with their status ([filters and pages](docs/json-v1.md#list-of-jobs)) or read one |
-| `POST /jobs` | Submit a JSON job. The method defaults to POST. Use HTTP, HTTPS or `noop://…` for a job that completes without a request |
+| `POST /jobs` | Submit a JSON job. The method defaults to POST. Use HTTP, HTTPS, [`kafka://…`](docs/kafka.md) for a Kafka message, or `noop://…` for a job that completes without a request |
 | `GET /jobs/{id}/result`, `GET /jobs/{id}/result/raw` | Read the result or raw response body |
 | `GET /jobs/{id}/history` | Read job history |
 | `POST /jobs/{id}/cancel` | Cancel a pending job, otherwise return 409 |
@@ -383,6 +384,7 @@ variable, for example `IRISQO_MAX_TIMEOUT` or `IRISQO_ENV`. Command-line values 
 | `--shutdown-timeout` | 20 | Seconds to finish running jobs. Keep below the orchestrator's grace period |
 | `--api-token` | — | Comma-separated [bearer tokens](#authentication) |
 | `--allow-targets` | — | Extra [target addresses and networks](#targets) |
+| `--kafka` | — | Kafka clusters by name, `orders=/path/client.properties`, comma separated ([Kafka](docs/kafka.md)). Not in the Windows binary |
 | `--ca-file` | — | Additional PEM CA certificates for targets. Requires the default rustls backend. For Postgres use `?sslmode=verify-full&sslrootcert=/path` in the database URL |
 | `--signing-key` | — | Set `IRISQO_SIGNING_KEY` to comma-separated [signing keys](docs/callbacks.md#signature) for rotation. Each starts with `whsec_` followed by 24–64 random bytes encoded as base64 |
 | `--env` | production | `development`, `staging` or `production`. Sets `deployment.environment.name`. Development enables `/echo`, `/error` and private targets |
@@ -507,6 +509,10 @@ cargo test
 
 # integration tests: every test gets its own fresh database on this server
 DATABASE_URL=postgres://postgres@localhost/postgres cargo test --features integration-tests
+
+# the test of a real Kafka: docker run -d -p 9092:9092 apache/kafka:4.1.1
+DATABASE_URL=postgres://postgres@localhost/postgres KAFKA_BOOTSTRAP=localhost:9092 \
+  cargo test --features integration-tests --test integration real_broker -- --ignored
 
 # the same checks as CI
 cargo fmt --all --check

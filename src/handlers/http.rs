@@ -4,8 +4,9 @@ use crate::{
     handlers::job_request::JobRequest,
     models::{
         AppState, Error, JobCallback, JobCreate, JobCreateRow, NewJob, ParamError, Stored,
-        TargetPolicy, WorkerOptions,
+        TargetPolicy, WorkerOptions, decode_text,
         headers::{callback_headers, forwarded_headers},
+        job::parse_target,
     },
     otel::metrics::metrics,
 };
@@ -23,7 +24,7 @@ use opentelemetry::KeyValue;
 
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 use tracing::debug;
-use url::{Url, form_urlencoded};
+use url::form_urlencoded;
 
 pub fn routes(state: Arc<AppState>) -> Router {
     Router::new()
@@ -51,6 +52,13 @@ async fn job_create(
     // the target still percent-encoded; a fully encoded one (no own scheme) is used decoded
     let raw = uri.path().strip_prefix("/to/").unwrap_or_default();
     let target = if has_scheme(raw) { raw } else { &decoded };
+    if let Some(query) = &query
+        && target
+            .get(..6)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("kafka:"))
+    {
+        check_kafka_query(query).map_err(|err| Error::InvalidParams(vec![err]))?;
+    }
     let request = JobRequest::http(&method, forwarded_headers(&headers), body);
     let job = prepare_job(
         &state.options.worker,
@@ -64,6 +72,16 @@ async fn job_create(
     .map_err(Error::InvalidParams)?;
     let (job, stored) = create_job(&state, job).await?;
     Ok((stored.status(), job_headers(&job)))
+}
+
+/// The query is decoded leniently and encoded anew on the target: by then the key of a Kafka message
+/// that is not text (`%FF`) has become another key.
+fn check_kafka_query(query: &str) -> Result<(), ParamError> {
+    query
+        .split('&')
+        .filter(|pair| !pair.starts_with('_'))
+        .try_for_each(|pair| decode_text(pair).map(drop))
+        .map_err(|rule| ParamError::new("url", rule))
 }
 
 /// `true` when `s` starts with a scheme and its `:` (`https:`), as RFC 3986 writes one.
@@ -110,7 +128,7 @@ pub fn prepare_job<'a>(
     callback_headers: HashMap<String, String>,
     now: DateTime<Utc>,
 ) -> Result<NewJob, Vec<ParamError>> {
-    let mut url = Url::parse(target).ok();
+    let mut url = parse_target(target);
     let (mut job, mut callback) = (HashMap::new(), HashMap::new());
     for (name, value) in params {
         let field =
@@ -139,19 +157,13 @@ pub fn prepare_job<'a>(
             errors.extend(found);
             None
         });
-    let parsed = url
-        .and_then(|url| Uri::try_from(url.as_str()).ok())
-        .map(|url| input.url = url)
-        .is_some();
-    if !parsed {
-        errors.push(ParamError::new("url", "is not a valid URL"));
+    // without one the request keeps an empty URL, which `validate` refuses
+    if let Some(url) = url.and_then(|url| Uri::try_from(url.as_str()).ok()) {
+        input.url = url;
     }
-    // a target that does not parse is reported once, not again as not an http one
     let job = input
         .validate(options, targets, now)
-        .map_err(|found| {
-            errors.extend(found.into_iter().filter(|e| parsed || e.parameter != "url"))
-        })
+        .map_err(|found| errors.extend(found))
         .ok();
     job.filter(|_| errors.is_empty()).ok_or(errors)
 }

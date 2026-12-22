@@ -10,7 +10,7 @@ use crate::{
     features::{
         callbacks::{DEFAULT_RETRY, DEFAULT_TIMEOUT},
         history::JobHistoryRow,
-        results::{JobResult, JobResultType},
+        results::{JobResult, JobResultType, KafkaAck},
     },
     models::headers::{HIDDEN, shown_value},
     models::{CallbackMode, JobCallback, JobMeta, JobRetry, JobSink},
@@ -281,6 +281,8 @@ pub struct RequestView {
     pub headers: Vec<(String, String)>,
     pub body: String,
     pub body_size: usize,
+    /// What is shown for a body of no bytes.
+    pub no_body: &'static str,
 }
 
 impl RequestView {
@@ -296,14 +298,20 @@ impl RequestView {
             method,
             url,
             retry_policy: retry_policy(meta.retry),
-            timeout: meta
-                .timeout
-                .map_or_else(|| "default".into(), |ms| format!("{ms} ms")),
+            timeout: match meta.timeout {
+                _ if !meta.sink.takes_timeout() => "of the cluster".into(),
+                Some(ms) => format!("{ms} ms"),
+                None => "default".into(),
+            },
             flow_key: meta.flow_key.as_ref().map(|k| k.as_str().to_owned()),
             // ours, for the target: only the open headers are shown, as in the API
             headers: sorted_headers(headers, shown_value),
             body: body_text(body),
             body_size,
+            no_body: match &meta.sink {
+                JobSink::Kafka(kafka) if kafka.tombstone => "null",
+                JobSink::Kafka(_) | JobSink::Http(_) | JobSink::Noop => "empty",
+            },
         }
     }
 }
@@ -312,6 +320,7 @@ impl RequestView {
 pub fn method_url(sink: &JobSink) -> (String, String) {
     match sink {
         JobSink::Http(http) => (http.method.to_string(), http.url.to_string()),
+        JobSink::Kafka(kafka) => ("-".to_owned(), kafka.url.to_string()),
         JobSink::Noop => ("-".to_owned(), "noop".to_owned()),
     }
 }
@@ -341,6 +350,13 @@ impl ResultView {
                 match &http.error {
                     Some(error) => format!("{:?} · {error}", http.version),
                     None => format!("{:?}", http.version),
+                },
+            ),
+            JobResultType::Kafka(KafkaAck { partition, offset }) => (
+                "Written".into(),
+                match offset {
+                    Some(offset) => format!("partition {partition} · offset {offset}"),
+                    None => format!("partition {partition}"),
                 },
             ),
             JobResultType::Timeout => ("Timeout".into(), String::new()),

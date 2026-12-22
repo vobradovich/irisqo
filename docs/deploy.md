@@ -143,6 +143,7 @@ Over OTLP or at `/metrics`, where `irisqo.jobs.created` is `irisqo_jobs_created_
 | `http.server.request.duration` | histogram, s | `http.request.method`, `http.route`, `http.response.status_code` |
 | `http.server.active_requests` | up-down counter | `http.request.method` |
 | `http.client.request.duration` | histogram, s | `http.request.method`, `server.address`, `server.port`, `http.response.status_code`, `error.type` |
+| `messaging.client.operation.duration` | histogram, s | `irisqo.kafka.cluster`, `error.type` (`unavailable`, `client`, `refused`, `unknown_cluster`): sending the message of a [Kafka job](kafka.md). The topic is not a label: the clients choose it |
 | `db.client.connection.count` | gauge | `db.client.connection.pool.name` (`http`, `services`), `db.client.connection.state` (`idle`, `used`) |
 | `db.client.connection.max` | gauge | `db.client.connection.pool.name` |
 | `irisqo.jobs.created` | counter | `job.type` (`immediate`, `delayed`, `scheduled`): jobs created by requests, not the ones that create none |
@@ -256,6 +257,7 @@ The job's page shows the attempts and the errors.
 | `Blocked target` | add the network to [`allowTargets`](#allowed-targets) |
 | `Response Too Large` | a smaller response, or `IRISQO_MAX_RESPONSE_SIZE` |
 | a timeout | the `timeout` of the job, or the target |
+| `Kafka: …` | [Kafka errors](kafka.md#the-message): the login and the certificates (`client`), the rights to the topic and `max.request.size` (`refused`), the brokers and `min.insync.replicas` (`unavailable`) |
 | 4xx | the request or the target; not retried, except 408, 425 and 429 |
 
 Failed jobs stay for `--retention-failed` (30 days). Once the cause is gone, run them again from their page or with

@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Held, Options, TargetPolicy, targets::GuardedResolver};
 use crate::db::{jobqueue::ActionOutcome, pool::ServicePool, setup};
+use crate::features::kafka::Kafka;
 use crate::features::stats::Stats;
 
 #[cfg(not(any(feature = "rustls", feature = "native-tls")))]
@@ -154,6 +155,8 @@ pub struct AppState {
     /// The addresses a job may call, from `options.environment` and `options.allow_targets`;
     /// the resolver of `client` holds the same policy.
     pub targets: Arc<TargetPolicy>,
+    /// The clients of `options.kafka`.
+    pub kafka: Kafka,
     pub shutdown_token: CancellationToken,
     /// Ends the pause of the worker loader of this process: see [`AppState::wake_workers`].
     pub wake: Notify,
@@ -211,25 +214,24 @@ impl AppState {
     /// On options that [`Options::validate`] refuses.
     #[must_use]
     pub fn with_pool(pool: Pool<Postgres>, instance_id: String, options: Options) -> Arc<AppState> {
+        options.validate().expect("invalid options");
         Self::with_pools(pool.clone(), ServicePool::new(pool), instance_id, options)
     }
 
-    /// Builds the state on top of already connected (and migrated) pools.
-    ///
-    /// # Panics
-    /// On options that [`Options::validate`] refuses.
+    /// Builds the state on top of already connected (and migrated) pools, of validated options: the
+    /// check makes a client of every Kafka cluster.
     #[must_use]
-    pub(crate) fn with_pools(
+    fn with_pools(
         pool: Pool<Postgres>,
         service_pool: ServicePool,
         instance_id: String,
         options: Options,
     ) -> Arc<AppState> {
-        options.validate().expect("invalid options");
-        let targets = Arc::new(TargetPolicy::new(
-            options.environment,
-            options.allow_targets.clone(),
-        ));
+        let targets = Arc::new(
+            TargetPolicy::new(options.environment, options.allow_targets.clone())
+                .with_clusters(options.kafka.keys().map(String::as_str)),
+        );
+        let kafka = Kafka::new(&options.kafka);
         // host names resolve only to the allowed addresses
         let mut http = HttpConnector::new_with_resolver(GuardedResolver::new(Arc::clone(&targets)));
         http.enforce_http(false);
@@ -241,6 +243,7 @@ impl AppState {
             service_pool,
             client: Client::builder(TokioExecutor::new()).build::<_, Full<Bytes>>(https),
             targets,
+            kafka,
             shutdown_token: CancellationToken::new(),
             wake: Notify::new(),
             held: Held::default(),

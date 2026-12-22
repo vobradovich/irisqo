@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use tokio::time::error::Elapsed;
 
 use super::Problem;
-use crate::features::results::JobResult;
+use crate::features::{kafka::KafkaError, results::JobResult};
 
 /// The problem type of [`Error::InvalidParams`] (RFC 9457 `type`), documented there.
 pub const INVALID_PARAMS_TYPE: &str =
@@ -169,7 +169,7 @@ fn describe(errors: &[ParamError]) -> String {
 }
 
 /// `err` and its causes: hyper itself says `client error (Connect)`, a cause says why.
-fn with_causes(err: &(dyn core::error::Error + 'static)) -> String {
+pub(crate) fn with_causes(err: &(dyn core::error::Error + 'static)) -> String {
     iter::successors(Some(err), |&err| err.source())
         .map(ToString::to_string)
         .collect::<Vec<_>>()
@@ -247,6 +247,10 @@ pub enum Error {
     /// The target address is not allowed (SSRF): never retried.
     #[error("Blocked target: {0}")]
     BlockedTarget(String),
+
+    /// The message of a `kafka` job was not written.
+    #[error(transparent)]
+    Kafka(#[from] KafkaError),
 }
 
 impl Error {
@@ -285,6 +289,7 @@ impl Error {
             | Error::InvalidParams(_)
             | Error::ServerError(_)
             | Error::ClientError(_)
+            | Error::Kafka(_)
             | Error::BlockedTarget(_) => false,
         }
     }
@@ -348,6 +353,7 @@ impl From<Error> for Problem {
             | Error::HyperClientError(_)
             | Error::ServerError(_)
             | Error::ClientError(_)
+            | Error::Kafka(_)
             | Error::BlockedTarget(_) => {
                 let problem = Problem::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_detail("The request could not be processed, see the server logs.");

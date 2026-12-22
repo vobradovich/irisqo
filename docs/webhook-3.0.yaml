@@ -126,6 +126,7 @@ components:
           - timeout
           - error
           - http
+          - kafka
         error:
           type: string
         status_code:
@@ -136,6 +137,14 @@ components:
         version:
           type: string
           example: HTTP/1.1
+        offset:
+          type: integer
+          format: int64
+          description: None when the broker knew the message as a repeat and did not say.
+          nullable: true
+        partition:
+          type: integer
+          format: int32
         span_id:
           type: string
           nullable: true

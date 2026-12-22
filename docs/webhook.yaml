@@ -197,6 +197,31 @@ components:
               type: string
               enum:
               - http
+      - allOf:
+        - $ref: '#/components/schemas/KafkaAck'
+        - type: object
+          required:
+          - result
+          properties:
+            result:
+              type: string
+              enum:
+              - kafka
+    KafkaAck:
+      type: object
+      description: Where the cluster wrote the message of a `kafka` job, on all its in-sync replicas.
+      required:
+      - partition
+      properties:
+        offset:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: None when the broker knew the message as a repeat and did not say.
+        partition:
+          type: integer
+          format: int32
     UnsuccessfulJob:
       type: object
       description: A job of a batch that did not complete.

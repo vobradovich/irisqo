@@ -7,4 +7,4 @@
 </dl>
 {% endif %}
 <h3 class="with-copy">Body · {{ request.body_size }} B{% if request.body_size > 0 %}{{ c::copy_next("body preview") }}{% endif %}</h3>
-{% if request.body_size > 0 %}<pre class="body">{{ request.body }}</pre>{% else %}<p class="muted">empty</p>{% endif %}
+{% if request.body_size > 0 %}<pre class="body">{{ request.body }}</pre>{% else %}<p class="muted">{{ request.no_body }}</p>{% endif %}

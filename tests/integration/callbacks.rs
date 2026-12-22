@@ -26,7 +26,7 @@ async fn job_id(state: &irisqo::AppState, addr: SocketAddr, target: &str) -> i64
         .expect("irisqo-job-id")
 }
 
-async fn callbacks(pool: &PgPool, parent: i64) -> Vec<i64> {
+pub async fn callbacks(pool: &PgPool, parent: i64) -> Vec<i64> {
     sqlx::query_scalar("SELECT id FROM jobs WHERE parent_id = $1 ORDER BY id")
         .bind(parent)
         .fetch_all(pool)
@@ -52,7 +52,7 @@ async fn stored_body(pool: &PgPool, id: i64) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-async fn webhook(pool: &PgPool, id: i64) -> serde_json::Value {
+pub async fn webhook(pool: &PgPool, id: i64) -> serde_json::Value {
     serde_json::from_slice(&stored_body(pool, id).await).expect("webhook json")
 }
 

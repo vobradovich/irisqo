@@ -1891,12 +1891,16 @@ components:
           enum:
           - noop
           - http
+          - kafka
           description: '- `noop`: Completes at once and does nothing: for dry runs and load tests.'
         method:
           type: string
           example: POST
         url:
           type: string
+        tombstone:
+          type: boolean
+          description: 'The value of the message is null, not empty: it deletes the key from a compacted topic.'
         callback:
           $ref: '#/components/schemas/JobCallback'
         callback_as:
@@ -2004,9 +2008,17 @@ components:
         timeout:
           type: integer
           format: int32
-          description: Milliseconds; `--timeout` when absent.
+          description: |-
+            Milliseconds; `--timeout` when absent. Not for a `kafka` url: a message on its way cannot be
+            called back, the cluster has the limit.
           maximum: 999999999
           minimum: 1
+          nullable: true
+        tombstone:
+          type: boolean
+          description: |-
+            `true` sends a null value, which deletes the key from a compacted topic. Only for a `kafka` url
+            with a `key`, not together with `body` or `body_base64`.
           nullable: true
         tz:
           type: string
@@ -2019,7 +2031,9 @@ components:
           example: 2030-01-01T00:00:00Z
         url:
           type: string
-          description: An `http` or `https` URL; `noop://…` is the `noop` sink. Required.
+          description: |-
+            An `http` or `https` URL; `kafka://{cluster}/{topic}?key={key}` is a Kafka message, `noop://…`
+            the `noop` sink. Required.
     JobResult:
       type: object
       required:
@@ -2055,6 +2069,7 @@ components:
           - timeout
           - error
           - http
+          - kafka
         error:
           type: string
         status_code:
@@ -2065,6 +2080,14 @@ components:
         version:
           type: string
           example: HTTP/1.1
+        offset:
+          type: integer
+          format: int64
+          description: None when the broker knew the message as a repeat and did not say.
+          nullable: true
+        partition:
+          type: integer
+          format: int32
         span_id:
           type: string
           nullable: true

@@ -70,7 +70,7 @@ pub enum JobResultType {
         error: String,
     },
     Http(HttpResponseMeta),
-    // Kafka,
+    Kafka(KafkaAck),
     // Redis,
     // RabbitMq,
 }
@@ -87,6 +87,15 @@ pub struct HttpResponseMeta {
     /// text of it, as `error` of a result that has no response.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub error: Option<String>,
+}
+
+/// Where the cluster wrote the message of a `kafka` job, on all its in-sync replicas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct KafkaAck {
+    pub partition: i32,
+    /// None when the broker knew the message as a repeat and did not say.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub offset: Option<i64>,
 }
 
 impl JobResult {
@@ -140,6 +149,11 @@ impl JobResult {
         Self::with_type(attempt, JobResultType::None)
     }
 
+    /// A `kafka` job: the message is written.
+    pub(crate) fn kafka(attempt: i32, ack: KafkaAck) -> JobResult {
+        Self::with_type(attempt, JobResultType::Kafka(ack))
+    }
+
     /// The failure of an attempt: the response it got, or the error.
     pub fn failed(attempt: i32, err: Error) -> JobResult {
         match err {
@@ -161,6 +175,7 @@ impl JobResult {
             | Error::HyperError(_)
             | Error::HyperClientError(_)
             | Error::InvalidParams(_)
+            | Error::Kafka(_)
             | Error::BlockedTarget(_) => Self::with_type(
                 attempt,
                 JobResultType::Error {
@@ -212,6 +227,7 @@ impl JobResult {
         match &self.meta.result {
             JobResultType::Http(meta) => Some(meta.status_code),
             JobResultType::None
+            | JobResultType::Kafka(_)
             | JobResultType::Cancelled
             | JobResultType::Timeout
             | JobResultType::Error { .. } => None,
@@ -226,7 +242,9 @@ impl JobResult {
             JobResultType::Http(meta) if meta.error.is_some() || !meta.status_code.is_success() => {
                 CallbackType::Failed
             }
-            JobResultType::None | JobResultType::Http(_) => CallbackType::Completed,
+            JobResultType::None | JobResultType::Http(_) | JobResultType::Kafka(_) => {
+                CallbackType::Completed
+            }
         }
     }
 
@@ -244,7 +262,7 @@ impl JobResult {
                 Some(error) => format!("HTTP {}: {error}", meta.status_code.as_u16()),
                 None => format!("HTTP {}", meta.status_code.as_u16()),
             }),
-            JobResultType::None | JobResultType::Cancelled => None,
+            JobResultType::None | JobResultType::Kafka(_) | JobResultType::Cancelled => None,
         }
     }
 

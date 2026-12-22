@@ -4,6 +4,7 @@ pub mod echo;
 pub mod flows;
 pub mod history;
 pub mod instances;
+pub mod kafka;
 pub mod live;
 pub mod results;
 pub mod schedules;

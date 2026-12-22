@@ -13,6 +13,8 @@ mod callbacks;
 mod common;
 mod delivery;
 mod flows;
+#[cfg(feature = "kafka")]
+mod kafka;
 mod limits;
 mod otel;
 mod reliability;

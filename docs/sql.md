@@ -481,8 +481,9 @@ GRANT USAGE ON SEQUENCE irisqo.history_seq TO shop;  -- the default of history.s
 ```
 
 ```text
-url (http, https; noop://… is the noop sink)
+url (http, https; kafka://cluster/topic?key=… is a Kafka message; noop://… is the noop sink)
 method (default POST), headers (object of strings), body (a string as it is, any other JSON as JSON text with content-type application/json) | body_base64
+tombstone (true: a null value, only of a kafka url with a key and without a body)
 at (RFC 3339 or unix seconds, 1970 to 9999) | delay (seconds), timeout (ms; none: --timeout when the job runs)
 retry (none: no retries) { policy fixed | fibonacci | exponential, count (up to 9999),
       delay (seconds; fixed without it retries at once), max_delay (seconds, backoffs) },
@@ -499,7 +500,9 @@ by `prepare_callback_v1(p_callback jsonb, OUT o_callback jsonb, OUT o_error text
 
 Only the format is checked, not the target (no DNS, no private-address check). Notes on the function body:
 
-- the sink comes from `url`: `noop://…` is the `noop` sink, any other URL an `http` one;
+- the sink comes from `url`: `noop://…` is the `noop` sink, `kafka://…` the `kafka` one, any other URL an `http` one;
+- of a `kafka://` URL ([kafka.md](kafka.md)) `validate_kafka_url_v1(p_url text)` checks the form, the name of the cluster is not: the database does not know
+  the settings of the workers;
 - of an http(s) URL `validate_url_v1(p_url text, p_field text)` checks the form only: the characters of RFC 3986,
   `[user@]host[:port][path][?query][#fragment]`, a port up to 65535. A wrong address passes (`http://999.1.1.1`): such a
   job fails when it runs, one with such a `callback.url` too, a batch finishes without its callback. The log says why;

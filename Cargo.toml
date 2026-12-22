@@ -2,7 +2,7 @@
 name = "irisqo"
 version = "0.6.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 authors = ["vobradovich"]
 description = "Self-hosted HTTP job queue on Postgres: retries, delays, cron schedules and flows"
 license = "MIT"
@@ -38,6 +38,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 http = "1"
 http-body-util = { version = "0.1" }
 url = { version = "2.5" }
+percent-encoding = "2.3"
 ipnet = "2"
 tower-service = "0.3"
 hmac = "0.13"
@@ -71,18 +72,22 @@ bytes = { version = "1", features = ["serde"] }
 ulid = { version = "3" }
 croner = { version = "5", default-features = false, features = ["std", "jiff"] }
 fastrand = "2"
+# The Kafka sink; its TLS is rustls in every build, with the roots of the system
+confluent-kafka = { version = "1.1", default-features = false, features = ["platform-verifier", "gzip", "snappy", "lz4", "zstd"], optional = true }
 utoipa = { version = "6", features = ["chrono"] }
 
 [features]
-# Both on by default; `default-features = false` keeps the platform TLS library (native-tls) and
+# All on by default; `default-features = false` leaves Kafka out and keeps the platform TLS library (native-tls) and
 # the system time zone database, as before. Pick one TLS backend: `rustls` or `native-tls`.
-default = ["rustls", "tzdb-bundled"]
+default = ["rustls", "tzdb-bundled", "kafka"]
 # TLS of rustls (crypto: aws-lc-rs, built with a C compiler; roots of the system) for Postgres, HTTP targets and OTLP
 rustls = ["dep:hyper-rustls", "dep:rustls", "dep:rustls-native-certs", "sqlx/tls-rustls-aws-lc-rs-native-roots", "opentelemetry-otlp/reqwest-rustls"]
 # TLS of the platform (OpenSSL, Security.framework, SChannel)
 native-tls = ["dep:hyper-tls", "sqlx/tls-native-tls"]
 # The time zone database is built into the binary (for scratch images without /usr/share/zoneinfo)
 tzdb-bundled = ["jiff/tzdb-bundle-always"]
+# Jobs that are Kafka messages (`--kafka`). The client does not support Windows: build there without the default features
+kafka = ["dep:confluent-kafka"]
 # Integration tests need a Postgres server: DATABASE_URL=postgres://... cargo test --features integration-tests
 integration-tests = []
 
@@ -92,6 +97,8 @@ anyhow = "1"
 utoipa = { version = "6", features = ["chrono", "yaml"] }
 # docs/openapi-3.0.yaml is written by a test, as utoipa writes YAML
 yaml_serde = "0.10"
+# an in-process Kafka broker for the tests; unstable, so the exact version
+krafka = { version = "=0.41.0", default-features = false, features = ["rustls-aws-lc-rs", "test-broker"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 
