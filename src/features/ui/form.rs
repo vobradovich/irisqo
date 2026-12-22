@@ -4,7 +4,6 @@
 //! call would carry and goes through [`prepare_job`], so the API and the UI
 //! accept exactly the same jobs, and the preview shows exactly what irisqo parses.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
@@ -403,15 +402,15 @@ impl JobForm {
         }
         let method = Method::from_bytes(self.method.as_bytes()).unwrap_or(Method::POST);
         let request = JobRequest::http(&method, headers, Bytes::from(self.body.clone()));
-        let params = params
-            .iter()
-            .map(|(name, value)| (Cow::Borrowed(*name), Cow::Borrowed(value.as_str())));
+        let query = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(&params)
+            .finish();
         match prepare_job(
             options,
             targets,
             self.url.trim(),
             request,
-            params,
+            &query,
             HashMap::new(),
             now,
         ) {

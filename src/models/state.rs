@@ -218,8 +218,7 @@ impl AppState {
         Self::with_pools(pool.clone(), ServicePool::new(pool), instance_id, options)
     }
 
-    /// Builds the state on top of already connected (and migrated) pools, of validated options: the
-    /// check makes a client of every Kafka cluster.
+    /// Builds the state on top of already connected (and migrated) pools.
     #[must_use]
     fn with_pools(
         pool: Pool<Postgres>,

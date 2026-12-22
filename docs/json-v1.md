@@ -314,10 +314,13 @@ second too. After a `503` wait for `Retry-After`.
 |-----------|-------|
 | `_delay`, `_at`, `_timeout`, `_retry`, `_flow_key`, `_priority`, `_key` | as in JSON |
 | `_cron`, `_interval`, `_tz`, `_until` | as in JSON |
-| `_tombstone` | as in JSON, `true` or `false`; the request has no body |
+| `_tombstone` | as in JSON, `true` or `false`, the request has no body |
 | `_callback_url`, `_callback_method`, `_callback_mode`, `_callback_types`, `_callback_retry`, `_callback_timeout`, `_callback_flow_key`, `_callback_priority` | `callback.*` |
 | `Irisqo-Callback-*` headers | `callback.headers` |
 
-The request's method, other query parameters, headers and body go to the target. `_retry`
-and `_callback_retry` are the text form of a policy; `_callback_types` is a comma-separated
+Of a parameter given twice the last one counts; a repeated `_tombstone` is refused.
+
+The request's method, headers, body and other query parameters go to the target, the parameters as they
+came (`%20` does not become `+`), so a presigned URL keeps its signature. Only a `'` of an HTTP URL
+becomes `%27`, as in JSON. `_retry` and `_callback_retry` are the text form of a policy; `_callback_types` is a comma-separated
 list. Errors are named as the JSON fields (`delay`, `callback.url`).

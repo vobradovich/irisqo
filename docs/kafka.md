@@ -37,11 +37,16 @@ seen where the URL is: no secrets or personal data in it. The API encodes for yo
 but refuses control characters, a space at the end and `.` or `..` in the path;
 `enqueue_v1` refuses it, and takes a URL of up to 4096 characters.
 
-`?key=` picks the partition. The `key` of the job (`_key` of `/to/`) is another thing: it keeps a job from being queued twice.
-`flow_key` limits how many jobs run at once and has nothing to do with the message.
+Three keys, only the first is of the message:
 
-`method` is not used. `timeout` is refused: a message on its way cannot be called back, so an attempt given up on early would
-only write it twice. The cluster has the limit, `delivery.timeout.ms`.
+| Field | What for |
+|---|---|
+| `?key=` | the key of the message: it picks the partition |
+| `key` (`_key`) | keeps a job from being queued twice |
+| `flow_key` (`_flow_key`) | limits how many jobs run at once |
+
+`method` is not used. `timeout` is refused: a message on its way cannot be called back, and giving up early would only
+write it twice. Set `delivery.timeout.ms` of the [cluster](#clusters).
 
 ## The message
 
@@ -52,11 +57,11 @@ only write it twice. The cluster has the limit, `delivery.timeout.ms`.
 | headers | the `headers` of the job and the [`Irisqo-*` headers](../README.md#headers) of a delivery, lowercase, with `traceparent` |
 | partition | by the key as the Java clients do (murmur2) |
 
-**At least once.** An attempt is done when all the in-sync replicas have the message (`acks=all`). Within an attempt the client
-is idempotent; an attempt after a crash or a timeout may write the message again. Tell a repeat by `irisqo-job-id`.
+**At least once.** A job is completed when all the in-sync replicas have the message (`acks=all`). An attempt after a crash or a
+timeout may write it again: tell a repeat by `irisqo-job-id`.
 
-**No order.** A key brings messages to one partition, not in their order: retries and parallel workers mix them. Compare a
-version in the body, as in the [outbox](outbox.md#order).
+**No order.** The messages of a key share a partition, but retries and parallel workers mix them. Compare a version in the
+body, as in the [outbox](outbox.md#order).
 
 The result of the job is `{ "result": "kafka", "partition": 3, "offset": 1042 }`; there is no `offset` when the broker knew the
 message as a repeat and did not say.
@@ -68,8 +73,7 @@ message as a repeat and did not say.
 
 ### A tombstone
 
-A null value deletes its key from a compacted topic. It is asked for by `tombstone`, in the JSON of the API and in `enqueue_v1`,
-or by `_tombstone=true` of `/to/`. The form of the UI has no such field.
+A null value deletes its key from a compacted topic. Ask for it by `tombstone`; the form of the UI has no such field.
 
 ```json
 { "url": "kafka://orders-cluster/order-events?key=order-42", "tombstone": true }
@@ -79,10 +83,10 @@ or by `_tombstone=true` of `/to/`. The form of the UI has no such field.
 curl -X POST 'http://localhost:8102/to/kafka://orders-cluster/order-events?key=order-42&_tombstone=true'
 ```
 
-It needs a `?key=`, and is refused with a body. A `"body": null` is no body, so an empty value.
+It needs a `?key=` and takes no `body` or `body_base64`. Without `tombstone` an absent or null `body` is an empty value.
 
-A tombstone comes in no order too: one late or repeated deletes a newer value of the key. It has no body for a version: put it
-in a header. Its signature is that of an empty body.
+**A late or repeated tombstone deletes a newer value of the key.** It has no body for a version: put it in a header. Its
+signature is that of an empty body.
 
 ## Clusters
 
@@ -102,17 +106,23 @@ sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule require
 - Login: `PLAIN`, or a client certificate (`ssl.keystore.type=PEM`, `ssl.keystore.location`: a file with the key and the
   chain). The client has no SCRAM, OAUTHBEARER or Kerberos yet.
 - TLS trusts the system store, or only `ssl.truststore.location` with `ssl.truststore.type=PEM`. Not `--ca-file`.
-- Limits, in milliseconds: `max.block.ms` (5000, finding the topic), `request.timeout.ms` (5000), `delivery.timeout.ms`
-  (10000, the acknowledgement, with the requests). Keep `max.block.ms` + `delivery.timeout.ms` + 1 s below `--shutdown-timeout`,
-  or a stop writes messages twice.
 - Also: `client.id` (`irisqo`), `compression.type`, `linger.ms`, `max.request.size` (1 MiB).
 - Any other setting is refused, and so are `ssl.*` and `sasl.*` that `security.protocol` does not use: the messages would go in
   plain text. So is an escape other than `\\`, a backslash.
 
+| Limit | Default, ms | Of what |
+|---|---:|---|
+| `max.block.ms` | 5000 | finding the topic, a place in the buffer |
+| `request.timeout.ms` | 5000 | one request to a broker |
+| `delivery.timeout.ms` | 10000 | the acknowledgement, with the repeated requests |
+
+Keep `max.block.ms` + `delivery.timeout.ms` + 1 s below `--shutdown-timeout`, or a stop may write messages twice.
+
 In Kubernetes mount the files from a Secret (`volumes` and `volumeMounts` of the [chart](deploy.md#the-chart)) and set
 `IRISQO_KAFKA` in `env`.
 
-Wrong settings stop the start; brokers that are down do not. A change of a file needs a restart.
+A setting that cannot work stops the start. Brokers that are down and a wrong password do not: they show at the first message, and
+the job is retried. A change of a file needs a restart.
 
 Give irisqo a user of its own with `Write` on its topics, and **without `Create`**: the client asks the brokers to create a topic
 that is missing, so with `auto.create.topics.enable=true` a misspelled topic becomes a real one, and the job is `completed`.
@@ -125,13 +135,12 @@ not support Windows: there build with `--no-default-features --features rustls -
 
 ## Rolling it out
 
-A worker from before Kafka jobs cannot read one and **fails it at once, without a retry**. So:
+**A worker of an older version fails a Kafka job at once, without a retry.** So:
 
 1. Upgrade every instance, without `--kafka`.
-2. Give `--kafka` to the workers, then to `api` and `ui`: they check the name of the cluster.
+2. Give the same `--kafka` to all the workers, then to `api` and `ui`, which check the name of the cluster.
 3. Only then queue `kafka://` jobs with `enqueue_v1`. SQL does not know the clusters: a job for a cluster that does not
    exist is retried, then fails.
 
-All the workers of a database have the same clusters. Before a rollback let the Kafka jobs of the queue
-finish and delete their schedules, the paused ones too: with one left, the schedules page of the older version answers 500.
-So do there the page and the result of a Kafka job that is done, until the retention deletes it.
+Before a rollback let the Kafka jobs finish and delete their schedules, the paused ones too: with one left, the schedules page
+of the older version answers 500. So do the page and the result of a finished Kafka job, until the retention deletes it.

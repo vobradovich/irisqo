@@ -316,6 +316,8 @@ async fn tombstone_of_no_key_or_with_body_is_refused(pool: PgPool) {
     for (query, body) in [
         ("_tombstone=true", ""),
         ("key=a&_tombstone=yes", ""),
+        ("key=a&_tombstone=false&_tombstone=true", ""),
+        ("key=a&_tombstone=true&%5Ftombstone=false", ""),
         ("key=a&_tombstone=true", "x"),
     ] {
         let uri = format!("http://{addr}/to/kafka://orders/t?{query}");
@@ -396,12 +398,13 @@ async fn api_and_enqueue_v1_refuse_same_kafka_urls(pool: PgPool) {
         let queued = enqueue(&pool, job).await;
         assert_eq!(queued.is_ok(), valid, "{url}: {queued:?}");
     }
-    // the query of `/to/` is decoded on its way to the target
+    // `/to/` passes the query on as it came: the parser of the address refuses a bad key
     for (query, url) in [
         ("key=%EF%BF%BD", Some("kafka://orders/t?key=%EF%BF%BD")),
         ("key=%2B7&_retry=1", Some("kafka://orders/t?key=%2B7")),
         ("key=%FF", None),
-        ("k%65y=%FF", None),
+        ("k%65y=a", None),
+        ("key=a%20b&_delay=0", Some("kafka://orders/t?key=a+b")),
         ("key=%ZZ", None),
         ("key=100%", None),
     ] {
