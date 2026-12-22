@@ -70,7 +70,7 @@ A managed cluster shows it in its console too. An allowed network is allowed who
 
 `helm upgrade`: the Job migrates, then the pods roll. `--reuse-values` keeps the values of the release.
 
-From a version before 0.5.2 the upgrade is manual: stop every old instance, back up the database, then install the
+From a version before 0.6.0 the upgrade is manual: stop every old instance, back up the database, then install the
 chart. See [Migrations](migrations.md#the-migrations).
 
 During a rollout the old pods take jobs until they stop, with their old options: after `allowTargets` grows, a job to
@@ -98,7 +98,7 @@ spec:
         preStop:
           sleep: { seconds: 20 }  # answers the jobs irisqo finishes meanwhile
     - name: irisqo
-      image: ghcr.io/vobradovich/irisqo:0.5.2
+      image: ghcr.io/vobradovich/irisqo:0.6.0
       args: [--roles, worker, --no-migrate, --port, "8102"]
       env:
         - name: IRISQO_DB_URL
