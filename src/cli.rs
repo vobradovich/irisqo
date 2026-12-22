@@ -7,7 +7,7 @@ use dotenvy::dotenv;
 use url::Url;
 
 use crate::models::{
-    AllowTargets, ApiTokens, DEFAULT_SCHEMA, DbOptions, Environment, Options, Period,
+    AllowTargets, ApiTokens, DEFAULT_SCHEMA, DbOptions, Environment, KafkaFiles, Options, Period,
     RetentionOptions, Roles, SchedulerOptions, SigningKeys, WorkerOptions, check_schema,
 };
 
@@ -78,6 +78,10 @@ xflags::xflags! {
         /// Private addresses and networks a job may call anyway, comma separated:
         /// 10.1.0.0/16,192.168.1.10. Default: none (development allows all)
         optional --allow-targets list: AllowTargets
+        /// The Kafka clusters of the kafka://name/topic jobs, comma separated: name=path of a file in the
+        /// format of the Java client.properties. TLS trusts the system store or ssl.truststore.location, not
+        /// --ca-file. Not in the Windows build. Default: none
+        optional --kafka list: KafkaFiles
         /// Bearer tokens for /to/* and /api/v1/*, comma separated, at least 16 characters
         /// each (better set by IRISQO_API_TOKEN: a flag shows in ps). Default: none, open
         optional --api-token list: ApiTokens
@@ -217,6 +221,7 @@ impl Serve {
             ca_file,
             env,
             allow_targets,
+            kafka,
             api_token,
             signing_key,
             roles,
@@ -247,6 +252,7 @@ impl Serve {
         take(ca_file, "IRISQO_CA_FILE", &var)?;
         take(env, "IRISQO_ENV", &var)?;
         take(allow_targets, "IRISQO_ALLOW_TARGETS", &var)?;
+        take(kafka, "IRISQO_KAFKA", &var)?;
         take(api_token, "IRISQO_API_TOKEN", &var)?;
         take(signing_key, "IRISQO_SIGNING_KEY", &var)?;
         take(roles, "IRISQO_ROLES", &var)?;
@@ -283,6 +289,10 @@ impl Serve {
             public_url: self.public_url,
             ca_file: self.ca_file,
             allow_targets: self.allow_targets.unwrap_or(d.allow_targets),
+            kafka: match self.kafka {
+                Some(files) => files.load()?,
+                None => d.kafka,
+            },
             no_migrate: self.no_migrate,
             roles: self.roles.unwrap_or(d.roles),
             worker: WorkerOptions {

@@ -8,6 +8,7 @@
 //! rebinding) changes nothing. hyper follows no redirects, so a `302` cannot lead elsewhere.
 
 use std::{
+    collections::BTreeSet,
     error::Error as StdError,
     fmt,
     future::Future,
@@ -31,6 +32,8 @@ pub struct TargetPolicy {
     allow_all: bool,
     /// Non-public networks allowed anyway.
     allow: Vec<IpNet>,
+    /// The names of `--kafka`.
+    clusters: BTreeSet<String>,
 }
 
 /// `--allow-targets`: IP addresses and networks, comma separated
@@ -61,6 +64,7 @@ impl TargetPolicy {
         TargetPolicy {
             allow_all: environment.is_development(),
             allow: allow.0,
+            clusters: BTreeSet::new(),
         }
     }
 
@@ -70,6 +74,23 @@ impl TargetPolicy {
         TargetPolicy {
             allow_all: true,
             allow: Vec::new(),
+            clusters: BTreeSet::new(),
+        }
+    }
+
+    /// The policy that knows the Kafka clusters `names`.
+    #[must_use]
+    pub fn with_clusters<'a>(mut self, names: impl IntoIterator<Item = &'a str>) -> Self {
+        self.clusters = names.into_iter().map(str::to_owned).collect();
+        self
+    }
+
+    /// The cluster of a Kafka URL must be one of `--kafka`.
+    pub fn check_cluster(&self, name: &str) -> Result<(), &'static str> {
+        if self.clusters.contains(name) {
+            Ok(())
+        } else {
+            Err("names a Kafka cluster that this server does not know (--kafka)")
         }
     }
 

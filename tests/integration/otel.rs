@@ -397,7 +397,7 @@ async fn the_prometheus_exporter_serves_the_metrics(pool: PgPool) -> anyhow::Res
 }
 
 /// What `/metrics` answers now.
-fn scrape() -> String {
+pub fn scrape() -> String {
     let registry = irisqo::otel::prometheus::registry().expect("registry");
     irisqo::otel::prometheus::render(registry).expect("text")
 }

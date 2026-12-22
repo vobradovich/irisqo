@@ -4,7 +4,9 @@
 
 use std::{collections::BTreeSet, fmt, str::FromStr, time::Duration};
 
-use super::{AllowTargets, ApiTokens, Environment, SigningKeys};
+use crate::features::kafka::Kafka;
+
+use super::{AllowTargets, ApiTokens, Environment, KafkaClusters, SigningKeys};
 
 /// How often an instance sends its heartbeat and renews the leases of the jobs it holds.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -76,6 +78,8 @@ pub struct Options {
     pub ca_file: Option<std::path::PathBuf>,
     /// Private addresses and networks a job may call anyway.
     pub allow_targets: AllowTargets,
+    /// The Kafka clusters of the `kafka://` jobs (`kafka` feature only).
+    pub kafka: KafkaClusters,
     /// Do not create the schema or run the migrations at the start: the deploy does it.
     pub no_migrate: bool,
     /// What this process does; [`Options::effective_roles`] is what it really does.
@@ -100,6 +104,7 @@ impl Options {
             public_url: None,
             ca_file: None,
             allow_targets: AllowTargets::default(),
+            kafka: KafkaClusters::default(),
             no_migrate: false,
             roles: Roles::default(),
             worker: WorkerOptions::default(),
@@ -146,7 +151,8 @@ impl Options {
             .saturating_sub(self.service_connections())
     }
 
-    /// The first setting that cannot work.
+    /// The first setting that cannot work. With Kafka clusters it needs the Tokio runtime: it makes
+    /// their clients.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.effective_roles().is_empty() {
             return Err(ConfigError::new(
@@ -208,7 +214,8 @@ impl Options {
                 "ca_file needs the rustls feature: a native-tls build trusts the system store only",
             ));
         }
-        Ok(())
+        // before the database is migrated: only a client knows its settings
+        Kafka::check(&self.kafka)
     }
 }
 
@@ -691,4 +698,14 @@ fn periods_are_parsed_as_people_write_them() {
     assert_eq!(period(58 * 3600), "2d 10h");
     assert_eq!(period(30 * 86_400), "30d");
     assert_eq!(Period(None).to_string(), "0");
+}
+
+#[cfg(not(feature = "kafka"))]
+#[test]
+fn kafka_needs_its_feature() {
+    let settings = super::KafkaSettings::parse("bootstrap.servers=b:9092").expect("settings");
+    let mut options = Options::new("postgres://x");
+    options.kafka = KafkaClusters::from([("c".to_owned(), settings)]);
+    let err = options.validate().expect_err("no client").to_string();
+    assert!(err.contains("kafka feature"), "{err}");
 }

@@ -108,17 +108,17 @@ pub async fn refuse_read_only(conn: &mut PgConnection) -> Result<(), sqlx::Error
     Ok(())
 }
 
-/// Refuses a schema without `batches` and a valid index of their jobs (the latest migrations): not
-/// migrated, older, or an interrupted `CREATE INDEX CONCURRENTLY`, which the migration skips.
+/// Refuses a schema without `validate_kafka_url_v1` (the latest migration) and a valid index of the jobs
+/// of a batch: not migrated, older, or an interrupted `CREATE INDEX CONCURRENTLY`, which the migration skips.
 /// Not `_sqlx_migrations`: `migrations_sql` does not create it.
 pub async fn require_schema(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     const SQL: &str = "
-    SELECT to_regclass('batches') IS NOT NULL AND EXISTS (
+    SELECT to_regproc('validate_kafka_url_v1') IS NOT NULL AND EXISTS (
         SELECT 1 FROM pg_index WHERE indexrelid = to_regclass('ix_jobs_batch_id') AND indisvalid)";
     let migrated: bool = sqlx::query_scalar(SQL).fetch_one(conn).await?;
     if !migrated {
         return Err(sqlx::Error::Configuration(
-            "no batches or no valid index ix_jobs_batch_id: run the migrations (docs/migrations.md)"
+            "no validate_kafka_url_v1 or no valid index ix_jobs_batch_id: run the migrations (docs/migrations.md)"
                 .into(),
         ));
     }

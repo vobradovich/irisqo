@@ -3,8 +3,8 @@ use crate::features::schedules::{JobSchedule, ScheduleRule};
 use crate::models::headers::{is_reserved_callback_header, is_reserved_header};
 use crate::models::{
     Delay, FlowKey, HttpMeta, JobCallback, JobCreate, JobKey, JobMeta, JobRetry, JobSink,
-    MILLISECONDS_RULE, NewJob, PRIORITY_RULE, ParamError, Params, ScheduleCreate, TargetPolicy,
-    WorkerOptions, deserialize_method_of, deserialize_uri_of,
+    KafkaMeta, KafkaUrl, MILLISECONDS_RULE, NewJob, PRIORITY_RULE, ParamError, Params,
+    ScheduleCreate, TargetPolicy, WorkerOptions, deserialize_method_of, deserialize_uri_of,
 };
 use axum::body::Bytes;
 use base64::Engine as _;
@@ -34,7 +34,8 @@ pub struct JobRequest {
     #[serde(default, deserialize_with = "deserialize_method")]
     #[schema(value_type = Option<String>)]
     pub(crate) method: Option<Method>,
-    /// An `http` or `https` URL; `noop://…` is the `noop` sink. Required.
+    /// An `http` or `https` URL; `kafka://{cluster}/{topic}?key={key}` is a Kafka message, `noop://…`
+    /// the `noop` sink. Required.
     #[serde(deserialize_with = "deserialize_url")]
     #[schema(value_type = String)]
     pub(crate) url: Uri,
@@ -42,7 +43,8 @@ pub struct JobRequest {
     #[serde(default, deserialize_with = "JobRetry::deserialize_optional")]
     #[schema(schema_with = JobRetry::request_schema)]
     pub(crate) retry: Option<JobRetry>,
-    /// Milliseconds; `--timeout` when absent.
+    /// Milliseconds; `--timeout` when absent. Not for a `kafka` url: a message on its way cannot be
+    /// called back, the cluster has the limit.
     #[schema(value_type = Option<u32>, minimum = 1, maximum = 999_999_999)]
     pub(crate) timeout: Option<NonZeroU32>,
     /// Flow key of the job: 1 to 128 characters of `a-z 0-9 . _ : -`; an empty one is none.
@@ -58,6 +60,9 @@ pub struct JobRequest {
     pub(crate) body: Option<Box<RawValue>>,
     /// Base64 of a binary body, not together with `body`.
     pub(crate) body_base64: Option<String>,
+    /// `true` sends a null value, which deletes the key from a compacted topic. Only for a `kafka` url
+    /// with a `key`, not together with `body` or `body_base64`.
+    pub(crate) tombstone: Option<bool>,
     /// When the job runs: an RFC 3339 time (a string) or unix seconds (a number), to the second;
     /// not together with `delay`.
     #[serde(default, deserialize_with = "at")]
@@ -161,6 +166,7 @@ impl JobRequest {
             headers: Some(headers),
             body: None,
             body_base64: None,
+            tombstone: None,
             at: None,
             delay: None,
             key: None,
@@ -175,9 +181,19 @@ impl JobRequest {
 
     /// The fields of a job that come as text, one by one: the `_*` parameters of `/to/` without
     /// their `_`.
-    pub(crate) const PARAMS: [&str; 11] = [
-        "delay", "at", "timeout", "retry", "flow_key", "priority", "key", "cron", "interval", "tz",
+    pub(crate) const PARAMS: [&str; 12] = [
+        "delay",
+        "at",
+        "timeout",
+        "retry",
+        "flow_key",
+        "priority",
+        "key",
+        "cron",
+        "interval",
+        "tz",
         "until",
+        "tombstone",
     ];
 
     /// The request with the fields of [`Self::PARAMS`] in `params` (`/to/` sets nothing else of
@@ -207,6 +223,7 @@ impl JobRequest {
             interval: p.parse("interval", ScheduleRule::INTERVAL_RULE, |v| v.parse().ok()),
             tz: p.parse("tz", TZ_RULE, |v| TimeZone::get(v).ok()),
             until: p.parse("until", TIME_RULE, JobSchedule::parse_time),
+            tombstone: p.parse("tombstone", "must be true or false", |v| v.parse().ok()),
             ..self
         };
         (request, p.into_errors())
@@ -222,20 +239,27 @@ impl JobRequest {
     ) -> Result<NewJob, Vec<ParamError>> {
         let mut errors = Errors::default();
 
-        // `noop://…` is the `noop` sink, any other URL an `http` one
-        let noop_url = self
-            .url
-            .scheme_str()
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("noop"));
-        let sink = if noop_url {
-            JobSink::Noop
-        } else {
-            JobSink::Http(HttpMeta {
-                method: self.method.take().unwrap_or(Method::POST),
-                url: self.url.clone(),
-            })
-        };
+        let sink = errors.check("url", self.sink());
+        if self.tombstone == Some(true) {
+            match &sink {
+                Some(JobSink::Kafka(kafka)) if kafka.url.key().is_some() => {}
+                Some(_) => errors.add("tombstone", "is only for a kafka url with a key"),
+                // the url has its error
+                None => {}
+            }
+            let raw_body = self.body_raw.as_ref().is_some_and(|raw| !raw.is_empty());
+            if raw_body || self.body.is_some() || self.body_base64.is_some() {
+                errors.add("tombstone", "cannot be set together with a body");
+            }
+        }
+        let sink = sink.unwrap_or_default();
         errors.check("url", sink.check(targets));
+        if !sink.takes_timeout() && self.timeout.is_some() {
+            errors.add(
+                "timeout",
+                "is not for a kafka url: the cluster has delivery.timeout.ms",
+            );
+        }
 
         let mut headers = errors
             .check(
@@ -330,6 +354,22 @@ impl JobRequest {
             }
             .normalized(options, now),
         ))
+    }
+
+    /// The sink of the scheme: `noop://…`, `kafka://…`, any other URL is an `http` one.
+    fn sink(&mut self) -> Result<JobSink, &'static str> {
+        let scheme = self.url.scheme_str().ok_or("is not a valid URL")?;
+        Ok(match scheme.to_ascii_lowercase().as_str() {
+            "noop" => JobSink::Noop,
+            "kafka" => JobSink::Kafka(KafkaMeta {
+                url: KafkaUrl::try_from(&self.url)?,
+                tombstone: self.tombstone == Some(true),
+            }),
+            _ => JobSink::Http(HttpMeta {
+                method: self.method.take().unwrap_or(Method::POST),
+                url: std::mem::take(&mut self.url),
+            }),
+        })
     }
 
     /// The schedule of `cron` or `interval`, `tz` and `until`; `None` when the job does not

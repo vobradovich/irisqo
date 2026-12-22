@@ -2136,9 +2136,18 @@ components:
           - integer
           - 'null'
           format: int32
-          description: Milliseconds; `--timeout` when absent.
+          description: |-
+            Milliseconds; `--timeout` when absent. Not for a `kafka` url: a message on its way cannot be
+            called back, the cluster has the limit.
           maximum: 999999999
           minimum: 1
+        tombstone:
+          type:
+          - boolean
+          - 'null'
+          description: |-
+            `true` sends a null value, which deletes the key from a compacted topic. Only for a `kafka` url
+            with a `key`, not together with `body` or `body_base64`.
         tz:
           type:
           - string
@@ -2157,7 +2166,9 @@ components:
           description: An RFC 3339 time or unix seconds; a fraction of a second is dropped.
         url:
           type: string
-          description: An `http` or `https` URL; `noop://…` is the `noop` sink. Required.
+          description: |-
+            An `http` or `https` URL; `kafka://{cluster}/{topic}?key={key}` is a Kafka message, `noop://…`
+            the `noop` sink. Required.
     JobResult:
       type: object
       required:
@@ -2244,6 +2255,16 @@ components:
               type: string
               enum:
               - http
+      - allOf:
+        - $ref: '#/components/schemas/KafkaAck'
+        - type: object
+          required:
+          - result
+          properties:
+            result:
+              type: string
+              enum:
+              - kafka
     JobRetry:
       oneOf:
       - type: object
@@ -2425,6 +2446,16 @@ components:
               type: string
               enum:
               - http
+      - allOf:
+        - $ref: '#/components/schemas/KafkaMeta'
+        - type: object
+          required:
+          - sink
+          properties:
+            sink:
+              type: string
+              enum:
+              - kafka
     JobSlot:
       allOf:
       - $ref: '#/components/schemas/JobCounts'
@@ -2489,6 +2520,32 @@ components:
       - failed
       - cancelled
       - unknown
+    KafkaAck:
+      type: object
+      description: Where the cluster wrote the message of a `kafka` job, on all its in-sync replicas.
+      required:
+      - partition
+      properties:
+        offset:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: None when the broker knew the message as a repeat and did not say.
+        partition:
+          type: integer
+          format: int32
+    KafkaMeta:
+      type: object
+      required:
+      - url
+      properties:
+        tombstone:
+          type: boolean
+          description: 'The value of the message is null, not empty: it deletes the key from a compacted topic.'
+        url:
+          type: string
+          example: kafka://orders-cluster/order-events?key=order-42
     ParamError:
       type: object
       description: |-

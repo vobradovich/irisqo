@@ -241,6 +241,7 @@ impl JobOutcome<'_> {
     ) -> Option<(HashMap<String, String>, Bytes)> {
         let (method, url) = match &self.meta.sink {
             JobSink::Http(http) => (Some(http.method.as_str()), Some(http.url.to_string())),
+            JobSink::Kafka(kafka) => (None, Some(kafka.url.to_string())),
             JobSink::Noop => (None, None),
         };
         let webhook = CallbackWebhook {

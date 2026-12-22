@@ -13,15 +13,15 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use hyper::Method;
 use jiff::civil;
 use jiff::tz::{AmbiguousOffset, TimeZone};
-use url::form_urlencoded;
+use url::{Position, form_urlencoded};
 
 use super::views::method_url;
 use crate::{
     features::schedules::{JobSchedule, ScheduleRule},
     handlers::{http::prepare_job, job_request::JobRequest},
     models::{
-        JobCallback, JobMeta, JobRetry, JobSink, NewJob, ParamError, ScheduleCreate, TargetPolicy,
-        WorkerOptions,
+        HttpMeta, JobCallback, JobMeta, JobRetry, JobSink, KafkaMeta, NewJob, ParamError,
+        ScheduleCreate, TargetPolicy, WorkerOptions,
         headers::{HIDDEN, is_reserved_header, shown_value},
     },
 };
@@ -525,14 +525,23 @@ impl JobForm {
         };
         match sink {
             JobSink::Noop => form.url = "noop://clone".into(),
-            JobSink::Http(http) => {
+            JobSink::Http(HttpMeta { method, url }) => {
                 form.method = METHODS
                     .iter()
-                    .find(|m| **m == http.method.as_str())
+                    .find(|m| **m == method.as_str())
                     .ok_or("a method the form has not")?
                     .to_string();
-                form.url = http.url.to_string();
+                form.url = url.to_string();
             }
+            // a cleared field is an empty body: the clone would be another message
+            JobSink::Kafka(KafkaMeta {
+                url: _,
+                tombstone: true,
+            }) => return Err("a tombstone"),
+            JobSink::Kafka(KafkaMeta {
+                url,
+                tombstone: false,
+            }) => form.url = url.to_string(),
         }
         // none is none, not the default of a new form
         form.content_type = String::new();
@@ -630,9 +639,11 @@ impl JobForm {
     /// URL (a secret goes nowhere else), and the body when only the browser's CRLF differ.
     pub fn with_source(&self, source: &Source) -> Self {
         let mut form = self.clone();
+        // an URL of its own scheme (`kafka`) has no origin that equals another: all before the query is compared
         let same_origin = matches!(
             (url::Url::parse(form.url.trim()), url::Url::parse(&source.url)),
             (Ok(a), Ok(b)) if a.origin() == b.origin()
+                || !a.origin().is_tuple() && a[..Position::AfterPath] == b[..Position::AfterPath]
         );
         for row in &mut form.headers {
             if same_origin

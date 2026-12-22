@@ -53,8 +53,8 @@ Several services in one database: a schema each (`--db-schema`), each with its o
 What it does not give:
 
 - **No order.** Jobs can be delivered in another order than they were queued, see below.
-- **HTTP only.** A job is an HTTP request. Kafka, RabbitMQ and the like need an HTTP endpoint in front
-  of them (a REST proxy).
+- **HTTP and Kafka only.** A job is an HTTP request or a [Kafka message](kafka.md). RabbitMQ and the like need an HTTP
+  endpoint in front of them.
 - **Not at once.** A job queued with `enqueue_v1` does not wake a worker: an idle worker sees it at its
   next poll, within `--max-interval` (1 s). A busy worker polls again as soon as it has room.
 

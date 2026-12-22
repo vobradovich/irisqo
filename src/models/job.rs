@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::features::schedules::JobSchedule;
 
 use super::{
-    CallbackMode, Delay, Error, JobCallback, JobKey, JobRetry, TargetPolicy, WorkerOptions,
+    CallbackMode, Delay, Error, JobCallback, JobKey, JobRetry, KafkaUrl, TargetPolicy,
+    WorkerOptions, kafka::is_unrepaired,
 };
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -282,7 +283,15 @@ pub fn deserialize_uri_of<'de, D: serde::Deserializer<'de>>(
 /// A URL in its canonical form (WHATWG, as `/to/` and the UI form parse it): one target is stored
 /// and compared as one string, an IDN host as punycode.
 pub fn parse_url(url: &str) -> Option<Uri> {
-    Uri::try_from(url::Url::parse(url).ok()?.as_str()).ok()
+    Uri::try_from(parse_target(url)?.as_str()).ok()
+}
+
+/// Parses the URL of a job. The parser repairs what it is given: an HTTP target is the same after, a
+/// Kafka one would be another topic or key, so it is refused.
+pub fn parse_target(text: &str) -> Option<url::Url> {
+    url::Url::parse(text)
+        .ok()
+        .filter(|url| url.scheme() != "kafka" || is_unrepaired(text, url))
 }
 
 /// The key of a flow: 1 to 128 characters of `a-z 0-9 . _ : -`, the first a letter or a digit.
@@ -342,7 +351,7 @@ pub enum JobSink {
     #[serde(alias = "none")]
     Noop,
     Http(HttpMeta),
-    // Kafka,
+    Kafka(KafkaMeta),
     // Redis,
     // RabbitMq,
 }
@@ -358,6 +367,18 @@ impl JobSink {
                 (Some("http" | "https"), Some(host)) => targets.check_host(host),
                 _ => Err("must be an http or https URL"),
             },
+            // the addresses are of the operator, the client gives a name only
+            JobSink::Kafka(kafka) => targets.check_cluster(kafka.url.cluster()),
+        }
+    }
+
+    /// Whether the job may have a `timeout`. A Kafka message on its way cannot be called back: the
+    /// limit is of the cluster. `insert_job_v1` refuses the same.
+    #[must_use]
+    pub fn takes_timeout(&self) -> bool {
+        match self {
+            JobSink::Noop | JobSink::Http(_) => true,
+            JobSink::Kafka(_) => false,
         }
     }
 }
@@ -372,31 +393,43 @@ pub struct HttpMeta {
     pub url: hyper::Uri,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct KafkaMeta {
+    #[schema(value_type = String, example = "kafka://orders-cluster/order-events?key=order-42")]
+    pub url: KafkaUrl,
+    /// The value of the message is null, not empty: it deletes the key from a compacted topic.
+    // not told by the stored body: none is an empty one for every sink
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tombstone: bool,
+}
+
 impl JobRow {
-    /// The request of an HTTP job and its body. The body is taken out of the row (it is empty
-    /// there after): the one buffer is sent and, for a callback, signed, without a copy.
-    pub fn take_request(&mut self) -> Result<(hyper::Request<Full<Bytes>>, Bytes), Error> {
-        let JobSink::Http(http) = &self.meta.sink else {
-            return Err(Error::invalid("url", "is not an HTTP URL"));
-        };
-        let mut req = hyper::Request::builder()
-            .method(http.method.clone())
-            .uri(http.url.clone());
-        // `headers_mut()` is `None` only when the builder already failed: `body()` reports it
-        if let Some(headers) = &self.headers
-            && let Some(headers_mut) = req.headers_mut()
-        {
-            *headers_mut = HeaderMap::try_from(headers)?;
+    pub fn header_map(&self) -> Result<HeaderMap, Error> {
+        match &self.headers {
+            Some(headers) => Ok(HeaderMap::try_from(headers)?),
+            None => Ok(HeaderMap::new()),
         }
-        let body = self.body.take().map(Bytes::from).unwrap_or_default();
-        Ok((req.body(Full::new(body.clone()))?, body))
+    }
+
+    /// The request of the job to `target`.
+    pub fn request(
+        &self,
+        target: &HttpMeta,
+        body: Bytes,
+    ) -> Result<hyper::Request<Full<Bytes>>, Error> {
+        let mut req = hyper::Request::builder()
+            .method(target.method.clone())
+            .uri(target.url.clone())
+            .body(Full::new(body))?;
+        *req.headers_mut() = self.header_map()?;
+        Ok(req)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyper::{Method, Uri, header};
+    use hyper::{Method, Uri, body::Body, header};
 
     #[test]
     fn parse_url_stores_one_canonical_form_of_a_target() {
@@ -461,36 +494,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn job_row_into_request_err() -> anyhow::Result<()> {
-        // arrange
-        let mut job = JobRow {
-            id: 0,
-            meta: JobMeta::default(),
-            headers: None,
-            body: None,
-            schedule_id: None,
-            key: None,
-            scheduled_at: None,
-        };
-        // act
-        let req = job.take_request();
-
-        // assert
-        assert!(req.is_err());
-
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn job_row_into_request_ok() -> anyhow::Result<()> {
         // arrange
-        let mut job = JobRow {
+        let http = HttpMeta {
+            method: Method::GET,
+            url: Uri::try_from("http://localhost").unwrap(),
+        };
+        let job = JobRow {
             id: 0,
             meta: JobMeta {
-                sink: JobSink::Http(HttpMeta {
-                    method: Method::GET,
-                    url: Uri::try_from("http://localhost").unwrap(),
-                }),
+                sink: JobSink::Http(http.clone()),
                 retry: Some(JobRetry::Fixed { count: 3, delay: 1 }),
                 timeout: Some(2000),
                 ..JobMeta::default()
@@ -499,19 +512,18 @@ mod tests {
                 header::CONTENT_LENGTH.to_string(),
                 "123".into(),
             )])),
-            body: Some(b"payload".to_vec()),
+            body: None,
             schedule_id: None,
             key: None,
             scheduled_at: None,
         };
         // act
-        let req = job.take_request();
+        let req = job.request(&http, Bytes::from_static(b"payload"));
 
         // assert
-        let (req, body) = req.expect("request");
+        let req = req.expect("request");
         assert_eq!(req.headers()[header::CONTENT_LENGTH], "123");
-        assert_eq!(body.as_ref(), b"payload");
-        assert!(job.body.is_none(), "the body is taken out of the row");
+        assert_eq!(req.body().size_hint().exact(), Some(7));
 
         Ok(())
     }

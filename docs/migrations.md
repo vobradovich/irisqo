@@ -78,6 +78,7 @@ repeated.
 | `0005_stats` | 0.5.0 | adds `processed.started_at` (metadata only) and the tables of the statistics, `stats` and `stats_top` ([sql.md](sql.md#stats)). The statistics start at the upgrade: for its first 24 hours the 24 h counters of the Jobs page and the Stats page count only the jobs since then | works; the jobs it finishes have no duration, and it closes no bucket |
 | `0006_batches` | 0.6.0 | adds the table `batches`, the column `jobs.batch_id` (metadata only) and `enqueue_batch_v1` ([batches.md](batches.md#schema)); `enqueue_v1` keeps its arguments, no longer loses a job whose `key` is freed during the call, and **refuses a `key` that is empty, is not a string, or has a space or a character that is not ASCII**, as the API does: before the upgrade, change the services that queue such keys (their transaction would fail) | works; the batches it ends jobs of are finished by a scheduler of the new version, and its retention does not know the open batches: a job it deletes from one counts as `deleted` |
 | `0007_jobs_indexes` | 0.6.0 | builds `ix_jobs_batch_id` and `ix_jobs_callbacks` on `jobs`: the inserts, the enqueue, wait while it reads the table twice. On a big `jobs`, [build them first](#building-the-indexes-of-jobs-first) | works |
+| `0008_kafka` | next | `enqueue_v1` and `enqueue_batch_v1` take `kafka://` URLs ([kafka.md](kafka.md)) | works, but fails every Kafka job it takes: queue them only [after the upgrade](kafka.md#rolling-it-out) |
 
 ## Building the indexes of jobs first
 

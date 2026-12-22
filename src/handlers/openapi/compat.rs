@@ -313,7 +313,10 @@ mod tests {
         assert_eq!(retry["required"], json!(["count", "policy"]));
         assert_eq!(retry["properties"]["max_delay"]["nullable"], true);
         let meta = &schemas["JobMeta"];
-        assert_eq!(meta["properties"]["sink"]["enum"], json!(["noop", "http"]));
+        assert_eq!(
+            meta["properties"]["sink"]["enum"],
+            json!(["noop", "http", "kafka"])
+        );
         assert_eq!(meta["required"], json!(["sink"]));
         for field in ["url", "method", "retry", "callback"] {
             assert!(meta["properties"].get(field).is_some(), "{field}");
@@ -321,11 +324,18 @@ mod tests {
         let result = &schemas["JobResultMeta"];
         assert_eq!(
             result["properties"]["result"]["enum"],
-            json!(["none", "cancelled", "timeout", "error", "http"])
+            json!(["none", "cancelled", "timeout", "error", "http", "kafka"])
         );
         assert!(result["properties"].get("status_code").is_some());
         // merged into their users: no class of their own
-        for gone in ["JobSink", "JobResultType", "HttpMeta", "HttpResponseMeta"] {
+        for gone in [
+            "JobSink",
+            "JobResultType",
+            "HttpMeta",
+            "KafkaMeta",
+            "HttpResponseMeta",
+            "KafkaAck",
+        ] {
             assert!(schemas.get(gone).is_none(), "{gone}");
         }
     }

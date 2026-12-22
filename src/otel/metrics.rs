@@ -45,6 +45,9 @@ pub struct Metrics {
     /// `http.client.request.duration` {http.request.method, server.address, server.port,
     /// http.response.status_code | error.type}
     pub http_client_duration: Histogram<f64>,
+    /// `messaging.client.operation.duration` {irisqo.kafka.cluster, error.type}: no topic, the clients
+    /// choose it
+    pub kafka_send_duration: Histogram<f64>,
     /// `irisqo.jobs.created` {job.type: immediate | delayed | scheduled}: a job a request made
     pub jobs_created: Counter<u64>,
     /// `irisqo.job.attempt.duration` {job.outcome: completed | failed | retry}
@@ -130,6 +133,12 @@ impl Metrics {
                 .f64_histogram("http.client.request.duration")
                 .with_unit("s")
                 .with_description("Duration of HTTP client requests (job deliveries)")
+                .with_boundaries(HTTP_BUCKETS.to_vec())
+                .build(),
+            kafka_send_duration: meter
+                .f64_histogram("messaging.client.operation.duration")
+                .with_unit("s")
+                .with_description("Duration of sending the message of a Kafka job")
                 .with_boundaries(HTTP_BUCKETS.to_vec())
                 .build(),
             jobs_created: meter

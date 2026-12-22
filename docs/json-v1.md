@@ -37,16 +37,17 @@ An optional field set to `null` is the same as one left out, in `retry` and `cal
 
 | Field | Type | Default | Rules |
 |-------|------|---------|-------|
-| `url` | string | — | Required. `http://` or `https://` is the `http` sink; `noop://…` is the `noop` sink (completes at once, does nothing). Stored in its canonical form (WHATWG URL): lowercase host, an IDN host as punycode, no default port, `.` and `..` resolved, the rest percent-encoded. `enqueue_v1` stores it as given. |
+| `url` | string | — | Required. `http://` or `https://` is the `http` sink; `kafka://cluster/topic?key=…` is a [Kafka message](kafka.md); `noop://…` is the `noop` sink (completes at once, does nothing). Stored in its canonical form (WHATWG URL): lowercase host, an IDN host as punycode, no default port, `.` and `..` resolved, the rest percent-encoded. `enqueue_v1` stores it as given. |
 | `method` | string | `POST` | HTTP method, any case (`post` is `POST`). `http` sink only. |
 | `headers` | object of strings | — | Headers for the target. Names that differ only by case are refused. |
 | `body` | any JSON | — | A string is sent as it is, any other value as JSON text (`content-type` defaults to JSON). |
 | `body_base64` | string | — | Base64 of a binary body. Not together with `body`. |
+| `tombstone` | boolean | `false` | `true` sends a null value, [a tombstone](kafka.md#a-tombstone). Only for a `kafka` sink with a `?key=`, not together with `body` or `body_base64`. |
 | `key` | string | — | 1 to 255 visible ASCII characters, no space. A repeated key returns the existing job while it is kept (`--retention`, `--retention-failed` for a failed one). Sent to the target as `Irisqo-Job-Key`. With `cron` or `interval`, the schedule id. |
 | `at` | string or number | now | RFC 3339 time or unix seconds, to the second: a fraction is dropped. Not together with `delay`. A time in the past runs now. |
 | `delay` | number | — | Seconds from now, up to 999999999. Not together with `at`. |
 | `retry` | object or string | no retries | See [Retry](#retry). |
-| `timeout` | number | `--timeout` (3000) | Milliseconds, 1 to 999999999; capped by `--max-timeout`. |
+| `timeout` | number | `--timeout` (3000) | Milliseconds, 1 to 999999999; capped by `--max-timeout`. Refused for a `kafka` sink. |
 | `flow_key` | string | — | 1 to 128 characters of `a-z 0-9 . _ : -`, starting with a letter or digit. Empty is none. |
 | `priority` | number | 0 | 32-bit integer. Higher runs first among the jobs with a flow, or among those without (the two share the claims); a job of a flow once promoted; equal ones go new jobs before retries, then oldest first. A steady stream of higher ones delays the lower ones without a bound. |
 | `callback` | object | no callback | See [Callback](#callback). |
@@ -192,9 +193,10 @@ Errors are named by field, for `/to/` too: `delay`, `retry`, `callback.url`, `ca
 
 ```jsonc
 {
-  "sink": "http",                 // "http" or "noop"
+  "sink": "http",                 // "http", "kafka" or "noop"
   "method": "POST",               // http only, upper case
-  "url": "https://pay.example/charge",   // http only
+  "url": "https://pay.example/charge",   // http and kafka
+  "tombstone": true,              // kafka only, a null value
   "retry": { "policy": "exponential", "count": 5, "delay": 2, "max_delay": 300 },
   "timeout": 10000,               // the request's, or --timeout
   "flow_key": "payments",
@@ -312,6 +314,7 @@ second too. After a `503` wait for `Retry-After`.
 |-----------|-------|
 | `_delay`, `_at`, `_timeout`, `_retry`, `_flow_key`, `_priority`, `_key` | as in JSON |
 | `_cron`, `_interval`, `_tz`, `_until` | as in JSON |
+| `_tombstone` | as in JSON, `true` or `false`; the request has no body |
 | `_callback_url`, `_callback_method`, `_callback_mode`, `_callback_types`, `_callback_retry`, `_callback_timeout`, `_callback_flow_key`, `_callback_priority` | `callback.*` |
 | `Irisqo-Callback-*` headers | `callback.headers` |
 

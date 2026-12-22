@@ -199,7 +199,7 @@ reads them there, at `result.url` (when the job got a response).
 
 | `type` | `data.result.meta.result` |
 |---|---|
-| `irisqo.job.completed` | `http` (2xx), `none` (a `noop` job) |
+| `irisqo.job.completed` | `http` (2xx), `kafka` (written: `partition`, `offset`), `none` (a `noop` job) |
 | `irisqo.job.failed` | `http` (not 2xx, or a body over the limit: `meta.error` says so), `timeout`, `error` (no response: connection, blocked target...; the text is in `meta.error`) |
 | `irisqo.job.cancelled` | `cancelled` |
 
@@ -207,7 +207,7 @@ reads them there, at `result.url` (when the job got a response).
   `GET /api/v1/jobs/{id}/result` of the job, while the job is kept (`--retention`,
   `--retention-failed`); a body over the limit is not kept (the status and the headers are). The
   link is there only when the job got a response (`meta.result` is `http`): a timeout, an error,
-  a cancel or a `noop` job have nothing more to read, and no link.
+  a cancel, a Kafka message or a `noop` job have nothing more to read, and no link.
 - `data.result.url` is `--public-url` (`IRISQO_PUBLIC_URL`) and the path:
   `https://irisqo.example/api/v1/jobs/42/result`. Without the option it is the path alone,
   `/api/v1/jobs/42/result`, for the receiver to put after the address of irisqo it knows. The
@@ -217,8 +217,8 @@ reads them there, at `result.url` (when the job got a response).
   address of irisqo it knows itself, not to any URL of a body: check the start of the link.
 - `data.result.meta.trace_id` / `span_id` are the trace of the last attempt; a cancelled job
   has none.
-- Fields of `data.job` that do not apply are left out (`key`, `schedule_id`, and `method`,
-  `url` for a `noop` job). Fields are only ever added: ignore the ones you do not know.
+- Fields of `data.job` that do not apply are left out (`key`, `schedule_id`, `method` for a
+  Kafka message, and `method`, `url` for a `noop` job). Fields are only ever added: ignore the ones you do not know.
 
 ### Headers
 
