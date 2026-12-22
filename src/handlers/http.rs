@@ -4,7 +4,7 @@ use crate::{
     handlers::job_request::JobRequest,
     models::{
         AppState, Error, JobCallback, JobCreate, JobCreateRow, NewJob, ParamError, Stored,
-        TargetPolicy, WorkerOptions, decode_text,
+        TargetPolicy, WorkerOptions,
         headers::{callback_headers, forwarded_headers},
         job::parse_target,
     },
@@ -22,7 +22,7 @@ use chrono::{DateTime, Utc};
 use hyper::{Method, Uri};
 use opentelemetry::KeyValue;
 
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 use tracing::debug;
 use url::form_urlencoded;
 
@@ -52,36 +52,19 @@ async fn job_create(
     // the target still percent-encoded; a fully encoded one (no own scheme) is used decoded
     let raw = uri.path().strip_prefix("/to/").unwrap_or_default();
     let target = if has_scheme(raw) { raw } else { &decoded };
-    if let Some(query) = &query
-        && target
-            .get(..6)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("kafka:"))
-    {
-        check_kafka_query(query).map_err(|err| Error::InvalidParams(vec![err]))?;
-    }
     let request = JobRequest::http(&method, forwarded_headers(&headers), body);
     let job = prepare_job(
         &state.options.worker,
         &state.targets,
         target,
         request,
-        form_urlencoded::parse(query.unwrap_or_default().as_bytes()),
+        query.as_deref().unwrap_or_default(),
         callback_headers(&headers),
         Utc::now(),
     )
     .map_err(Error::InvalidParams)?;
     let (job, stored) = create_job(&state, job).await?;
     Ok((stored.status(), job_headers(&job)))
-}
-
-/// The query is decoded leniently and encoded anew on the target: by then the key of a Kafka message
-/// that is not text (`%FF`) has become another key.
-fn check_kafka_query(query: &str) -> Result<(), ParamError> {
-    query
-        .split('&')
-        .filter(|pair| !pair.starts_with('_'))
-        .try_for_each(|pair| decode_text(pair).map(drop))
-        .map_err(|rule| ParamError::new("url", rule))
 }
 
 /// `true` when `s` starts with a scheme and its `:` (`https:`), as RFC 3986 writes one.
@@ -112,25 +95,24 @@ pub fn job_headers(job: &JobCreateRow) -> HeaderMap {
     headers
 }
 
-/// Validates a job requested through `/to/{url}?{query}` (`target` is the URL, parsed here once:
-/// a space, non-ASCII and an international domain are encoded as a browser does; `input` is
-/// [`JobRequest::http`], the UI form builds the same; `params` are the pairs of the query) and
-/// builds the job: every invalid parameter is reported, not only the first one, named as the
-/// field of JSON (`delay`, `callback.url`). The `_*` parameters of the job and of its callback are theirs, the others
-/// stay on the URL. `callback_headers` are the `Irisqo-Callback-*` headers, which go to the
-/// callback.
-pub fn prepare_job<'a>(
+/// Builds a job from `/to/{target}?{query}`, or from the UI form as its `/to/` call. The query is as it came:
+/// what is not a `_*` parameter stays on the target. Every error is reported, named as the field of JSON.
+pub fn prepare_job(
     options: &WorkerOptions,
     targets: &TargetPolicy,
     target: &str,
     input: JobRequest,
-    params: impl IntoIterator<Item = (Cow<'a, str>, Cow<'a, str>)>,
+    query: &str,
     callback_headers: HashMap<String, String>,
     now: DateTime<Utc>,
 ) -> Result<NewJob, Vec<ParamError>> {
     let mut url = parse_target(target);
     let (mut job, mut callback) = (HashMap::new(), HashMap::new());
-    for (name, value) in params {
+    let (mut own, mut errors) = (Vec::new(), Vec::new());
+    for pair in query.split('&') {
+        let (name, value) = form_urlencoded::parse(pair.as_bytes())
+            .next()
+            .unwrap_or_default();
         let field =
             name.strip_prefix('_')
                 .and_then(|param| match param.strip_prefix("callback_") {
@@ -140,18 +122,33 @@ pub fn prepare_job<'a>(
                     _ if JobRequest::PARAMS.contains(&param) => Some((&mut job, param)),
                     _ => None,
                 });
-        match (field, url.as_mut()) {
-            (Some((params, field)), _) => _ = params.insert(field.to_owned(), value.into_owned()),
-            // the target's own query parameter
-            (None, Some(url)) if value.is_empty() => {
-                _ = url.query_pairs_mut().append_key_only(&name)
+        match field {
+            Some((params, field)) => {
+                let repeated = params
+                    .insert(field.to_owned(), value.into_owned())
+                    .is_some();
+                // of the others the last one counts: this one may delete a key by mistake
+                if repeated && field == "tombstone" {
+                    errors.push(ParamError::new("tombstone", "is given twice"));
+                }
             }
-            (None, Some(url)) => _ = url.query_pairs_mut().append_pair(&name, &value),
-            (None, None) => {}
+            None => own.push(pair),
         }
     }
+    // as they came: encoded anew they are not what the client signed, nor the key of a Kafka message
+    let own = own.join("&");
+    if let Some(url) = &mut url
+        && !own.is_empty()
+    {
+        let query = match url.query() {
+            Some(query) if !query.is_empty() => format!("{query}&{own}"),
+            _ => own,
+        };
+        url.set_query(Some(&query));
+    }
 
-    let (mut input, mut errors) = input.with_params(&job);
+    let (mut input, found) = input.with_params(&job);
+    errors.extend(found);
     input.callback =
         JobCallback::from_params(&callback, callback_headers).unwrap_or_else(|found| {
             errors.extend(found);
@@ -259,7 +256,7 @@ mod tests {
             &TargetPolicy::allow_all(),
             target,
             JobRequest::http(&Method::GET, HashMap::new(), Bytes::new()),
-            form_urlencoded::parse(query.as_bytes()),
+            query,
             HashMap::new(),
             Utc::now(),
         )
@@ -337,7 +334,7 @@ mod tests {
                 &TargetPolicy::allow_all(),
                 "https://example.com",
                 request,
-                form_urlencoded::parse(query.as_bytes()),
+                query,
                 headers,
                 Utc::now(),
             )
@@ -397,6 +394,38 @@ mod tests {
         );
     }
 
+    /// The URL that a worker calls for `/to/{target}?{query}`.
+    fn worker_url(target: &str, query: &str) -> String {
+        let meta = prepare(target, query).expect(target).into_meta();
+        // through the JSON of the database, as the worker reads it
+        let stored = serde_json::to_value(meta).expect("json");
+        let read: crate::models::JobMeta = serde_json::from_value(stored).expect("meta");
+        let crate::models::JobSink::Http(http) = read.sink else {
+            panic!("not an http job: {target}");
+        };
+        http.url.to_string()
+    }
+
+    #[test]
+    fn query_of_target_stays_as_it_came() {
+        for (own, query, expected) in [
+            ("", "a=x%20y&b=1+2", "?a=x%20y&b=1+2"),
+            ("", "a=&b&c==", "?a=&b&c=="),
+            ("", "q=%FF%2f~%7E", "?q=%FF%2f~%7E"),
+            ("", "a=1&&b=2&", "?a=1&&b=2&"),
+            // the parameters of the job are cut out, however they are encoded
+            ("", "_delay=5&a=%20&%5Fpriority=1&_x=%20", "?a=%20&_x=%20"),
+            ("", "_delay=5", ""),
+            // the one character that the parser of URLs encodes, in JSON too
+            ("", "a=O'R|{}", "?a=O%27R|{}"),
+            ("?z=%20", "_delay=5&a=1", "?z=%20&a=1"),
+            ("?z=%20", "_delay=5", "?z=%20"),
+        ] {
+            let url = worker_url(&format!("https://e.com/f{own}"), query);
+            assert_eq!(url, format!("https://e.com/f{expected}"), "{query}");
+        }
+    }
+
     #[test]
     fn noop_is_a_target_scheme() {
         let job = prepare("noop://bench", "").expect("valid").into_meta();
@@ -421,13 +450,7 @@ mod tests {
 
     #[test]
     fn a_target_is_encoded_as_a_browser_does() {
-        let url = |target: &str| {
-            let job = prepare(target, "").expect(target).into_meta();
-            let crate::models::JobSink::Http(http) = job.sink else {
-                panic!("an http job");
-            };
-            http.url.to_string()
-        };
+        let url = |target| worker_url(target, "");
         // an international domain, as it comes in a request line and as it is typed
         for target in [
             "http://%D1%81%D0%B0%D0%B9%D1%82.%D1%80%D1%84/path",

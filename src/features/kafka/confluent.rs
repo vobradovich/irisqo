@@ -1,5 +1,3 @@
-//! The client of Confluent (`confluent-kafka`).
-
 use std::{sync::Arc, time::Duration};
 
 use confluent_kafka::{
@@ -17,13 +15,13 @@ use crate::{
     models::{KafkaSettings, error::with_causes},
 };
 
-/// Not of the operator. `acks` and idempotence are what `completed` means. The Java clients put a
-/// key in the same partition only with murmur2, which is not the default here. With a timeout the
-/// DNS is asked by a task of the client, not by the constructor, which would block.
+/// Fixed: `completed` means a durable write, once per attempt. A timeout moves the DNS query out of the
+/// constructor, which would block on it.
 const FIXED: [(&str, &str); 4] = [
     (ProducerConfig::BOOTSTRAP_RESOLVE_TIMEOUT_MS_CONFIG, "5000"),
     ("acks", "all"),
     ("enable.idempotence", "true"),
+    // the client defaults to CRC32, the Java clients use murmur2: a key must go to the same partition
     (
         ProducerConfig::PARTITIONER_TYPE_CONFIG,
         ProducerConfig::MURMUR2_RANDOM_PARTITIONER,
@@ -32,8 +30,7 @@ const FIXED: [(&str, &str); 4] = [
 
 pub struct Client(Arc<KafkaProducer<Vec<u8>, Vec<u8>>>);
 
-/// A dropped producer sends on what it still holds, without an end when the brokers never let it.
-/// The last user of the client has gone: nobody waits for a message of it.
+/// Closes the producer when its last user is gone: only dropped, it may retry forever.
 impl Drop for Client {
     fn drop(&mut self) {
         let producer = Arc::clone(&self.0);
@@ -44,8 +41,7 @@ impl Drop for Client {
 }
 
 impl Client {
-    /// Refuses wrong settings (an address, a login, a certificate, a timeout). The connection is
-    /// made by the first message.
+    /// Refuses wrong settings. It does not wait for a connection: the brokers may be down.
     pub fn new(settings: &KafkaSettings) -> Result<Self, String> {
         let mut settings = settings.as_map().clone();
         settings.extend(FIXED.map(|(name, value)| (name.to_owned(), value.to_owned())));
@@ -89,8 +85,8 @@ impl Client {
     }
 }
 
-/// Whose fault an error is. The client's own `is_retriable_error` is another question: a wrong
-/// password is not retriable for it, but it is no reason to fail the jobs.
+/// Whose fault an error is, for the retries of the job. `is_retriable_error` alone does not say: a wrong
+/// password is fatal for the client, but no fault of the job.
 fn kind(err: &Error) -> KafkaErrorKind {
     match err {
         Error::TopicAuthorization(_)

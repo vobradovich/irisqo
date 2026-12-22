@@ -1,5 +1,4 @@
-//! Sends the messages of the `kafka` jobs. The client library is behind `client::Client`: nothing
-//! else names a type of it, so another library is another file with the same functions.
+//! Sends the messages of the `kafka` jobs. Only the module `client` depends on the Kafka library.
 
 use std::{
     collections::BTreeMap,
@@ -25,15 +24,14 @@ mod client;
 
 use client::Client;
 
-/// What a job sends: the body byte for byte, an empty one too. No `value` is a tombstone.
 #[derive(Debug)]
 pub struct Message<'a> {
     pub url: &'a KafkaUrl,
     pub headers: &'a HeaderMap,
+    /// `None` is a tombstone, `Some` of no bytes an empty value.
     pub value: Option<Bytes>,
 }
 
-/// Why a message was not acknowledged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KafkaErrorKind {
     /// The worker has no such `--kafka`: the settings are being rolled out.
@@ -97,7 +95,10 @@ impl fmt::Debug for Kafka {
 }
 
 impl Kafka {
-    /// Refuses settings that no client takes, without a connection: the brokers may be down.
+    /// Refuses settings that no client takes. The brokers may be down.
+    ///
+    /// # Panics
+    /// Outside of the Tokio runtime: a client starts its tasks.
     pub fn check(clusters: &KafkaClusters) -> Result<(), ConfigError> {
         clusters.iter().try_for_each(|(name, settings)| {
             Client::new(settings)
@@ -167,7 +168,7 @@ impl Cluster {
         Ok(client)
     }
 
-    /// The next message makes a new client, unless another one did already.
+    /// The next message makes a new client. A late error must not drop the one that replaced `client`.
     fn forget(&self, client: &Arc<Client>) {
         let mut slot = self.slot();
         if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, client)) {
@@ -179,7 +180,6 @@ impl Cluster {
 #[cfg(all(test, feature = "kafka"))]
 mod tests {
     use super::*;
-    use crate::models::Options;
     use krafka::{
         error::ErrorCode,
         testing::{ApiKey, Control, FakeBroker},
@@ -333,11 +333,6 @@ mod tests {
             let clusters = clusters("127.0.0.1:1", lines);
             let err = Kafka::check(&clusters).expect_err(lines).to_string();
             assert!(err.contains("the Kafka cluster c: "), "{err}");
-            // the options are validated before the database is touched
-            let mut options = Options::new("postgres://x");
-            options.kafka = clusters;
-            let refused = options.validate().expect_err(lines).to_string();
-            assert_eq!(refused, err);
         }
         std::fs::remove_file(&garbage).expect("pem");
         // the brokers may be down, or not in the DNS yet

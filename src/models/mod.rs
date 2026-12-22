@@ -28,7 +28,6 @@ pub use job::deserialize_uri_of;
 pub use job::parse_method;
 pub use job::parse_url;
 pub use jobretry::JobRetry;
-pub(crate) use kafka::decode_text;
 pub use kafka::{KafkaClusters, KafkaFiles, KafkaSettings, KafkaUrl};
 pub use options::{
     CLAIM_LEASE, ConfigError, DB_DEADLINE, DbOptions, HEARTBEAT_INTERVAL, INSTANCE_EXPIRE,

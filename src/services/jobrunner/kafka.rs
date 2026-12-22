@@ -18,7 +18,6 @@ use crate::{
     otel::{self, HeaderInjector, metrics::metrics},
 };
 
-/// Sends the message of the job and waits for its acknowledgement.
 pub(super) async fn run(
     app_state: &AppState,
     job: &JobRow,

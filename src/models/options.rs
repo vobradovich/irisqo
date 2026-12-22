@@ -4,8 +4,6 @@
 
 use std::{collections::BTreeSet, fmt, str::FromStr, time::Duration};
 
-use crate::features::kafka::Kafka;
-
 use super::{AllowTargets, ApiTokens, Environment, KafkaClusters, SigningKeys};
 
 /// How often an instance sends its heartbeat and renews the leases of the jobs it holds.
@@ -151,8 +149,8 @@ impl Options {
             .saturating_sub(self.service_connections())
     }
 
-    /// The first setting that cannot work. With Kafka clusters it needs the Tokio runtime: it makes
-    /// their clients.
+    /// The first setting that cannot work. A login or a certificate of a Kafka cluster is for its client
+    /// to refuse: [`Kafka::check`](crate::features::kafka::Kafka::check).
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.effective_roles().is_empty() {
             return Err(ConfigError::new(
@@ -214,8 +212,13 @@ impl Options {
                 "ca_file needs the rustls feature: a native-tls build trusts the system store only",
             ));
         }
-        // before the database is migrated: only a client knows its settings
-        Kafka::check(&self.kafka)
+        // the API would take jobs that no worker can send
+        if cfg!(not(feature = "kafka")) && !self.kafka.is_empty() {
+            return Err(ConfigError::new(
+                "kafka needs the kafka feature: this build has no Kafka client",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -700,12 +703,10 @@ fn periods_are_parsed_as_people_write_them() {
     assert_eq!(Period(None).to_string(), "0");
 }
 
-#[cfg(not(feature = "kafka"))]
 #[test]
 fn kafka_needs_its_feature() {
     let settings = super::KafkaSettings::parse("bootstrap.servers=b:9092").expect("settings");
     let mut options = Options::new("postgres://x");
     options.kafka = KafkaClusters::from([("c".to_owned(), settings)]);
-    let err = options.validate().expect_err("no client").to_string();
-    assert!(err.contains("kafka feature"), "{err}");
+    assert_eq!(options.validate().is_err(), cfg!(not(feature = "kafka")));
 }

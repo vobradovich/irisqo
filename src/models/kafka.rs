@@ -103,8 +103,8 @@ impl From<KafkaUrl> for String {
     }
 }
 
-/// Whether `url` names the cluster, the topic and the key of `text`, which it was parsed from: the parser
-/// drops tabs, line breaks, outer spaces, an empty port or login, resolves `..`, and a `#` ends the key.
+/// Whether the parser changed no cluster, topic or key of `text`: it drops tabs, line breaks, outer spaces
+/// and an empty port or login, resolves `..`, and ends the key at a `#`.
 pub(super) fn is_unrepaired(text: &str, url: &Url) -> bool {
     let target = text
         .split(['?', '#'])
@@ -140,7 +140,7 @@ fn decode_key(query: &str) -> Result<String, &'static str> {
 }
 
 /// Percent-decodes `encoded`, refusing what a lenient decoder keeps or replaces.
-pub(crate) fn decode_text(encoded: &str) -> Result<Cow<'_, str>, &'static str> {
+fn decode_text(encoded: &str) -> Result<Cow<'_, str>, &'static str> {
     let is_escape = |rest: &str| {
         rest.get(..2)
             .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -163,7 +163,6 @@ fn is_cluster_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c))
 }
 
-/// As Kafka itself has it.
 fn is_topic_name(name: &str) -> bool {
     (1..=249).contains(&name.len())
         && !matches!(name, "." | "..")
@@ -200,7 +199,6 @@ impl FromStr for KafkaFiles {
 }
 
 impl KafkaFiles {
-    /// Reads the files.
     pub fn load(&self) -> Result<KafkaClusters, ConfigError> {
         self.0
             .iter()

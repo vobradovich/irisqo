@@ -6,6 +6,7 @@ use std::{ffi::OsString, fmt::Display, path::PathBuf, str::FromStr, time::Durati
 use dotenvy::dotenv;
 use url::Url;
 
+use crate::features::kafka::Kafka;
 use crate::models::{
     AllowTargets, ApiTokens, DEFAULT_SCHEMA, DbOptions, Environment, KafkaFiles, Options, Period,
     RetentionOptions, Roles, SchedulerOptions, SigningKeys, WorkerOptions, check_schema,
@@ -151,6 +152,9 @@ impl Command {
     /// The command line, then the `IRISQO_*` variables (the environment or a `.env` file)
     /// for the options it does not give: `--max-timeout` falls back to `IRISQO_MAX_TIMEOUT`.
     /// Exits with a message on a bad value, like a bad flag.
+    ///
+    /// # Panics
+    /// With Kafka clusters, outside of the Tokio runtime.
     #[must_use]
     pub fn load() -> Command {
         dotenv().ok();
@@ -164,7 +168,11 @@ impl Command {
             IrisqoCmd::Serve(mut serve) => serve
                 .fill_from(var)
                 .and_then(|()| serve.into_options())
-                .map(Command::Serve),
+                .and_then(|options| {
+                    // here, before the database is migrated, and once: it makes a client of each cluster
+                    Kafka::check(&options.kafka)?;
+                    Ok(Command::Serve(options))
+                }),
             IrisqoCmd::Migrations(Migrations {
                 subcommand: MigrationsCmd::Run(mut run),
             }) => run.fill_from(var).and_then(|()| run.into_command()),
@@ -429,6 +437,19 @@ mod tests {
         assert_eq!(size(&[]), 4 * MIB);
         assert_eq!(size(&["--max-body-size", "8388608"]), 8 * MIB);
         assert_eq!(size(&["--max-batch-body-size", "1048576"]), MIB);
+    }
+
+    /// Not a `tokio::test`: only [`Command::load`] makes the clients.
+    #[cfg(feature = "kafka")]
+    #[test]
+    fn options_with_kafka_need_no_runtime() {
+        let file = std::env::temp_dir().join(format!("irisqo-{}", crate::models::new_ulid()));
+        std::fs::write(&file, "bootstrap.servers=b:9092").expect("settings");
+        let kafka = format!("orders={}", file.display());
+        let args = ["--db-url", "postgres://localhost/x", "--kafka", &kafka];
+        let options = serve(&args).expect("args").into_options();
+        std::fs::remove_file(&file).expect("settings");
+        assert!(options.expect("options").kafka.contains_key("orders"));
     }
 
     #[test]
