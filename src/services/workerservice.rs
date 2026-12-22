@@ -131,7 +131,7 @@ impl WorkerService {
                 );
             }
         }
-        // drain: workers finish, then the completer; past `shutdown_timeout` `kill` frees the rest
+        // drain: workers finish what they run, then the completer; past `shutdown_timeout` `kill` frees the rest
         tx.close();
         let deadline = time::Instant::now() + options.shutdown_timeout;
         let drained = time::timeout_at(deadline, async {
@@ -166,6 +166,10 @@ async fn run_worker(
     let done_tx = &done_tx;
     // each job sends its own result: one waiting for the completer's channel must not stall the others
     rx.for_each_concurrent(per_worker, |entry| async move {
+        // one started now may be cut by the timeout and run twice: `kill` releases it unstarted
+        if state.shutdown_token.is_cancelled() {
+            return;
+        }
         let outcome = jobrunner::job_execute(state, entry).await;
         if outcome.body_len() > LARGE_RESPONSE {
             // the semaphore is never closed
