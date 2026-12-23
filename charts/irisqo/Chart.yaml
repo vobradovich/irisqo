@@ -2,9 +2,9 @@ apiVersion: v2
 name: irisqo
 description: A job queue on PostgreSQL that delivers jobs over HTTP
 type: application
-version: 0.6.0
+version: 0.7.0
 # the release of irisqo, and the default image tag
-appVersion: "0.6.0"
+appVersion: "0.7.0"
 # preStop.sleep
 kubeVersion: ">=1.30.0-0"
 home: https://irisqo.dev
