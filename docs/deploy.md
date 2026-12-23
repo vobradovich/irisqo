@@ -98,7 +98,7 @@ spec:
         preStop:
           sleep: { seconds: 20 }  # answers the jobs irisqo finishes meanwhile
     - name: irisqo
-      image: ghcr.io/vobradovich/irisqo:0.6.0
+      image: ghcr.io/vobradovich/irisqo:0.7.0
       args: [--roles, worker, --no-migrate, --port, "8102"]
       env:
         - name: IRISQO_DB_URL
