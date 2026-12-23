@@ -141,6 +141,7 @@ Delivery is [at least once](#delivery-guarantees). Jobs can run out of order.
 - [Deploy and runbook](docs/deploy.md): Kubernetes (the chart, a sidecar), upgrades, alerts, what to do when something is wrong
 - [Migrations](docs/migrations.md): runs, privileges, poolers
 - [Problems](docs/problems.md): the errors of the API
+- [Benchmarks](bench/README.md): throughput, latency, a retry storm, a noisy neighbour, `kill -9`, and how to run them
 - [.NET example](examples/irisqo-dotnet): EF Core transactions, signed deliveries and deduplication in ASP.NET Core
 
 
