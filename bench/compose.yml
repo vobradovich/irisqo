@@ -1,0 +1,71 @@
+# The bench stand: Postgres, irisqo built from this checkout, an HTTP target, load generators.
+# Driven by run.sh and seed.sh. IRISQO_IMAGE=ghcr.io/vobradovich/irisqo:0.6.0 tests a release.
+name: irisqo-bench
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: bench
+    shm_size: 2g
+    # autovacuum_naptime: docs/sql.md#postgres-settings. Commits stay durable (fsync, synchronous_commit).
+    command: >-
+      postgres -c shared_buffers=1GB -c max_wal_size=8GB -c max_connections=300 -c autovacuum_naptime=10s
+      -c track_wal_io_timing=on
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  target:
+    image: nginx:1.29-alpine
+    volumes:
+      - ./target.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      default:
+        # the hosts of the jobs of seed.sql
+        aliases: [billing.shop.internal, mail.shop.internal, crm.shop.internal, partner.shop.internal, reports.shop.internal]
+
+  irisqo: &irisqo
+    image: ${IRISQO_IMAGE:-irisqo:bench}
+    build: ..
+    environment: &env
+      IRISQO_DB_URL: postgres://postgres:bench@postgres/bench
+      IRISQO_ALLOW_TARGETS: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+      RUST_LOG: irisqo=info
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # shows the data of seed.sh; api and ui only: nothing runs the seeded jobs
+  ui:
+    <<: *irisqo
+    profiles: [seed]
+    environment:
+      <<: *env
+      IRISQO_DB_URL: postgres://postgres:bench@postgres/seed
+      IRISQO_ROLES: ${SEED_ROLES:-api,ui}
+    ports:
+      - "127.0.0.1:${SEED_PORT:-8103}:8102"
+
+  oha:
+    image: ghcr.io/hatoo/oha:1.14.0
+    profiles: [tools]
+
+  # the SQL clients; apart from Postgres, so that its CPU is its own
+  pgbench:
+    image: postgres:17
+    profiles: [tools]
+    working_dir: /tmp
+    environment:
+      PGHOST: postgres
+      PGUSER: postgres
+      PGPASSWORD: bench
+      PGDATABASE: bench
+      PGOPTIONS: -c search_path=irisqo
+
+volumes:
+  pgdata:
