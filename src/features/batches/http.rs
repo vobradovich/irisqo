@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     db::{
-        jobqueue::{self, Freed},
+        jobqueue,
         jobview::{self, JobStatus, JobView},
     },
     handlers::{
@@ -398,22 +398,10 @@ pub async fn cancel(state: &AppState, id: i64) -> Result<Batch, Error> {
         return Err(Error::BatchFinished(id));
     }
     let jobs = jobview::batch_jobs(&state.pool, id, None, None, MAX_JOBS as i64).await?;
-    let mut conn = state.pool.acquire().await?;
-    let mut cancelled = false;
-    let mut freed = Vec::new();
-    for job in jobs.iter().filter(|job| job.status.is_pending()) {
-        // none: it started or ended meanwhile
-        let Freed(flows) = jobqueue::cancel(&mut conn, job.id, &state.instance_id, None).await?;
-        if let Some(flows) = flows {
-            cancelled = true;
-            freed.extend(flows);
-        }
-    }
-    drop(conn);
-    // once, not per job: the callbacks of the cancel, the freed places of the flows
-    if cancelled {
-        state.wake_workers();
-        state.wake_promoter(freed);
-    }
+    let pending = jobs.iter().filter(|job| job.status.is_pending());
+    let ids: Vec<i64> = pending.map(|job| job.id).collect();
+    let (moved, ended) = jobqueue::cancel_jobs(&state.pool, &ids, &state.instance_id).await;
+    state.wake_moved(moved);
+    ended?;
     find(state, id).await
 }

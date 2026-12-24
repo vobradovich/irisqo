@@ -265,6 +265,7 @@
     background-position: center left 1.125rem;
     background-size: 1rem auto;
   }
+  [type="checkbox"] { width: 1.125rem; height: 1.125rem; margin: 0; accent-color: var(--accent); cursor: inherit; }
   /* radio buttons: a ring, filled with amber around a dark dot when picked */
   [type="radio"] {
     appearance: none;
@@ -911,7 +912,8 @@
   .filters select { min-width: 10rem; }
   .filters button { width: auto; padding-block: 0; padding-inline: 1.25rem; }
   /* what only a page without scripts needs (ui.js marks the page .js): a Filter button */
-  .js .no-js-only { display: none; }
+  .js .no-js-only,
+  html:not(.js) .js-only { display: none; }
   .pager > small { align-self: center; margin-right: auto; }
   /* while the search runs (hx-indicator) a spinner stands in for its magnifier, at the left:
      the right end keeps the clear button of the field */
@@ -941,7 +943,7 @@
   main:has(> #jobs-live) > .page-head { order: 0; }
   main:has(> #jobs-live) > #jobs-live > .stats { order: 1; }
   main:has(> #jobs-live) > .filters { order: 2; }
-  main:has(> #jobs-live) > #jobs-live > .jobs { order: 3; }
+  main:has(> #jobs-live) > #jobs-live > :is(.alert, .bulk, .jobs) { order: 3; }
   main:has(> #jobs-live) > #jobs-live > .pager { order: 4; }
 
   /* stats */
@@ -1022,6 +1024,18 @@
   .jobs-list > li:has(> details[open]) > .job-row { background: var(--accent-wash); }
   .jobs-list > li > .job-row:hover { background: var(--hover); }
   .jobs-list .history { position: relative; z-index: 1; cursor: auto; }
+  /* Select: the actions on the picked jobs over the list, a strip of checkboxes left of its rows */
+  .bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; min-height: var(--control-h); margin: 0 0 0.75rem; padding-left: 1rem; font-size: var(--text-sm); }
+  .bulk label { display: inline-flex; align-items: center; gap: 0.75rem; margin: 0; cursor: pointer; }
+  .selecting .jobs-list { min-width: 66rem; }
+  .selecting .jobs-list > li { padding-left: 2rem; }
+  .selecting .jobs-head { min-width: 66rem; padding-left: 3rem; }
+  .pick { position: absolute; z-index: 2; inset: 0 auto 0 0; display: grid; place-items: center end; width: 2rem; margin: 0; cursor: pointer; }
+  .pick:has(:disabled) { cursor: default; }
+  .jobs-list > li:has(.pick input:checked) { background-color: var(--accent-wash); }
+  /* the hover takes the checkbox too, over the color of a picked row */
+  .selecting .jobs-list > li:hover { background-image: linear-gradient(var(--hover) 0 0); }
+  .selecting .jobs-list > li > .job-row:hover { background: none; }
   /* the tops of Stats and the runs of a schedule: the rows of the jobs list in their own columns */
   @container (width >= 40rem) {
     .runs .job-cols { grid-template-columns: 5.5rem 8rem minmax(10rem, 1fr) 9rem 6rem 8rem; min-width: 52rem; }
@@ -1064,7 +1078,8 @@
   :is(.jobs, .flows-wrap) { container-type: inline-size; }
   @container (width < 40rem) {
     :is(.jobs-head, .flows-wrap thead) { display: none; }
-    :is(.jobs-list, .job-cols) { min-width: 0; }
+    :is(.jobs-list, .job-cols),
+    .selecting .jobs-list { min-width: 0; }
     .flows-wrap :is(table, tbody) { display: block; min-width: 0; }
     :is(.job-row, .flows-wrap tr) { display: grid; align-items: center; gap: 0.625rem 0.75rem; padding: 0.875rem 1rem; }
     .flows-wrap tr { border-bottom: 1px solid var(--line); }
@@ -1232,6 +1247,8 @@
   .page-head > a[role="button"] { width: auto; margin: 0; padding: 0 1.125rem; font-size: 1rem; line-height: 1.5; }
   /* the main action of a page sits at the right end of its head */
   .page-head > a[role="button"] { margin-left: auto; }
+  #select-link { margin-left: auto; }
+  #select-link + a[role="button"] { margin-left: 0; }
   .state-active { color: var(--success); font-weight: 600; }
   .table-wrap .num { text-align: right; }
   .table-wrap .failed-count { color: var(--danger); }

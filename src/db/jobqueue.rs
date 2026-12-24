@@ -1,3 +1,4 @@
+use crate::db::jobview::JobStatus;
 use crate::features::callbacks::JobOutcome;
 use crate::features::results::{self, JobResult};
 use crate::models::{CLAIM_LEASE, Error, JobCreateRow, JobEntry, JobMeta, JobWithAttempt};
@@ -619,6 +620,25 @@ async fn cancel_attempts_to(
 #[must_use = "hand the flows to the promoter, or say why the scheduler's pass takes them"]
 pub struct Freed(pub Option<Vec<String>>);
 
+/// What a user action on several jobs did.
+#[derive(Debug)]
+#[must_use = "hand it to AppState::wake_moved: the moved jobs wait for a worker or for a place"]
+pub struct Moved {
+    pub count: u64,
+    /// The flows to promote.
+    pub flows: Vec<String>,
+}
+
+impl Moved {
+    /// A row per job, with its flow.
+    fn of(rows: Vec<Option<String>>) -> Self {
+        Moved {
+            count: rows.len() as u64,
+            flows: rows.into_iter().flatten().collect(),
+        }
+    }
+}
+
 /// [`cancel`] by a user; with the flows to promote.
 pub async fn cancel_job(
     pool: &Pool<Postgres>,
@@ -633,6 +653,31 @@ pub async fn cancel_job(
     Ok((outcome, flows.unwrap_or_default()))
 }
 
+/// [`cancel`] of each of the jobs by a user.
+/// Each is a statement of its own (its callback is made of its own request): an error stops at
+/// its job, and comes with what was cancelled before it.
+pub async fn cancel_jobs(
+    pool: &Pool<Postgres>,
+    ids: &[i64],
+    instance_id: &str,
+) -> (Moved, Result<(), Error>) {
+    let mut moved = Moved::of(Vec::new());
+    let ended = async {
+        let mut conn = pool.acquire().await?;
+        for &id in ids {
+            // none: it started or ended meanwhile
+            let Freed(flows) = cancel(&mut conn, id, instance_id, None).await?;
+            if let Some(flows) = flows {
+                moved.count += 1;
+                moved.flows.extend(flows);
+            }
+        }
+        Ok(())
+    }
+    .await;
+    (moved, ended)
+}
+
 /// Runs a `scheduled` job (a delay, a retry, a run of a schedule) now, with the same attempt.
 /// With the flow to promote, the job's: it still waits for a place.
 pub async fn run_job_now(
@@ -640,11 +685,22 @@ pub async fn run_job_now(
     job_id: i64,
     instance_id: &str,
 ) -> Result<(ActionOutcome, Vec<String>), Error> {
-    // a locked row is being promoted or cancelled: a conflict, not a wait
+    let Moved { count, flows } = run_jobs_now(pool, &[job_id], instance_id).await?;
+    let outcome = outcome(pool, count > 0, job_id).await?;
+    Ok((outcome, flows))
+}
+
+/// [`run_job_now`] of those of the jobs that are `scheduled`.
+pub async fn run_jobs_now(
+    pool: &Pool<Postgres>,
+    ids: &[i64],
+    instance_id: &str,
+) -> Result<Moved, Error> {
+    // a locked row is being promoted or cancelled: skipped, not waited for
     const SQL: &str = "
     WITH s AS (
         DELETE FROM scheduled
-        WHERE id = (SELECT id FROM scheduled WHERE id = $1 FOR UPDATE SKIP LOCKED)
+        WHERE id = ANY(ARRAY(SELECT id FROM scheduled WHERE id = ANY($1) FOR UPDATE SKIP LOCKED))
         RETURNING id, attempt, least(at, now()) AS at, flow_key, priority
     ), e AS (
         INSERT INTO enqueued(id, attempt, at, priority) SELECT id, attempt, at, priority FROM s WHERE flow_key IS NULL
@@ -656,12 +712,11 @@ pub async fn run_job_now(
     )
     SELECT flow_key FROM s";
     let moved = sqlx::query_scalar::<_, Option<String>>(SQL)
-        .bind(job_id)
+        .bind(ids)
         .bind(instance_id)
-        .fetch_optional(pool)
+        .fetch_all(pool)
         .await?;
-    let outcome = outcome(pool, moved.is_some(), job_id).await?;
-    Ok((outcome, moved.flatten().into_iter().collect()))
+    Ok(Moved::of(moved))
 }
 
 /// Runs a processed job (completed, failed or cancelled) once more, now.
@@ -672,9 +727,29 @@ pub async fn requeue_job(
     job_id: i64,
     instance_id: &str,
 ) -> Result<(ActionOutcome, Vec<String>), Error> {
+    let any = [
+        JobStatus::Completed,
+        JobStatus::Failed,
+        JobStatus::Cancelled,
+    ];
+    let Moved { count, flows } = requeue_jobs(pool, &[job_id], &any, instance_id).await?;
+    let outcome = outcome(pool, count > 0, job_id).await?;
+    Ok((outcome, flows))
+}
+
+/// [`requeue_job`] of those of the jobs that ended in one of `statuses`.
+pub async fn requeue_jobs(
+    pool: &Pool<Postgres>,
+    ids: &[i64],
+    statuses: &[JobStatus],
+    instance_id: &str,
+) -> Result<Moved, Error> {
+    // a locked row is being retried or deleted: skipped, not waited for
     const SQL: &str = "
     WITH p AS (
-        DELETE FROM processed WHERE id = $1 RETURNING id, attempt
+        DELETE FROM processed WHERE id = ANY(ARRAY(
+            SELECT id FROM processed WHERE id = ANY($1) AND status = ANY($3) FOR UPDATE SKIP LOCKED
+        )) RETURNING id, attempt
     ), j AS (
         SELECT p.id, p.attempt + 1 AS attempt, j.meta->>'flow_key' AS flow_key,
                coalesce((j.meta->>'priority')::int, 0) AS priority
@@ -689,10 +764,10 @@ pub async fn requeue_job(
     )
     SELECT flow_key FROM j";
     let requeued = sqlx::query_scalar::<_, Option<String>>(SQL)
-        .bind(job_id)
+        .bind(ids)
         .bind(instance_id)
-        .fetch_optional(pool)
+        .bind(statuses.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+        .fetch_all(pool)
         .await?;
-    let outcome = outcome(pool, requeued.is_some(), job_id).await?;
-    Ok((outcome, requeued.flatten().into_iter().collect()))
+    Ok(Moved::of(requeued))
 }

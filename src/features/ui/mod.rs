@@ -120,6 +120,7 @@ pub fn routes(state: Arc<AppState>) -> Router {
                 .post(create_job_from_form)
                 .layer(DefaultBodyLimit::max(state.options.max_body_size)),
         )
+        .route("/ui/bulk/{action}", post(jobs::jobs_bulk))
         .route("/ui/jobs/new", get(new_job_page))
         .route("/ui/jobs/new/form", post(new_job_form))
         .route("/ui/jobs/new/preview", post(new_job_preview))
