@@ -1140,8 +1140,8 @@
   .timeline { margin: 0; padding: 0; list-style: none; overflow-x: auto; }
   .timeline li {
     display: grid;
-    min-width: 48rem;
-    grid-template-columns: 5.25rem 7.5rem 5rem 15rem minmax(0, 1fr);
+    min-width: 54rem;
+    grid-template-columns: 5.25rem 5.5rem 7.5rem 5rem 15rem minmax(0, 1fr);
     gap: 0.75rem;
     align-items: center;
     margin: 0;
