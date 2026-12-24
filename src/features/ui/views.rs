@@ -59,6 +59,22 @@ pub fn elapsed(secs: f64) -> String {
     }
 }
 
+/// `+340 ms`: the time from the step before to the step at `index`, `-` for the first one.
+/// The index is a reference: askama passes `loop.index0` as one.
+pub fn since_previous(history: &[JobHistoryRow], index: &usize) -> String {
+    index
+        .checked_sub(1)
+        .and_then(|previous| Some((history.get(previous)?, history.get(*index)?)))
+        .map_or_else(
+            || "-".to_owned(),
+            // the clock may step back between two steps
+            |(previous, step)| {
+                let gap = (step.at - previous.at).as_seconds_f64().max(0.0);
+                format!("+{}", elapsed(gap))
+            },
+        )
+}
+
 pub fn utc(at: DateTime<Utc>) -> String {
     at.format("%Y-%m-%d %H:%M:%S UTC").to_string()
 }
@@ -615,6 +631,23 @@ fn elapsed_reads_in_the_unit_of_its_size() {
     assert_eq!(elapsed(42.0), "42 s");
     assert_eq!(elapsed(720.0), "12 min");
     assert_eq!(elapsed(12_600.0), "3.5 h");
+}
+
+#[test]
+fn since_previous_reads_the_gap_to_the_step_before() {
+    use crate::features::history::HistoryKind;
+    let step = |millis| JobHistoryRow {
+        seq: 0,
+        id: 1,
+        attempt: 1,
+        instance_id: String::new(),
+        at: DateTime::UNIX_EPOCH + chrono::Duration::milliseconds(millis),
+        kind: HistoryKind::Claimed,
+        message: None,
+    };
+    let history = [step(5_000), step(5_340), step(725_340), step(725_000)];
+    let gaps: Vec<_> = (0..5).map(|i| since_previous(&history, &i)).collect();
+    assert_eq!(gaps, ["-", "+340 ms", "+12 min", "+0 ms", "-"]);
 }
 
 #[test]
