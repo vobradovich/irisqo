@@ -750,8 +750,8 @@ async fn every_page_has_a_live_switch_in_the_header(pool: PgPool) -> anyhow::Res
     assert!(html.contains("<li id=\"header-live\">"));
     assert_eq!(
         html.matches("hx-boost:inherited=\"true\"").count(),
-        2,
-        "the filters and the pager"
+        3,
+        "Select, the filters and the pager"
     );
     assert!(html.contains("hx-select-oob:inherited=\"#header-live\""));
 
@@ -1517,5 +1517,232 @@ async fn api_list_by_schedule_shows_its_runs(pool: PgPool) -> anyhow::Result<()>
     assert!(get("schedule_id=nightly").await.0.is_empty());
     let direct = get("source=direct").await.0;
     assert_eq!(direct, [last, second, first, jobs[0]]);
+    Ok(())
+}
+
+/// Posts an action on the selected `ids` from the page `query`; the answer is where it goes back to.
+async fn post_bulk(state: &irisqo::AppState, uri: &str, query: &str, ids: &[i64]) -> String {
+    let mut body = url::form_urlencoded::Serializer::new(String::new());
+    body.append_pair("page", query);
+    for id in ids {
+        body.append_pair("id", &id.to_string());
+    }
+    let response = common::send(state, Method::POST, uri, &[], &body.finish()).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{uri}");
+    common::header(&response, "location").expect("location")
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn bulk_action_skips_jobs_in_other_states(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let echo = format!("http://{addr}/echo");
+    let completed = job_id(&state, addr, &echo).await;
+    let failed = job_id(&state, addr, &format!("{echo}?status=404")).await;
+    common::run_enqueued(&state).await;
+    let processing = job_id(&state, addr, &format!("{echo}?n=1")).await;
+    assert_eq!(common::fetch(&state, 10).await.len(), 1);
+    let scheduled = job_id(&state, addr, &format!("{echo}?_delay=600")).await;
+    let all = [completed, failed, processing, scheduled];
+    let bulk = |action: &str| format!("http://{addr}/ui/bulk/{action}");
+    let list = "status=all&q=echo&select=1";
+    let current =
+        async || -> Vec<(i64, JobStatus)> { statuses(&pool, &query(StatusFilter::All)).await };
+
+    // back to the page as it was, with what was done
+    let back = post_bulk(&state, &bulk("cancel"), list, &all).await;
+    assert_eq!(back, format!("/ui/jobs?{list}&did=cancel&done=1&skipped=3"));
+    assert_eq!(
+        current().await,
+        [
+            (scheduled, JobStatus::Cancelled),
+            (processing, JobStatus::Processing),
+            (failed, JobStatus::Failed),
+            (completed, JobStatus::Completed)
+        ]
+    );
+    let (_, _, html) = send(&state, Method::GET, &format!("http://{addr}{back}"), false).await;
+    assert!(html.contains("1 job cancelled. 3 skipped.<"), "{html}");
+    assert!(!html.contains("&#38;did=") && !html.contains("&amp;did="));
+
+    // a completed job is never sent again
+    let back = post_bulk(&state, &bulk("retry"), list, &all).await;
+    assert!(back.ends_with("&did=retry&done=2&skipped=2"), "{back}");
+    assert_eq!(
+        current().await,
+        [
+            (scheduled, JobStatus::Enqueued),
+            (processing, JobStatus::Processing),
+            (failed, JobStatus::Enqueued),
+            (completed, JobStatus::Completed)
+        ]
+    );
+    let last = common::history(&pool, failed).await.pop();
+    assert_eq!(
+        last,
+        Some(("enqueued".into(), Some("retried by a user".into())))
+    );
+
+    // nothing picked, nothing done; no such action; more than a page
+    let back = post_bulk(&state, &bulk("retry"), list, &[]).await;
+    assert_eq!(back, format!("/ui/jobs?{list}"));
+    let (status, _, _) = send(&state, Method::POST, &bulk("delete"), false).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = crate::ui::send(
+        &state,
+        Method::POST,
+        &bulk("retry"),
+        false,
+        (1..=51)
+            .map(|id| format!("id={id}&"))
+            .collect::<String>()
+            .leak(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn bulk_run_queues_retrying_and_scheduled_jobs(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let echo = format!("http://{addr}/echo");
+    let retrying = job_id(
+        &state,
+        addr,
+        &format!("{echo}?status=503&_retry=3|fixed|60"),
+    )
+    .await;
+    let failed = job_id(&state, addr, &format!("{echo}?status=404")).await;
+    common::run_enqueued(&state).await;
+    let scheduled = job_id(&state, addr, &format!("{echo}?_delay=600")).await;
+    let in_flow = job_id(&state, addr, &format!("{echo}?_delay=600&_flow_key=q")).await;
+
+    let uri = format!("http://{addr}/ui/bulk/run");
+    let ids = [retrying, failed, scheduled, in_flow];
+    let back = post_bulk(&state, &uri, "status=retrying&select=1", &ids).await;
+    assert!(back.ends_with("&did=run&done=3&skipped=1"), "{back}");
+    assert_eq!(
+        statuses(&pool, &query(StatusFilter::All)).await,
+        [
+            (in_flow, JobStatus::Waiting),
+            (scheduled, JobStatus::Enqueued),
+            (failed, JobStatus::Failed),
+            (retrying, JobStatus::Enqueued)
+        ]
+    );
+    // the same attempt goes on, so the retry policy does
+    let attempt: i32 = sqlx::query_scalar("SELECT attempt FROM enqueued WHERE id = $1")
+        .bind(retrying)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(attempt, 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn bulk_action_skips_locked_job(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let failed = job_id(&state, addr, &format!("http://{addr}/echo?status=404")).await;
+    common::run_enqueued(&state).await;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM processed WHERE id = $1 FOR UPDATE")
+        .bind(failed)
+        .execute(&mut *tx)
+        .await?;
+    let uri = format!("http://{addr}/ui/bulk/retry");
+    let back = post_bulk(&state, &uri, "status=failed", &[failed]).await;
+    assert!(back.ends_with("&done=0&skipped=1"), "{back}");
+    tx.rollback().await?;
+    assert_eq!(
+        common::processed_status(&pool, failed).await.as_deref(),
+        Some("failed")
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn select_stops_refresh_and_offers_actions_of_status(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool);
+    let addr = common::spawn_app(&state).await;
+    let failed = job_id(&state, addr, &format!("http://{addr}/echo?status=404")).await;
+    common::run_enqueued(&state).await;
+    let get = async |query: &str| -> String {
+        let uri = format!("http://{addr}/ui/jobs?{query}");
+        send(&state, Method::GET, &uri, false).await.2
+    };
+    let polls = |html: &str| html.contains("hx-trigger=\"every");
+    let checkbox = format!("name=\"id\" value=\"{failed}\"");
+
+    let html = get("status=failed").await;
+    assert!(polls(&html) && !html.contains(&checkbox));
+    assert!(html.contains("select=1") && html.contains(">Select</a>"));
+
+    let html = get("status=failed&select=1").await;
+    assert!(!polls(&html) && html.contains(&checkbox));
+    assert!(html.contains("/ui/bulk/retry"));
+    assert!(!html.contains("/ui/bulk/cancel"));
+    // Select alone does not pause the list one goes back to
+    assert!(html.contains(">Done</a>") && !html.contains("name=\"live\""));
+    let html = get("status=failed&select=1&live=0").await;
+    assert!(html.contains("name=\"live\""));
+
+    // no action applies to a running job or a completed one
+    assert!(!get("status=processing").await.contains(">Select</a>"));
+    assert!(!get("status=completed").await.contains(">Select</a>"));
+    let html = get("status=processing&select=1").await;
+    assert!(html.contains(">Done</a>") && !html.contains("/ui/bulk/"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn bulk_cancel_reports_jobs_cancelled_before_error(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let delayed = format!("http://{addr}/echo?_delay=600");
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(job_id(&state, addr, &delayed).await);
+    }
+    let broken = ids[1];
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE processed ADD CONSTRAINT broken CHECK (id <> {broken})"
+    )))
+    .execute(&pool)
+    .await?;
+    let bulk = format!("http://{addr}/ui/bulk/cancel");
+
+    let back = post_bulk(&state, &bulk, "status=all", &ids).await;
+    assert!(back.ends_with("&did=cancel&done=1&skipped=2"), "{back}");
+    assert_eq!(
+        statuses(&pool, &query(StatusFilter::All)).await,
+        [
+            (ids[2], JobStatus::Scheduled),
+            (broken, JobStatus::Scheduled),
+            (ids[0], JobStatus::Cancelled)
+        ]
+    );
+
+    // nothing cancelled: an error
+    let response = common::send(&state, Method::POST, &bulk, &[], &format!("id={broken}")).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn search_updates_status_links(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool);
+    let addr = common::spawn_app(&state).await;
+    let uri = format!("http://{addr}/ui/jobs?status=all&q=shop");
+    let (_, _, html) = send(&state, Method::GET, &uri, true).await;
+    assert!(html.contains("#select-link,#status-links\""), "{html}");
+    let (_, links) = html.split_once("<div id=\"status-links\">").expect("links");
+    let (links, _) = links.split_once("</div>").expect("links");
+    assert!(
+        links.contains("status=failed") && links.contains("q=shop"),
+        "{links}"
+    );
     Ok(())
 }

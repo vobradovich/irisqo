@@ -11,7 +11,11 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::{Held, Options, TargetPolicy, targets::GuardedResolver};
-use crate::db::{jobqueue::ActionOutcome, pool::ServicePool, setup};
+use crate::db::{
+    jobqueue::{ActionOutcome, Moved},
+    pool::ServicePool,
+    setup,
+};
 use crate::features::kafka::Kafka;
 use crate::features::stats::Stats;
 
@@ -294,6 +298,15 @@ impl AppState {
             self.wake_promoter(flows);
         }
         outcome
+    }
+
+    /// [`AppState::wake_after`] of an action on several jobs, once for all; how many it moved.
+    pub fn wake_moved(&self, Moved { count, flows }: Moved) -> u64 {
+        if count > 0 {
+            self.wake_workers();
+            self.wake_promoter(flows);
+        }
+        count
     }
 
     /// A job was queued by the API, the UI or the scheduler: the worker of this process polls

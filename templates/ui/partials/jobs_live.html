@@ -14,13 +14,33 @@
     {% endfor %}
   </section>
 
-  <section class="jobs" aria-label="Jobs">
+  {% if let Some(done) = list.done %}<p class="alert {{ done.class() }}" role="status">{{ done.text() }}</p>{% endif %}
+  {% if list.select %}
+  {#- the checkboxes of the rows belong to it by their `form`; ui.js counts them #}
+  <form id="bulk" class="bulk" method="post" autocomplete="off" hx-target:inherited="main" hx-select:inherited="main" hx-swap:inherited="outerMorph show:none">
+    {% if list.actions.is_empty() %}
+    <span class="muted">Running and completed jobs have no actions here: pick another status.</span>
+    {% else %}
+    <input type="hidden" name="page" value="{{ list.query }}">
+    <label class="js-only"><input id="pick-all" type="checkbox"> Select page</label>
+    <output id="picked" class="muted js-only">0 selected</output>
+    <div class="actions push">
+      {% for a in list.actions %}
+      <button type="submit" class="secondary" formaction="/ui/bulk/{{ a.as_str() }}" hx-post="/ui/bulk/{{ a.as_str() }}" hx-confirm="{{ a.question() }}">{{ a.label() }}</button>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </form>
+  {% endif %}
+
+  <section class="jobs{% if list.select %} selecting{% endif %}" aria-label="Jobs">
     <div class="job-cols jobs-head" aria-hidden="true">
       <span>Job</span><span>Status</span><span>Request</span><span>Attempt</span><span>When</span><span>Key</span><span>Source</span>
     </div>
     <ol id="jobs" class="jobs-list">
       {% for job in list.rows %}
       <li>
+        {% if list.select %}<label class="pick"><input type="checkbox" form="bulk" name="id" value="{{ job.id }}" autocomplete="off"{% if !list.selectable(job) %} disabled{% endif %}><span class="sr-only">Select job {{ job.id }}</span></label>{% endif %}
         <div class="job-cols job-row">
           {% include "ui/partials/job_row.html" %}
           {%- if let Some(parent) = job.parent_id %}
@@ -32,7 +52,7 @@
           {%- endif %}
         </div>
         {#- the summary lies under the row: the links and the copy buttons stay out of it #}
-        {{ h::toggle("job", job.id) }}
+        {% if !list.select %}{{ h::toggle("job", job.id) }}{% endif %}
       </li>
       {% endfor %}
     </ol>

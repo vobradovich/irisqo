@@ -1,10 +1,11 @@
 //! Jobs: the live list, a job page and its actions.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use askama::Template;
 use askama_web::WebTemplate;
 use axum::{
+    body::Bytes,
     extract::{Path, RawQuery, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
@@ -76,12 +77,30 @@ impl Empty {
     }
 }
 
+impl JobsList {
+    /// An action offered here applies to the job: it has a live checkbox.
+    pub fn selectable(&self, job: &JobRowView) -> bool {
+        self.actions.iter().any(|action| action.takes(job.status))
+    }
+}
+
 /// The list as the request asks for it, and the links to change it.
 pub struct JobsList {
     pub status: &'static str,
     pub source: &'static str,
     pub q: String,
     pub live: bool,
+    /// The updates are paused by the user, not by a page past the first or by Select.
+    pub paused: bool,
+    /// Select: the jobs have checkboxes, the list stands still.
+    pub select: bool,
+    /// Into Select or out of it; none where no action applies.
+    pub select_href: Option<String>,
+    /// What Select offers for the status of the list.
+    pub actions: Vec<BulkAction>,
+    /// The query of this page, to come back to after an action on the selected jobs.
+    pub query: String,
+    pub done: Option<BulkDone>,
     pub pause_href: String,
     pub resume_href: String,
     pub newest_href: Option<String>,
@@ -109,6 +128,9 @@ struct ListParams {
     q: String,
     before: Option<i64>,
     live: bool,
+    select: bool,
+    /// What an action on the selected jobs did, for one page: no link carries it on.
+    done: Option<BulkDone>,
 }
 
 impl Default for ListParams {
@@ -119,6 +141,8 @@ impl Default for ListParams {
             q: String::new(),
             before: None,
             live: true,
+            select: false,
+            done: None,
         }
     }
 }
@@ -126,6 +150,7 @@ impl Default for ListParams {
 impl ListParams {
     fn parse(query: Option<&str>) -> Self {
         let mut params = ListParams::default();
+        let (mut did, mut done, mut skipped) = (None, 0, 0);
         for (key, value) in query_pairs(query) {
             match key.as_ref() {
                 "status" => params.status = StatusFilter::parse(&value).unwrap_or_default(),
@@ -133,9 +158,18 @@ impl ListParams {
                 "q" => params.q = value.trim().to_owned(),
                 "cursor" => params.before = value.parse().ok(),
                 "live" => params.live = value != "0",
+                "select" => params.select = value == "1",
+                "did" => did = BulkAction::parse(&value),
+                "done" => done = value.parse().unwrap_or(0),
+                "skipped" => skipped = value.parse().unwrap_or(0),
                 _ => {}
             }
         }
+        params.done = did.map(|action| BulkDone {
+            action,
+            done,
+            skipped,
+        });
         params
     }
 
@@ -161,7 +195,110 @@ impl ListParams {
         if !live {
             out.append_pair("live", "0");
         }
+        if self.select {
+            out.append_pair("select", "1");
+        }
         out.finish()
+    }
+}
+
+/// An action on the selected jobs of the list. No delete: the retention does it, and a job deleted
+/// from an open batch makes the batch fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkAction {
+    Run,
+    Retry,
+    Cancel,
+}
+
+impl BulkAction {
+    const ALL: [BulkAction; 3] = [BulkAction::Run, BulkAction::Retry, BulkAction::Cancel];
+    /// Not the completed ones: one click would send again what was delivered.
+    const RETRIED: [JobStatus; 2] = [JobStatus::Failed, JobStatus::Cancelled];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BulkAction::Run => "run",
+            BulkAction::Retry => "retry",
+            BulkAction::Cancel => "cancel",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            BulkAction::Run => "Run now",
+            BulkAction::Retry => "Retry",
+            BulkAction::Cancel => "Cancel",
+        }
+    }
+
+    /// ui.js puts the number of them into "the selected jobs".
+    pub const fn question(self) -> &'static str {
+        match self {
+            BulkAction::Run => {
+                "Run the selected jobs now, before their time? Only scheduled and retrying ones are run."
+            }
+            BulkAction::Retry => {
+                "Retry the selected jobs? They run now. Only failed and cancelled ones are retried."
+            }
+            BulkAction::Cancel => {
+                "Cancel the selected jobs? They will not run. Those already running go on."
+            }
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.as_str() == value)
+    }
+
+    fn takes(self, status: JobStatus) -> bool {
+        match self {
+            BulkAction::Run => status.is_scheduled(),
+            BulkAction::Retry => Self::RETRIED.contains(&status),
+            BulkAction::Cancel => status.is_pending(),
+        }
+    }
+
+    /// The actions that some job of the list can take.
+    fn offered(filter: StatusFilter) -> Vec<Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|action| match filter {
+                StatusFilter::All => true,
+                StatusFilter::Active => JobStatus::KNOWN
+                    .iter()
+                    .any(|status| !status.is_processed() && action.takes(*status)),
+                StatusFilter::Only(status) => action.takes(status),
+            })
+            .collect()
+    }
+}
+
+/// What an action on the selected jobs did.
+#[derive(Debug, Clone, Copy)]
+pub struct BulkDone {
+    action: BulkAction,
+    done: u64,
+    skipped: u64,
+}
+
+impl BulkDone {
+    pub const fn class(self) -> &'static str {
+        if self.done > 0 { "success" } else { "error" }
+    }
+
+    pub fn text(self) -> String {
+        let did = match self.action {
+            BulkAction::Run => "queued to run now",
+            BulkAction::Retry => "queued again",
+            BulkAction::Cancel => "cancelled",
+        };
+        let jobs = if self.done == 1 { "job" } else { "jobs" };
+        let skipped = match self.skipped {
+            0 => String::new(),
+            n => format!(" {n} skipped."),
+        };
+        format!("{} {jobs} {did}.{skipped}", self.done)
     }
 }
 
@@ -232,8 +369,13 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
         .iter()
         .map(|job| JobRowView::new(job, now))
         .collect();
-    // live updates only on the first page
-    let live = params.live && params.before.is_none();
+    // live updates only on the first page, and never under a selection
+    let live = params.live && params.before.is_none() && !params.select;
+    let actions = BulkAction::offered(params.status);
+    let switched = |select| ListParams {
+        select,
+        ..params.clone()
+    };
     let page_from = |before: i64| {
         format!(
             "/ui/jobs?{}",
@@ -305,11 +447,27 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
         source: params.source.as_str(),
         q: params.q.clone(),
         live,
+        paused: !params.live,
+        select: params.select,
+        select_href: (params.select || !actions.is_empty()).then(|| {
+            let switched = switched(!params.select);
+            format!(
+                "/ui/jobs?{}",
+                switched.query(params.status, params.before, params.live)
+            )
+        }),
+        actions,
+        query: params.query(params.status, params.before, params.live),
+        done: params.done,
         pause_href: format!(
             "/ui/jobs?{}",
             params.query(params.status, params.before, false)
         ),
-        resume_href: format!("/ui/jobs?{}", params.query(params.status, None, true)),
+        // the live list has no selection
+        resume_href: format!(
+            "/ui/jobs?{}",
+            switched(false).query(params.status, None, true)
+        ),
         newest_href: params.before.map(|_| {
             format!(
                 "/ui/jobs?{}",
@@ -469,6 +627,63 @@ pub async fn job_cancel(
     act(&state, id, &headers, Action::Cancel).await
 }
 
+/// An action on the jobs selected on a page of the list (`id`, one per job), then back to that
+/// page (`page`, its query) with what was done.
+pub async fn jobs_bulk(
+    State(state): State<Arc<AppState>>,
+    Path(action): Path<String>,
+    body: Bytes,
+) -> Response {
+    let Some(action) = BulkAction::parse(&action) else {
+        return not_found(&state, format!("Action {action}"));
+    };
+    let mut ids = BTreeSet::new();
+    let mut page = ListParams::default();
+    for (key, value) in form_urlencoded::parse(&body) {
+        match key.as_ref() {
+            "id" => ids.extend(value.parse::<i64>().ok()),
+            "page" => page = ListParams::parse(Some(&value)),
+            _ => {}
+        }
+    }
+    let query = page.query(page.status, page.before, page.live);
+    if ids.is_empty() {
+        return Redirect::to(&format!("/ui/jobs?{query}")).into_response();
+    }
+    if ids.len() > usize::from(PAGE_SIZE) {
+        let text = format!("At most {PAGE_SIZE} jobs at once.");
+        return (StatusCode::UNPROCESSABLE_ENTITY, text).into_response();
+    }
+    let ids: Vec<i64> = ids.into_iter().collect();
+    let (pool, instance_id) = (&state.pool, &state.instance_id);
+    let moved = match action {
+        BulkAction::Run => db::jobqueue::run_jobs_now(pool, &ids, instance_id).await,
+        BulkAction::Retry => {
+            db::jobqueue::requeue_jobs(pool, &ids, &BulkAction::RETRIED, instance_id).await
+        }
+        BulkAction::Cancel => match db::jobqueue::cancel_jobs(pool, &ids, instance_id).await {
+            (moved, Err(err)) if moved.count == 0 => Err(err),
+            (moved, ended) => {
+                // the page says how many were cancelled and how many were not
+                if let Err(err) = ended {
+                    tracing::error!("bulk cancel stopped after {} jobs: {err:?}", moved.count);
+                }
+                Ok(moved)
+            }
+        },
+    };
+    let done = match moved {
+        Ok(moved) => state.wake_moved(moved),
+        Err(err) => return server_error(&err),
+    };
+    let skipped = (ids.len() as u64).saturating_sub(done);
+    let did = action.as_str();
+    Redirect::to(&format!(
+        "/ui/jobs?{query}&did={did}&done={done}&skipped={skipped}"
+    ))
+    .into_response()
+}
+
 /// `DELETE` from htmx (then `HX-Redirect`), `POST .../delete` from a plain form.
 pub async fn job_delete(
     State(state): State<Arc<AppState>>,
@@ -479,4 +694,18 @@ pub async fn job_delete(
         return server_error(&err);
     }
     redirect(&headers, "/ui/jobs")
+}
+
+#[test]
+fn bulk_actions_are_offered_by_status_of_list() {
+    use BulkAction::{Cancel, Retry, Run};
+    let offered = |status| BulkAction::offered(StatusFilter::Only(status));
+    assert_eq!(offered(JobStatus::Scheduled), [Run, Cancel]);
+    assert_eq!(offered(JobStatus::Retrying), [Run, Cancel]);
+    assert_eq!(offered(JobStatus::Enqueued), [Cancel]);
+    assert_eq!(offered(JobStatus::Processing), []);
+    assert_eq!(offered(JobStatus::Completed), []);
+    assert_eq!(offered(JobStatus::Failed), [Retry]);
+    assert_eq!(BulkAction::offered(StatusFilter::Active), [Run, Cancel]);
+    assert_eq!(BulkAction::offered(StatusFilter::All), [Run, Retry, Cancel]);
 }
