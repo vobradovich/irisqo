@@ -180,25 +180,29 @@ impl ListParams {
         (is_number(q) || q.chars().count() >= SEARCH_MIN_CHARS).then_some(q)
     }
 
-    fn query(&self, status: StatusFilter, before: Option<i64>, live: bool) -> String {
+    fn query(&self) -> String {
         let mut out = form_urlencoded::Serializer::new(String::new());
-        out.append_pair("status", status.as_str());
+        out.append_pair("status", self.status.as_str());
         if self.source != SourceFilter::Any {
             out.append_pair("source", self.source.as_str());
         }
         if !self.q.is_empty() {
             out.append_pair("q", &self.q);
         }
-        if let Some(before) = before {
+        if let Some(before) = self.before {
             out.append_pair("cursor", &before.to_string());
         }
-        if !live {
+        if !self.live {
             out.append_pair("live", "0");
         }
         if self.select {
             out.append_pair("select", "1");
         }
         out.finish()
+    }
+
+    fn href(&self) -> String {
+        format!("/ui/jobs?{}", self.query())
     }
 }
 
@@ -372,21 +376,18 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
     // live updates only on the first page, and never under a selection
     let live = params.live && params.before.is_none() && !params.select;
     let actions = BulkAction::offered(params.status);
-    let switched = |select| ListParams {
-        select,
-        ..params.clone()
-    };
-    let page_from = |before: i64| {
-        format!(
-            "/ui/jobs?{}",
-            params.query(params.status, Some(before), params.live)
-        )
+    let page_at = |before| {
+        ListParams {
+            before,
+            ..params.clone()
+        }
+        .href()
     };
     let older_href = more
-        .then(|| rows.last().map(|last| page_from(last.id)))
+        .then(|| rows.last().map(|last| page_at(Some(last.id))))
         .flatten();
     let further = page.searched_from.filter(|_| !more);
-    let further_href = further.map(page_from);
+    let further_href = further.map(|from| page_at(Some(from)));
     let searched_note = further
         .filter(|_| !rows.is_empty())
         .map(|from| format!("Searched the jobs from #{from} on."));
@@ -401,7 +402,12 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
         .into_iter()
         .map(|filter| FilterLink {
             label: filter.label(),
-            href: format!("/ui/jobs?{}", params.query(filter, None, params.live)),
+            href: ListParams {
+                status: filter,
+                before: None,
+                ..params.clone()
+            }
+            .href(),
             current: filter == params.status,
         })
         .collect();
@@ -450,30 +456,29 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
         paused: !params.live,
         select: params.select,
         select_href: (params.select || !actions.is_empty()).then(|| {
-            let switched = switched(!params.select);
-            format!(
-                "/ui/jobs?{}",
-                switched.query(params.status, params.before, params.live)
-            )
+            ListParams {
+                select: !params.select,
+                ..params.clone()
+            }
+            .href()
         }),
         actions,
-        query: params.query(params.status, params.before, params.live),
+        query: params.query(),
         done: params.done,
-        pause_href: format!(
-            "/ui/jobs?{}",
-            params.query(params.status, params.before, false)
-        ),
+        pause_href: ListParams {
+            live: false,
+            ..params.clone()
+        }
+        .href(),
         // the live list has no selection
-        resume_href: format!(
-            "/ui/jobs?{}",
-            switched(false).query(params.status, None, true)
-        ),
-        newest_href: params.before.map(|_| {
-            format!(
-                "/ui/jobs?{}",
-                params.query(params.status, None, params.live)
-            )
-        }),
+        resume_href: ListParams {
+            select: false,
+            before: None,
+            live: true,
+            ..params.clone()
+        }
+        .href(),
+        newest_href: params.before.map(|_| page_at(None)),
         older_href,
         further_href,
         searched_note,
@@ -646,9 +651,9 @@ pub async fn jobs_bulk(
             _ => {}
         }
     }
-    let query = page.query(page.status, page.before, page.live);
+    let back = page.href();
     if ids.is_empty() {
-        return Redirect::to(&format!("/ui/jobs?{query}")).into_response();
+        return Redirect::to(&back).into_response();
     }
     if ids.len() > usize::from(PAGE_SIZE) {
         let text = format!("At most {PAGE_SIZE} jobs at once.");
@@ -678,10 +683,7 @@ pub async fn jobs_bulk(
     };
     let skipped = (ids.len() as u64).saturating_sub(done);
     let did = action.as_str();
-    Redirect::to(&format!(
-        "/ui/jobs?{query}&did={did}&done={done}&skipped={skipped}"
-    ))
-    .into_response()
+    Redirect::to(&format!("{back}&did={did}&done={done}&skipped={skipped}")).into_response()
 }
 
 /// `DELETE` from htmx (then `HX-Redirect`), `POST .../delete` from a plain form.

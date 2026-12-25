@@ -15,7 +15,7 @@
   <search>
     {#- the list follows the search 300 ms after the last key, the source at once; only the list is
         swapped, so the field keeps its focus, and the address follows without a history entry #}
-    <form method="get" action="/ui/jobs" hx-get="/ui/jobs" hx-trigger="input changed delay:300ms from:#q, change from:#source-filter, submit" hx-target="#jobs-live" hx-select="#jobs-live" hx-select-oob="#header-live,#select-link,#status-links" hx-swap="outerMorph" hx-push-url="false" hx-replace-url="true" hx-indicator="#search-busy">
+    <form method="get" action="/ui/jobs" hx-get="/ui/jobs" hx-trigger="input changed delay:300ms from:#q, change from:#source-filter, submit" hx-target="#jobs-live" hx-select="#jobs-live" hx-select-oob="#header-live,#select-link,#status-links" hx-sync="#jobs-live:{% if list.select %}queue last{% else %}replace{% endif %}" hx-swap="outerMorph" hx-push-url="false" hx-replace-url="true" hx-indicator="#search-busy">
       <input type="hidden" name="status" value="{{ list.status }}">
       {% if list.paused %}<input type="hidden" name="live" value="0">{% endif %}
       {% if list.select %}<input type="hidden" name="select" value="1">{% endif %}

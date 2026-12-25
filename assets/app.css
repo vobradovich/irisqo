@@ -666,6 +666,19 @@
   .alert.error { background: var(--danger-bg); color: var(--danger); }
   .alert.success { background: var(--success-bg); color: var(--success); }
   .alert a { color: inherit; }
+  /* Under the header, also on a page scrolled down */
+  #failure:not([hidden]) {
+    position: sticky;
+    top: 5rem;
+    z-index: 5;
+    width: fit-content;
+    max-width: calc(100% - 2rem);
+    margin: 1rem auto 0;
+    background: linear-gradient(var(--danger-bg) 0 100%) var(--surface);
+    box-shadow: 0 0.5rem 1.5rem var(--shadow);
+    /* the header has two rows */
+    @media (width < 32.5rem) { top: 9rem; }
+  }
 
   /* Request preview */
   pre.preview {
@@ -1027,6 +1040,7 @@
   /* Select: the actions on the picked jobs over the list, a strip of checkboxes left of its rows */
   .bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; min-height: var(--control-h); margin: 0 0 0.75rem; padding-left: 1rem; font-size: var(--text-sm); }
   .bulk label { display: inline-flex; align-items: center; gap: 0.75rem; margin: 0; cursor: pointer; }
+  .bulk fieldset { width: auto; margin-bottom: 0; }
   .selecting .jobs-list { min-width: 66rem; }
   .selecting .jobs-list > li { padding-left: 2rem; }
   .selecting .jobs-head { min-width: 66rem; padding-left: 3rem; }

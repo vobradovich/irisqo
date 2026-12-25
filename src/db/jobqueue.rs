@@ -487,6 +487,9 @@ async fn outcome(pool: &Pool<Postgres>, done: bool, job_id: i64) -> Result<Actio
 /// job that anybody waits for. `taken_back` is `None` for a user's cancel, and for a schedule the
 /// message of the history: the cancel makes no callback.
 ///
+/// It waits for a locked job, unlike the other transitions: skipped while the scheduler or the
+/// promoter moves it on, the run of a schedule just paused would still start. For 2 s, then an error.
+///
 /// `Freed(None)` when nothing was cancelled, otherwise the flows to promote: the job's when it
 /// leaves `enqueued` (a freed place) and its callback's.
 pub async fn cancel(
@@ -518,13 +521,16 @@ async fn cancel_attempts_to(
 ) -> Result<Freed, Error> {
     const SQL_SOURCE: &str = "
     SELECT meta, key, schedule_id FROM jobs WHERE id = $1 AND meta ? 'callback'";
+    // the timeout is set before the first row is locked: each delete reads it
     const SQL_CANCEL: &str = "
-    WITH s AS (
-        DELETE FROM scheduled WHERE id = $1 AND attempt <= $8 RETURNING id, attempt
+    WITH t AS MATERIALIZED (
+        SELECT set_config('lock_timeout', '2s', true) AS set
+    ), s AS (
+        DELETE FROM scheduled WHERE id = $1 AND attempt <= $8 AND (SELECT set FROM t) IS NOT NULL RETURNING id, attempt
     ), e AS (
-        DELETE FROM enqueued WHERE id = $1 AND attempt <= $8 RETURNING id, attempt, flow_key
+        DELETE FROM enqueued WHERE id = $1 AND attempt <= $8 AND (SELECT set FROM t) IS NOT NULL RETURNING id, attempt, flow_key
     ), w AS (
-        DELETE FROM waiting WHERE id = $1 AND attempt <= $8 RETURNING id, attempt
+        DELETE FROM waiting WHERE id = $1 AND attempt <= $8 AND (SELECT set FROM t) IS NOT NULL RETURNING id, attempt
     ), c AS (
         SELECT id, attempt FROM s UNION ALL SELECT id, attempt FROM e UNION ALL SELECT id, attempt FROM w
     ), hist AS (
@@ -621,7 +627,7 @@ async fn cancel_attempts_to(
 pub struct Freed(pub Option<Vec<String>>);
 
 /// What a user action on several jobs did.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 #[must_use = "hand it to AppState::wake_moved: the moved jobs wait for a worker or for a place"]
 pub struct Moved {
     pub count: u64,
@@ -661,7 +667,7 @@ pub async fn cancel_jobs(
     ids: &[i64],
     instance_id: &str,
 ) -> (Moved, Result<(), Error>) {
-    let mut moved = Moved::of(Vec::new());
+    let mut moved = Moved::default();
     let ended = async {
         let mut conn = pool.acquire().await?;
         for &id in ids {

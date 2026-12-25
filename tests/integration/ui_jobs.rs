@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use hyper::{Method, StatusCode};
 use irisqo::db::jobview::{self, JobQuery, JobStatus, SourceFilter, StatusFilter};
 use sqlx::PgPool;
@@ -1588,18 +1590,9 @@ async fn bulk_action_skips_jobs_in_other_states(pool: PgPool) -> anyhow::Result<
     assert_eq!(back, format!("/ui/jobs?{list}"));
     let (status, _, _) = send(&state, Method::POST, &bulk("delete"), false).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _, _) = crate::ui::send(
-        &state,
-        Method::POST,
-        &bulk("retry"),
-        false,
-        (1..=51)
-            .map(|id| format!("id={id}&"))
-            .collect::<String>()
-            .leak(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let ids: String = (1..=51).map(|id| format!("id={id}&")).collect();
+    let response = common::send(&state, Method::POST, &bulk("retry"), &[], &ids).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     Ok(())
 }
 
@@ -1744,5 +1737,36 @@ async fn search_updates_status_links(pool: PgPool) -> anyhow::Result<()> {
         links.contains("status=failed") && links.contains("q=shop"),
         "{links}"
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./sql/migrations")]
+async fn cancel_of_locked_job_ends_with_error(pool: PgPool) -> anyhow::Result<()> {
+    let state = common::state(pool.clone());
+    let addr = common::spawn_app(&state).await;
+    let ids = common::insert_enqueued(&pool, 3).await;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM enqueued WHERE id = $1 FOR UPDATE")
+        .bind(ids[1])
+        .execute(&mut *tx)
+        .await?;
+
+    let bulk = format!("http://{addr}/ui/bulk/cancel");
+    let one = format!("http://{addr}/api/v1/jobs/{}/cancel", ids[1]);
+    let (back, refused) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            post_bulk(&state, &bulk, "status=all", &ids),
+            common::send(&state, Method::POST, &one, &[], ""),
+        )
+    })
+    .await?;
+    assert!(back.ends_with("&did=cancel&done=1&skipped=2"), "{back}");
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    tx.rollback().await?;
+    assert_eq!(
+        common::processed_status(&pool, ids[0]).await.as_deref(),
+        Some("cancelled")
+    );
+    assert_eq!(common::processed_status(&pool, ids[1]).await, None);
     Ok(())
 }

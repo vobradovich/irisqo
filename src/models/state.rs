@@ -293,10 +293,8 @@ impl AppState {
     /// cancel, a freed place of the flow.
     #[must_use]
     pub fn wake_after(&self, (outcome, flows): (ActionOutcome, Vec<String>)) -> ActionOutcome {
-        if outcome == ActionOutcome::Done {
-            self.wake_workers();
-            self.wake_promoter(flows);
-        }
+        let count = u64::from(outcome == ActionOutcome::Done);
+        self.wake_moved(Moved { count, flows });
         outcome
     }
 
