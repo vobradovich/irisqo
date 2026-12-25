@@ -72,6 +72,8 @@
       </ul>
     </nav>
   </header>
+  {#- ui.js says here that a request failed; outside of main, which the requests swap #}
+  <p id="failure" class="alert error" role="alert" hidden></p>
   <main id="content" tabindex="-1">
     {% block content %}{% endblock %}
   </main>

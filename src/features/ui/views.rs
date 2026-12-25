@@ -62,17 +62,14 @@ pub fn elapsed(secs: f64) -> String {
 /// `+340 ms`: the time from the step before to the step at `index`, `-` for the first one.
 /// The index is a reference: askama passes `loop.index0` as one.
 pub fn since_previous(history: &[JobHistoryRow], index: &usize) -> String {
-    index
-        .checked_sub(1)
-        .and_then(|previous| Some((history.get(previous)?, history.get(*index)?)))
-        .map_or_else(
-            || "-".to_owned(),
+    match history.get(..=*index) {
+        Some([.., previous, step]) => {
             // the clock may step back between two steps
-            |(previous, step)| {
-                let gap = (step.at - previous.at).as_seconds_f64().max(0.0);
-                format!("+{}", elapsed(gap))
-            },
-        )
+            let gap = (step.at - previous.at).as_seconds_f64().max(0.0);
+            format!("+{}", elapsed(gap))
+        }
+        _ => "-".to_owned(),
+    }
 }
 
 pub fn utc(at: DateTime<Utc>) -> String {

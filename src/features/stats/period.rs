@@ -130,7 +130,7 @@ impl Totals {
     /// The average seconds of the jobs that have a duration, none without one.
     pub fn avg_seconds(&self) -> Option<f64> {
         #[allow(clippy::cast_precision_loss)]
-        (self.dur_count > 0).then(|| self.dur_sum / self.dur_count as f64)
+        (self.dur_count > 0).then_some(self.dur_sum / self.dur_count as f64)
     }
 
     pub fn max_seconds(&self) -> Option<f64> {

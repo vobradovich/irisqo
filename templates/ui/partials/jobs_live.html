@@ -16,19 +16,21 @@
 
   {% if let Some(done) = list.done %}<p class="alert {{ done.class() }}" role="status">{{ done.text() }}</p>{% endif %}
   {% if list.select %}
-  {#- the checkboxes of the rows belong to it by their `form`; ui.js counts them #}
-  <form id="bulk" class="bulk" method="post" autocomplete="off" hx-target:inherited="main" hx-select:inherited="main" hx-swap:inherited="outerMorph show:none">
+  {#- the checkboxes of the rows belong to it by their `form`; ui.js counts them. A search waits for
+      the action (`hx-sync`), or the answer would bring back the list before it. A second action would
+      abort the first: the fieldset is disabled meanwhile, its buttons are up to ui.js #}
+  <form id="bulk" class="bulk" method="post" autocomplete="off" hx-target:inherited="main" hx-select:inherited="main" hx-swap:inherited="outerMorph show:none" hx-sync:inherited="#jobs-live:replace" hx-disable:inherited="#bulk-actions">
     {% if list.actions.is_empty() %}
     <span class="muted">Running and completed jobs have no actions here: pick another status.</span>
     {% else %}
     <input type="hidden" name="page" value="{{ list.query }}">
     <label class="js-only"><input id="pick-all" type="checkbox"> Select page</label>
     <output id="picked" class="muted js-only">0 selected</output>
-    <div class="actions push">
+    <fieldset id="bulk-actions" class="actions push" aria-label="Actions">
       {% for a in list.actions %}
       <button type="submit" class="secondary" formaction="/ui/bulk/{{ a.as_str() }}" hx-post="/ui/bulk/{{ a.as_str() }}" hx-confirm="{{ a.question() }}">{{ a.label() }}</button>
       {% endfor %}
-    </div>
+    </fieldset>
     {% endif %}
   </form>
   {% endif %}

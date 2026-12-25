@@ -5,16 +5,15 @@
   const boxes = () => [...document.querySelectorAll('#jobs input[name="id"]:enabled')];
   const picked = () => boxes().filter((box) => box.checked).length;
   const count = () => {
-    const bar = document.getElementById("bulk");
     const all = document.getElementById("pick-all");
-    if (!bar || !all) return;
+    if (!all) return;
     const total = boxes().length;
     const n = picked();
     all.disabled = total === 0;
     all.checked = n > 0 && n === total;
     all.indeterminate = n > 0 && n < total;
     document.getElementById("picked").textContent = `${n} selected`;
-    for (const button of bar.querySelectorAll("button")) button.disabled = n === 0;
+    for (const button of all.form.querySelectorAll("button")) button.disabled = n === 0;
   };
   document.addEventListener("change", (event) => {
     if (event.target.id === "pick-all") for (const box of boxes()) box.checked = event.target.checked;
@@ -68,9 +67,51 @@
   // The page runs scripts: what only a page without them needs is hidden (.no-js-only)
   document.documentElement.classList.add("js");
 
+  // A request that failed says so: nothing of its answer is swapped in. The failure of an action
+  // stays until the next one, not until the next poll; the failure of a poll until one succeeds.
+  const polls = (element) => element?.matches?.('[hx-trigger^="every"]') ?? false;
+  let ofPoll = false;
+  const fail = (ctx, text) => {
+    // looked up each time: Back swaps the whole body
+    const failure = document.getElementById("failure");
+    const poll = polls(ctx.sourceElement);
+    if (poll && !failure.hidden && !ofPoll) return;
+    ofPoll = poll;
+    const shown = poll ? "Updates fail: the page may be out of date." : text;
+    // the same text again would be read out at every poll
+    if (failure.textContent !== shown) failure.textContent = shown;
+    failure.hidden = false;
+    // the history of a row is asked for once
+    const loading = ctx.sourceElement?.matches?.("details") && ctx.sourceElement.querySelector(".history > .hint");
+    if (loading) loading.textContent = "Not loaded: reload the page.";
+  };
+  const clear = () => {
+    const failure = document.getElementById("failure");
+    failure.hidden = true;
+    failure.textContent = "";
+  };
   // Polling (hx-trigger="every …") skips its turns while the tab is hidden: no queries for a page
   // nobody sees. The next turn after the tab shows again brings it up to date.
   document.addEventListener("htmx:before:request", (event) => {
-    if (document.hidden && event.target.matches?.('[hx-trigger^="every"]')) event.preventDefault();
+    if (!polls(event.detail.ctx.sourceElement)) clear();
+    else if (document.hidden) event.preventDefault();
+  });
+  document.addEventListener("htmx:after:request", (event) => {
+    if (ofPoll && event.detail.ctx.response.status < 400) clear();
+  });
+  document.addEventListener("htmx:response:error", (event) => {
+    const { ctx } = event.detail;
+    // a page or a form explains itself (409, 422) and is swapped in; a plain text has no place there
+    const plain = ctx.response.headers.get("content-type")?.startsWith("text/plain");
+    if (!plain && ctx.response.status < 500) return;
+    ctx.hx.reswap = "none";
+    fail(ctx, (plain && ctx.text) || "Something went wrong, see the logs.");
+  });
+  document.addEventListener("htmx:error", (event) => {
+    const { ctx } = event.detail;
+    // an error of a script, not of the network
+    if (!ctx?.request || ctx.text !== undefined) return;
+    const done = ctx.request.method === "GET" ? "" : " The action may have been done: check before you repeat it.";
+    fail(ctx, `No answer from the server.${done}`);
   });
 })();

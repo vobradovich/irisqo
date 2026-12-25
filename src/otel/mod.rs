@@ -180,7 +180,7 @@ fn http_route<B>(request: &http::Request<B>) -> &str {
     request
         .extensions()
         .get::<MatchedPath>()
-        .map_or_else(|| "", |mp| mp.as_str())
+        .map_or("", |mp| mp.as_str())
 }
 
 #[inline]
