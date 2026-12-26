@@ -1,7 +1,7 @@
 {#- The links of a list: its pages and its filters. `swap` goes on what holds them: the page they
     open takes the place of the one shown, scrolled to its `top` or not (`none`), and the refresh of
-    the list in flight (`list`, the id of it) is dropped #}
-{% macro swap(list, show) %}hx-boost:inherited="true" hx-target:inherited="main" hx-select:inherited="main" hx-select-oob:inherited="#header-live" hx-swap:inherited="outerMorph show:{{ show }}" hx-sync:inherited="#{{ list }}:replace"{% endmacro %}
+    the list in flight (`id`, that of the list) is dropped, or waited for (`sync`) #}
+{% macro swap(id, show, sync = "replace") %}hx-boost:inherited="true" hx-target:inherited="main" hx-select:inherited="main" hx-select-oob:inherited="#header-live" hx-swap:inherited="outerMorph show:{{ show }}" hx-sync:inherited="#{{ id }}:{{ sync }}"{% endmacro %}
 {#- A page; nothing when there is none #}
 {% macro link(href, label) %}{% if let Some(href) = href %}<a href="{{ href }}" role="button" class="secondary">{{ label }}</a>{% endif %}{% endmacro %}
 {#- The choices of a filter or of a period (`FilterLink`), the current one marked #}

@@ -82,6 +82,12 @@ impl JobsList {
     pub fn selectable(&self, job: &JobRowView) -> bool {
         self.actions.iter().any(|action| action.takes(job.status))
     }
+
+    /// The `hx-sync` of what opens another list: it drops the refresh in flight, but waits for an
+    /// action on the selected jobs, which would stop midway with nobody told.
+    pub const fn sync(&self) -> &'static str {
+        if self.select { "queue last" } else { "replace" }
+    }
 }
 
 /// The list as the request asks for it, and the links to change it.
@@ -246,7 +252,7 @@ impl BulkAction {
                 "Retry the selected jobs? They run now. Only failed and cancelled ones are retried."
             }
             BulkAction::Cancel => {
-                "Cancel the selected jobs? They will not run. Those already running go on."
+                "Cancel the selected jobs? They will not run. Those already running go on. A schedule stops when its current run is cancelled, until you resume it."
             }
         }
     }
