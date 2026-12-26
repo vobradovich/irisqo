@@ -20,7 +20,9 @@
     if (event.target.matches('#pick-all, #jobs input[name="id"]')) count();
   });
   // another list drops the selection: the morph gives a checkbox to another job with its mark
-  document.addEventListener("htmx:after:swap", () => {
+  document.addEventListener("htmx:after:swap", (event) => {
+    // a failed request ends here too: the list is as it was, so is its selection
+    if (event.detail.ctx.swap === "none") return;
     document.getElementById("bulk")?.reset();
     count();
   });
@@ -71,12 +73,16 @@
   // stays until the next one, not until the next poll; the failure of a poll until one succeeds.
   const polls = (element) => element?.matches?.('[hx-trigger^="every"]') ?? false;
   let ofPoll = false;
+  let justFailed = false;
   const fail = (ctx, text) => {
     // looked up each time: Back swaps the whole body
     const failure = document.getElementById("failure");
     const poll = polls(ctx.sourceElement);
     if (poll && !failure.hidden && !ofPoll) return;
     ofPoll = poll;
+    // a link that waited for the action starts in this same task: it must not clear the message
+    justFailed = !poll;
+    setTimeout(() => (justFailed = false));
     const shown = poll ? "Updates fail: the page may be out of date." : text;
     // the same text again would be read out at every poll
     if (failure.textContent !== shown) failure.textContent = shown;
@@ -93,8 +99,9 @@
   // Polling (hx-trigger="every …") skips its turns while the tab is hidden: no queries for a page
   // nobody sees. The next turn after the tab shows again brings it up to date.
   document.addEventListener("htmx:before:request", (event) => {
-    if (!polls(event.detail.ctx.sourceElement)) clear();
-    else if (document.hidden) event.preventDefault();
+    if (polls(event.detail.ctx.sourceElement)) {
+      if (document.hidden) event.preventDefault();
+    } else if (!justFailed) clear();
   });
   document.addEventListener("htmx:after:request", (event) => {
     if (ofPoll && event.detail.ctx.response.status < 400) clear();

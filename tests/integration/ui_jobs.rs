@@ -1679,6 +1679,12 @@ async fn select_stops_refresh_and_offers_actions_of_status(pool: PgPool) -> anyh
     assert!(!html.contains("/ui/bulk/cancel"));
     // Select alone does not pause the list one goes back to
     assert!(html.contains(">Done</a>") && !html.contains("name=\"live\""));
+    // what opens another list waits for the action, not stops it
+    assert_eq!(
+        html.matches("=\"#jobs-live:queue last\"").count(),
+        4,
+        "Done, the filters, the search and the pager"
+    );
     let html = get("status=failed&select=1&live=0").await;
     assert!(html.contains("name=\"live\""));
 
