@@ -4,6 +4,7 @@
 
 mod assets;
 mod batches;
+mod bulk;
 mod csrf;
 mod flows;
 pub mod form;
@@ -121,6 +122,8 @@ pub fn routes(state: Arc<AppState>) -> Router {
                 .layer(DefaultBodyLimit::max(state.options.max_body_size)),
         )
         .route("/ui/bulk/{action}", post(jobs::jobs_bulk))
+        .route("/ui/bulk/ids", get(bulk::ids))
+        .route("/ui/bulk/{action}/ids", post(bulk::portion))
         .route("/ui/jobs/new", get(new_job_page))
         .route("/ui/jobs/new/form", post(new_job_form))
         .route("/ui/jobs/new/preview", post(new_job_preview))
@@ -262,6 +265,11 @@ fn server_error(err: &Error) -> Response {
         "Something went wrong, see the logs.",
     )
         .into_response()
+}
+
+/// A request that cannot be done, with why.
+fn refused(text: impl Into<String>) -> Response {
+    (StatusCode::UNPROCESSABLE_ENTITY, text.into()).into_response()
 }
 
 fn page(state: &AppState, form: JobForm) -> NewJobPage {

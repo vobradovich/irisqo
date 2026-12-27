@@ -13,18 +13,21 @@
     all.checked = n > 0 && n === total;
     all.indeterminate = n > 0 && n < total;
     document.getElementById("picked").textContent = `${n} selected`;
-    for (const button of all.form.querySelectorAll("button")) button.disabled = n === 0;
+    for (const button of all.form.querySelectorAll("fieldset button")) button.disabled = n === 0;
   };
   document.addEventListener("change", (event) => {
     if (event.target.id === "pick-all") for (const box of boxes()) box.checked = event.target.checked;
     if (event.target.matches('#pick-all, #jobs input[name="id"]')) count();
   });
+  const unpick = () => {
+    document.getElementById("bulk")?.reset();
+    count();
+  };
   // another list drops the selection: the morph gives a checkbox to another job with its mark
   document.addEventListener("htmx:after:swap", (event) => {
     // a failed request ends here too: the list is as it was, so is its selection
     if (event.detail.ctx.swap === "none") return;
-    document.getElementById("bulk")?.reset();
-    count();
+    unpick();
   });
   // also a page the browser kept, with its checkboxes
   addEventListener("pageshow", count);
@@ -47,23 +50,33 @@
     return question.replace("the selected jobs", n === 1 ? "the selected job" : `the ${n} selected jobs`);
   };
 
+  // The dialog of the page: true when its button is pressed, not by Escape or Back
+  const confirmed = (text, { label, danger }) =>
+    new Promise((resolve) => {
+      const dialog = document.getElementById("confirm");
+      dialog.querySelector("#confirm-text").textContent = text;
+      const ok = dialog.querySelector('button[value="ok"]');
+      ok.textContent = label;
+      ok.classList.toggle("danger", danger);
+      dialog.returnValue = "";
+      dialog.addEventListener("close", () => resolve(dialog.returnValue === "ok"), { once: true });
+      dialog.showModal();
+    });
+  // for bulk.js
+  window.irisqo = { confirmed, unpick };
+
   // hx-confirm asks in the dialog of the page, in the look of the UI, instead of window.confirm.
   // Its button says what the submit button of the form says, red for a destructive one (.danger);
   // Escape or Back drops the request.
   document.addEventListener("htmx:confirm", (event) => {
-    const dialog = document.getElementById("confirm");
-    if (!(dialog instanceof HTMLDialogElement)) return;
     event.preventDefault();
     const { ctx, issueRequest, dropRequest } = event.detail;
-    dialog.querySelector("#confirm-text").textContent = ctx.sourceElement?.closest?.("#bulk") ? counted(ctx.confirm) : ctx.confirm;
+    const text = ctx.sourceElement?.closest?.("#bulk") ? counted(ctx.confirm) : ctx.confirm;
     const asked = ctx.sourceElement?.querySelector?.('[type="submit"]') ?? ctx.sourceElement;
-    const ok = dialog.querySelector('button[value="ok"]');
     // an icon button names its action in its title
-    ok.textContent = asked?.textContent?.trim() || asked?.title || "Confirm";
-    ok.classList.toggle("danger", asked?.classList?.contains("danger") ?? false);
-    dialog.returnValue = "";
-    dialog.addEventListener("close", () => (dialog.returnValue === "ok" ? issueRequest() : dropRequest()), { once: true });
-    dialog.showModal();
+    const label = asked?.textContent?.trim() || asked?.title || "Confirm";
+    const danger = asked?.classList?.contains("danger") ?? false;
+    confirmed(text, { label, danger }).then((yes) => (yes ? issueRequest() : dropRequest()));
   });
 
   // The page runs scripts: what only a page without them needs is hidden (.no-js-only)

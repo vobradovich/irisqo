@@ -11,17 +11,19 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use chrono::Utc;
+use serde::Serialize;
 use url::form_urlencoded;
 
 use super::{
-    FilterLink, Live, Nav, PAGE_SIZE, is_htmx, not_found, query_pairs, redirect, server_error,
+    FilterLink, Live, Nav, PAGE_SIZE, is_htmx, not_found, query_pairs, redirect, refused,
+    server_error,
     views::{JobDetailView, JobRowView, filters, relative},
 };
 use crate::models::cut_page;
 use crate::{
     db::{
         self,
-        jobqueue::ActionOutcome,
+        jobqueue::{ActionOutcome, Seen},
         jobview::{JobList, JobQuery, JobRows, JobStatus, SourceFilter, StatusFilter, is_number},
     },
     features::{history, results, stats::QueueNow},
@@ -93,7 +95,7 @@ impl JobsList {
 /// The list as the request asks for it, and the links to change it.
 pub struct JobsList {
     pub status: &'static str,
-    pub source: &'static str,
+    pub source: SourceFilter,
     pub q: String,
     pub live: bool,
     /// The updates are paused by the user, not by a page past the first or by Select.
@@ -104,6 +106,10 @@ pub struct JobsList {
     pub select_href: Option<String>,
     /// What Select offers for the status of the list.
     pub actions: Vec<BulkAction>,
+    /// An action on the jobs of every page is offered (`bulk.js`): not when this page has them all.
+    pub on_all: bool,
+    /// What it offers.
+    pub all_actions: Vec<BulkAction>,
     /// The query of this page, to come back to after an action on the selected jobs.
     pub query: String,
     pub done: Option<BulkDone>,
@@ -128,10 +134,10 @@ pub struct JobsList {
 }
 
 #[derive(Debug, Clone)]
-struct ListParams {
-    status: StatusFilter,
-    source: SourceFilter,
-    q: String,
+pub(super) struct ListParams {
+    pub(super) status: StatusFilter,
+    pub(super) source: SourceFilter,
+    pub(super) q: String,
     before: Option<i64>,
     live: bool,
     select: bool,
@@ -154,7 +160,7 @@ impl Default for ListParams {
 }
 
 impl ListParams {
-    fn parse(query: Option<&str>) -> Self {
+    pub(super) fn parse(query: Option<&str>) -> Self {
         let mut params = ListParams::default();
         let (mut did, mut done, mut skipped) = (None, 0, 0);
         for (key, value) in query_pairs(query) {
@@ -181,9 +187,14 @@ impl ListParams {
 
     /// The search, once it is one: a number (an id) or 3 characters at least. Less matches nearly
     /// every URL: the whole list, while the live search waits for more.
-    fn search(&self) -> Option<&str> {
+    pub(super) fn search(&self) -> Option<&str> {
         let q = self.q.as_str();
         (is_number(q) || q.chars().count() >= SEARCH_MIN_CHARS).then_some(q)
+    }
+
+    /// The search is too short to be one: the list does not apply it.
+    pub(super) fn search_ignored(&self) -> bool {
+        !self.q.is_empty() && self.search().is_none()
     }
 
     fn query(&self) -> String {
@@ -242,6 +253,15 @@ impl BulkAction {
         }
     }
 
+    /// What it did: `12 jobs cancelled`.
+    pub const fn did(self) -> &'static str {
+        match self {
+            BulkAction::Run => "queued to run now",
+            BulkAction::Retry => "queued again",
+            BulkAction::Cancel => "cancelled",
+        }
+    }
+
     /// ui.js puts the number of them into "the selected jobs".
     pub const fn question(self) -> &'static str {
         match self {
@@ -257,7 +277,7 @@ impl BulkAction {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub(super) fn parse(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|a| a.as_str() == value)
     }
 
@@ -282,6 +302,17 @@ impl BulkAction {
             })
             .collect()
     }
+
+    /// The actions offered on all the jobs of a list at once: only where each job of it can take
+    /// the action, so that their number is what the user reads.
+    pub(super) fn offered_on_all(filter: StatusFilter) -> Vec<Self> {
+        match filter {
+            StatusFilter::All => Vec::new(),
+            // of the pending jobs
+            StatusFilter::Active => vec![BulkAction::Cancel],
+            StatusFilter::Only(_) => Self::offered(filter),
+        }
+    }
 }
 
 /// What an action on the selected jobs did.
@@ -298,11 +329,7 @@ impl BulkDone {
     }
 
     pub fn text(self) -> String {
-        let did = match self.action {
-            BulkAction::Run => "queued to run now",
-            BulkAction::Retry => "queued again",
-            BulkAction::Cancel => "cancelled",
-        };
+        let did = self.action.did();
         let jobs = if self.done == 1 { "job" } else { "jobs" };
         let skipped = match self.skipped {
             0 => String::new(),
@@ -389,6 +416,9 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
         }
         .href()
     };
+    let paged = more || params.before.is_some() || page.searched_from.is_some();
+    let all_actions = BulkAction::offered_on_all(params.status);
+    let on_all = paged && !params.search_ignored() && !all_actions.is_empty();
     let older_href = more
         .then(|| rows.last().map(|last| page_at(Some(last.id))))
         .flatten();
@@ -456,7 +486,7 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
     };
     Ok(JobsList {
         status: params.status.as_str(),
-        source: params.source.as_str(),
+        source: params.source,
         q: params.q.clone(),
         live,
         paused: !params.live,
@@ -469,6 +499,8 @@ async fn load_list(state: &AppState, params: &ListParams) -> Result<JobsList, Er
             .href()
         }),
         actions,
+        on_all,
+        all_actions,
         query: params.query(),
         done: params.done,
         pause_href: ListParams {
@@ -638,6 +670,45 @@ pub async fn job_cancel(
     act(&state, id, &headers, Action::Cancel).await
 }
 
+/// What an action on several jobs did.
+#[derive(Serialize)]
+pub(super) struct Acted {
+    pub done: u64,
+    /// An error ended it before the last job: those not done can be sent again.
+    pub stopped: bool,
+}
+
+/// `retried`: the statuses that a retry takes. An error only when nothing was done.
+pub(super) async fn act_on(
+    state: &AppState,
+    action: BulkAction,
+    jobs: &[Seen],
+    retried: &[JobStatus],
+) -> Result<Acted, Error> {
+    let (pool, instance_id) = (&state.pool, &state.instance_id);
+    let (moved, ended) = match action {
+        BulkAction::Run => (
+            db::jobqueue::run_jobs_now(pool, jobs, instance_id).await?,
+            Ok(()),
+        ),
+        BulkAction::Retry => (
+            db::jobqueue::requeue_jobs(pool, jobs, retried, instance_id).await?,
+            Ok(()),
+        ),
+        BulkAction::Cancel => db::jobqueue::cancel_jobs(pool, jobs, instance_id).await,
+    };
+    let done = state.wake_moved(moved);
+    let stopped = match ended {
+        Ok(()) => false,
+        Err(err) if done == 0 => return Err(err),
+        Err(err) => {
+            tracing::error!("bulk cancel stopped after {done} jobs: {err:?}");
+            true
+        }
+    };
+    Ok(Acted { done, stopped })
+}
+
 /// An action on the jobs selected on a page of the list (`id`, one per job), then back to that
 /// page (`page`, its query) with what was done.
 pub async fn jobs_bulk(
@@ -662,32 +733,15 @@ pub async fn jobs_bulk(
         return Redirect::to(&back).into_response();
     }
     if ids.len() > usize::from(PAGE_SIZE) {
-        let text = format!("At most {PAGE_SIZE} jobs at once.");
-        return (StatusCode::UNPROCESSABLE_ENTITY, text).into_response();
+        return refused(format!("At most {PAGE_SIZE} jobs at once."));
     }
-    let ids: Vec<i64> = ids.into_iter().collect();
-    let (pool, instance_id) = (&state.pool, &state.instance_id);
-    let moved = match action {
-        BulkAction::Run => db::jobqueue::run_jobs_now(pool, &ids, instance_id).await,
-        BulkAction::Retry => {
-            db::jobqueue::requeue_jobs(pool, &ids, &BulkAction::RETRIED, instance_id).await
-        }
-        BulkAction::Cancel => match db::jobqueue::cancel_jobs(pool, &ids, instance_id).await {
-            (moved, Err(err)) if moved.count == 0 => Err(err),
-            (moved, ended) => {
-                // the page says how many were cancelled and how many were not
-                if let Err(err) = ended {
-                    tracing::error!("bulk cancel stopped after {} jobs: {err:?}", moved.count);
-                }
-                Ok(moved)
-            }
-        },
-    };
-    let done = match moved {
-        Ok(moved) => state.wake_moved(moved),
+    let jobs: Vec<Seen> = ids.into_iter().map(Seen::any_attempt).collect();
+    // stopped or not, the page says how many were done and how many were not
+    let done = match act_on(&state, action, &jobs, &BulkAction::RETRIED).await {
+        Ok(Acted { done, stopped: _ }) => done,
         Err(err) => return server_error(&err),
     };
-    let skipped = (ids.len() as u64).saturating_sub(done);
+    let skipped = (jobs.len() as u64).saturating_sub(done);
     let did = action.as_str();
     Redirect::to(&format!("{back}&did={did}&done={done}&skipped={skipped}")).into_response()
 }

@@ -399,8 +399,10 @@ pub async fn cancel(state: &AppState, id: i64) -> Result<Batch, Error> {
     }
     let jobs = jobview::batch_jobs(&state.pool, id, None, None, MAX_JOBS as i64).await?;
     let pending = jobs.iter().filter(|job| job.status.is_pending());
-    let ids: Vec<i64> = pending.map(|job| job.id).collect();
-    let (moved, ended) = jobqueue::cancel_jobs(&state.pool, &ids, &state.instance_id).await;
+    let pending: Vec<jobqueue::Seen> = pending
+        .map(|job| jobqueue::Seen::any_attempt(job.id))
+        .collect();
+    let (moved, ended) = jobqueue::cancel_jobs(&state.pool, &pending, &state.instance_id).await;
     state.wake_moved(moved);
     ended?;
     find(state, id).await

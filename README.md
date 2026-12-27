@@ -126,7 +126,6 @@ Delivery is [at least once](#delivery-guarantees). Jobs can run out of order.
 
 #### Planned
 
-- [ ] Bulk actions on all the jobs of a filter (run now, retry, cancel)
 - [ ] .NET SDK
 
 ### Docs
@@ -334,6 +333,10 @@ The UI checks `Sec-Fetch-Site` on writes and falls back to comparing `Origin` wi
   scans the newest 200,000 job IDs with a 3-second deadline. Choose **Search older jobs** for the next window.
   **Select** pauses the list and adds checkboxes: run now, retry or cancel the picked jobs of a page.
   Jobs in the wrong state are skipped and counted. Completed jobs are never sent again this way.
+  **All matching…** selects every job of the list, up to 20,000, on all its pages. The action asks first, then shows
+  its progress and can be stopped; it works while the tab is open. Pick one status, or **Active** to cancel all
+  the pending jobs. A URL search reads every job, for 15 seconds at most, one search at a time. Cancel leaves out
+  the jobs of schedules, and so does Retry of cancelled jobs.
 - **Job** shows the request, result, history and scheduled time. Retry, clone, cancel or delete the job.
   Copy keys, trace IDs and bodies. Set `--trace-url` to link to a trace viewer.
 - **New job** previews the equivalent `/to/` request and uses the same validation. Both preview and

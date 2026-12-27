@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgExecutor, Pool, Postgres};
+use sqlx::{PgConnection, PgExecutor, Pool, Postgres};
 
 use crate::models::{Error, JobKey, JobMeta};
 
@@ -187,6 +187,16 @@ impl SourceFilter {
         }
     }
 
+    /// What the UI shows.
+    pub const fn label(self) -> &'static str {
+        match self {
+            SourceFilter::Any => "Any",
+            SourceFilter::Schedule => "Schedule runs",
+            SourceFilter::Callbacks => "Callbacks",
+            SourceFilter::Direct => "Direct",
+        }
+    }
+
     /// In the text of the query, not a parameter: any plan of it reads the index of the callbacks.
     const fn condition(self) -> &'static str {
         match self {
@@ -320,6 +330,9 @@ const VIEW: &str = "
     LEFT JOIN claimed AS c ON c.id = j.id
     LEFT JOIN processed AS p ON p.id = j.id";
 
+/// The jobs that wait for their turn.
+const PENDING: &str = "SELECT id, attempt FROM scheduled UNION ALL SELECT id, attempt FROM enqueued UNION ALL SELECT id, attempt FROM waiting";
+
 /// A search by a number is one by the id (or the key): never a part of a URL.
 pub fn is_number(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
@@ -345,29 +358,32 @@ impl StatusFilter {
         }
     }
 
-    /// The ids that can have this status, read from the state table(s) of it: a filter must not
-    /// scan `jobs` (millions of finished rows) to find a few waiting ones. `None`: every job.
+    /// The ids that can have this status with their attempts, read from the state table(s) of
+    /// it: a filter must not scan `jobs` (millions of finished rows) to find a few waiting ones.
+    /// `None`: every job.
     const fn candidates(self) -> Option<&'static str> {
         Some(match self {
             StatusFilter::All | StatusFilter::Only(JobStatus::Unknown) => return None,
             StatusFilter::Active => {
-                "SELECT id FROM scheduled UNION ALL SELECT id FROM enqueued UNION ALL SELECT id FROM waiting UNION ALL SELECT id FROM claimed"
+                "SELECT id, attempt FROM scheduled UNION ALL SELECT id, attempt FROM enqueued UNION ALL SELECT id, attempt FROM waiting UNION ALL SELECT id, attempt FROM claimed"
             }
             StatusFilter::Only(JobStatus::Scheduled) => {
-                "SELECT id FROM scheduled WHERE attempt = 0"
+                "SELECT id, attempt FROM scheduled WHERE attempt = 0"
             }
-            StatusFilter::Only(JobStatus::Retrying) => "SELECT id FROM scheduled WHERE attempt > 0",
-            StatusFilter::Only(JobStatus::Waiting) => "SELECT id FROM waiting",
-            StatusFilter::Only(JobStatus::Enqueued) => "SELECT id FROM enqueued",
-            StatusFilter::Only(JobStatus::Processing) => "SELECT id FROM claimed",
+            StatusFilter::Only(JobStatus::Retrying) => {
+                "SELECT id, attempt FROM scheduled WHERE attempt > 0"
+            }
+            StatusFilter::Only(JobStatus::Waiting) => "SELECT id, attempt FROM waiting",
+            StatusFilter::Only(JobStatus::Enqueued) => "SELECT id, attempt FROM enqueued",
+            StatusFilter::Only(JobStatus::Processing) => "SELECT id, attempt FROM claimed",
             StatusFilter::Only(JobStatus::Completed) => {
-                "SELECT id FROM processed WHERE status = 'completed'"
+                "SELECT id, attempt FROM processed WHERE status = 'completed'"
             }
             StatusFilter::Only(JobStatus::Failed) => {
-                "SELECT id FROM processed WHERE status = 'failed'"
+                "SELECT id, attempt FROM processed WHERE status = 'failed'"
             }
             StatusFilter::Only(JobStatus::Cancelled) => {
-                "SELECT id FROM processed WHERE status = 'cancelled'"
+                "SELECT id, attempt FROM processed WHERE status = 'cancelled'"
             }
         })
     }
@@ -409,26 +425,39 @@ pub async fn list(pool: &Pool<Postgres>, query: &JobQuery) -> Result<JobList, Er
     }
 }
 
+async fn by_key(tx: &mut PgConnection, key: &str) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM jobs WHERE key = $1")
+        .bind(key)
+        .fetch_optional(tx)
+        .await
+}
+
+/// What the one search field means: job ids (by the id or the key) or, when no job has it, a
+/// pattern of the URL.
+async fn find(
+    tx: &mut PgConnection,
+    search: &str,
+) -> Result<(Option<Vec<i64>>, Option<String>), sqlx::Error> {
+    let by_key = by_key(tx, search).await?;
+    // a number is a job id (or a key), not a part of every URL with a port
+    if by_key.is_none() && !is_number(search) {
+        return Ok((None, Some(super::like_pattern(search))));
+    }
+    let by_id = is_number(search).then(|| search.parse().ok()).flatten();
+    Ok((Some(by_id.into_iter().chain(by_key).collect()), None))
+}
+
 async fn list_by_deadline(pool: &Pool<Postgres>, query: &JobQuery) -> Result<JobRows, sqlx::Error> {
     let mut tx = super::begin_read(pool, LIST_DEADLINE).await?;
-    let search = query.search.as_deref();
-    let mut ids = None;
-    let mut url = query.url.as_deref();
-    if let Some(key) = query.key.as_deref().or(search) {
-        let by_key: Option<i64> = sqlx::query_scalar("SELECT id FROM jobs WHERE key = $1")
-            .bind(key)
-            .fetch_optional(&mut *tx)
-            .await?;
-        // a number is a job id (or a key), not a part of every URL with a port
-        let number = search.filter(|s| is_number(s));
-        if by_key.is_none() && number.is_none() && query.key.is_none() {
-            url = search;
-        } else {
-            let by_id = number.and_then(|s| s.parse().ok());
-            ids = Some(by_id.into_iter().chain(by_key).collect());
-        }
-    }
-    let url = url.map(super::like_pattern);
+    let (ids, url) = match (&query.key, &query.search) {
+        (Some(key), _) => (
+            Some(by_key(&mut tx, key).await?.into_iter().collect()),
+            None,
+        ),
+        (None, Some(search)) => find(&mut tx, search).await?,
+        (None, None) => (None, None),
+    };
+    let url = url.or_else(|| query.url.as_deref().map(super::like_pattern));
     // the runs of a schedule are read by its index: a window of the whole queue has few of them
     if url.is_none()
         || ids.is_some()
@@ -450,6 +479,108 @@ async fn list_by_deadline(pool: &Pool<Postgres>, query: &JobQuery) -> Result<Job
         jobs: page(&mut *tx, query, None, url, window_from).await?,
         // a window reaching the oldest job searched them all
         searched_from: Some(window_from).filter(|&from| from > oldest.unwrap_or(1)),
+    })
+}
+
+/// The most jobs of one action on all the jobs of a filter: the browser holds their ids.
+pub const ALL_MAX: usize = 20_000;
+/// Longer than of the list: a user asks for it once, and a search by URL reads the whole of `jobs`,
+/// from the disk when it was not read lately.
+const ALL_DEADLINE: &str = "15s";
+
+/// Every job of a filter, or why not: never a part of them for all.
+#[derive(Debug)]
+#[must_use = "past a limit there are no jobs: say so"]
+pub enum AllJobs {
+    /// Newest first.
+    Found(Vec<FoundJob>),
+    /// More than [`ALL_MAX`].
+    TooMany,
+    PastDeadline,
+    /// Another long search runs: one at a time, in all the instances.
+    Busy,
+}
+
+#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+pub struct FoundJob {
+    pub id: i64,
+    pub attempt: i32,
+    /// Of a schedule.
+    pub is_run: bool,
+}
+
+/// All the jobs of a filter, searched as [`list`] does but without its window. `Active` has the
+/// pending ones only: no action applies to a running job.
+pub async fn all(
+    pool: &Pool<Postgres>,
+    status: StatusFilter,
+    source: SourceFilter,
+    search: Option<&str>,
+) -> Result<AllJobs, Error> {
+    match all_by_deadline(pool, status, source, search).await {
+        Err(err) if super::is_past_deadline(&err) => Ok(AllJobs::PastDeadline),
+        found => Ok(found?),
+    }
+}
+
+async fn all_by_deadline(
+    pool: &Pool<Postgres>,
+    status: StatusFilter,
+    source: SourceFilter,
+    search: Option<&str>,
+) -> Result<AllJobs, sqlx::Error> {
+    let mut tx = super::begin_read(pool, ALL_DEADLINE).await?;
+    let (ids, url) = match search {
+        Some(search) => find(&mut tx, search).await?,
+        None => (None, None),
+    };
+    let jobs = match status {
+        StatusFilter::Active => Some(PENDING),
+        StatusFilter::All | StatusFilter::Only(_) => status.candidates(),
+    };
+    // no action is for every status at once
+    let Some(jobs) = jobs else {
+        return Ok(AllJobs::Found(Vec::new()));
+    };
+    // these may read millions of jobs, and one that nobody waits for any more runs to its end with
+    // a connection of the API
+    if url.is_some() || source != SourceFilter::Any {
+        let alone: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended(current_schema() || '#all_jobs', 0))",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !alone {
+            return Ok(AllJobs::Busy);
+        }
+    }
+    // a pending job is looked up by its id, one by one: joined, a search with few matches walks the
+    // whole of `jobs` for the next one. Of the finished ones there are too many for that
+    let join = if status.reads_finished() {
+        "INNER JOIN jobs AS j ON j.id = s.id"
+    } else {
+        "CROSS JOIN LATERAL (SELECT schedule_id, meta FROM jobs WHERE id = s.id OFFSET 0) AS j"
+    };
+    let source = source.condition();
+    let by_id = ids.as_ref().map_or("", |_| "AND s.id = ANY($2)");
+    let by_url = url.as_ref().map_or("", |_| "AND j.meta->>'url' ILIKE $3");
+    let sql = format!(
+        "SELECT s.id, s.attempt, j.schedule_id IS NOT NULL AS is_run
+        FROM ({jobs}) AS s {join}
+        WHERE true {source} {by_id} {by_url} ORDER BY s.id DESC LIMIT $1"
+    );
+    let found = sqlx::query_as::<_, FoundJob>(sqlx::AssertSqlSafe(sql))
+        .bind(ALL_MAX as i64 + 1)
+        .bind(ids)
+        .bind(url)
+        // planned for this search each time: a generic plan reads `jobs` in the order of its index
+        .persistent(false)
+        .fetch_all(&mut *tx)
+        .await?;
+    Ok(if found.len() > ALL_MAX {
+        AllJobs::TooMany
+    } else {
+        AllJobs::Found(found)
     })
 }
 

@@ -667,17 +667,19 @@
   .alert.success { background: var(--success-bg); color: var(--success); }
   .alert a { color: inherit; }
   /* Under the header, also on a page scrolled down */
-  #failure:not([hidden]) {
+  :is(#failure, #bulk-all):not([hidden]) {
     position: sticky;
     top: 5rem;
     z-index: 5;
+    /* the header has two rows */
+    @media (width < 32.5rem) { top: 9rem; }
+  }
+  #failure {
     width: fit-content;
     max-width: calc(100% - 2rem);
     margin: 1rem auto 0;
     background: linear-gradient(var(--danger-bg) 0 100%) var(--surface);
     box-shadow: 0 0.5rem 1.5rem var(--shadow);
-    /* the header has two rows */
-    @media (width < 32.5rem) { top: 9rem; }
   }
 
   /* Request preview */
@@ -1041,6 +1043,19 @@
   .bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; min-height: var(--control-h); margin: 0 0 0.75rem; padding-left: 1rem; font-size: var(--text-sm); }
   .bulk label { display: inline-flex; align-items: center; gap: 0.75rem; margin: 0; cursor: pointer; }
   .bulk fieldset { width: auto; margin-bottom: 0; }
+  /* All the jobs of the list (bulk.js); it stays under the header, so that Stop is at hand */
+  #bulk-all {
+    padding: 0.25rem 0.25rem 0.25rem 1rem;
+    border-radius: var(--radius-card);
+    background: linear-gradient(var(--accent-wash) 0 100%) var(--surface);
+    box-shadow: 0 0 0 1px var(--accent-ring), 0 0.5rem 1.5rem var(--shadow);
+  }
+  /* off while it runs (bulk.js) */
+  :is(main [inert], header[inert] > nav) { opacity: 0.55; }
+  #bulk-all .spinner { position: static; margin: 0; }
+  #bulk-all-text { font-weight: 600; }
+  #bulk-all-text.error { color: var(--danger); }
+  #bulk-all progress { flex: 1 1 8rem; width: auto; margin: 0; accent-color: var(--accent); }
   .selecting .jobs-list { min-width: 66rem; }
   .selecting .jobs-list > li { padding-left: 2rem; }
   .selecting .jobs-head { min-width: 66rem; padding-left: 3rem; }
@@ -1487,7 +1502,12 @@
   dialog.confirm p { margin: 0 0 1.25rem; }
   dialog.confirm .actions { justify-content: flex-end; }
   /* the confirmation of a destructive action is red, as the button that asked for it */
-  dialog.confirm button[value="ok"].danger { border-color: var(--danger); background: var(--danger); color: var(--bg); box-shadow: none; }
+  dialog.confirm button.danger { border-color: var(--danger); background: var(--danger); color: var(--bg); box-shadow: none; }
+  /* its lines: a question, the filter, what the action does */
+  #confirm-text { white-space: pre-line; }
+  button.linklike { width: auto; min-height: 0; margin: 0; padding: 0.25rem; border: 0; background: none; box-shadow: none; color: var(--link); font-size: inherit; text-decoration: underline; text-underline-offset: 0.2em; }
+  button.linklike:hover { color: var(--link-hover); }
+
   @media (prefers-reduced-motion: no-preference) {
     dialog.confirm[open] { animation: fade-in 0.15s ease-out; }
   }
