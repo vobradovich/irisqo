@@ -26,4 +26,5 @@ mod stats;
 mod telemetry;
 mod tls;
 mod ui;
+mod ui_bulk;
 mod ui_jobs;

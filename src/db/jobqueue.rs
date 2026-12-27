@@ -626,6 +626,25 @@ async fn cancel_attempts_to(
 #[must_use = "hand the flows to the promoter, or say why the scheduler's pass takes them"]
 pub struct Freed(pub Option<Vec<String>>);
 
+/// A job that a user acts on, as they saw it.
+#[derive(Debug, Clone, Copy)]
+pub struct Seen {
+    pub id: i64,
+    /// The attempt they saw: the action skips the job once it went on to another. `None`: any.
+    pub attempt: Option<i32>,
+}
+
+impl Seen {
+    pub const fn any_attempt(id: i64) -> Self {
+        Seen { id, attempt: None }
+    }
+
+    /// The two arrays of `unnest`.
+    fn columns(jobs: &[Seen]) -> (Vec<i64>, Vec<Option<i32>>) {
+        jobs.iter().map(|job| (job.id, job.attempt)).unzip()
+    }
+}
+
 /// What a user action on several jobs did.
 #[derive(Debug, Default)]
 #[must_use = "hand it to AppState::wake_moved: the moved jobs wait for a worker or for a place"]
@@ -664,15 +683,18 @@ pub async fn cancel_job(
 /// its job, and comes with what was cancelled before it.
 pub async fn cancel_jobs(
     pool: &Pool<Postgres>,
-    ids: &[i64],
+    jobs: &[Seen],
     instance_id: &str,
 ) -> (Moved, Result<(), Error>) {
     let mut moved = Moved::default();
     let ended = async {
         let mut conn = pool.acquire().await?;
-        for &id in ids {
+        for job in jobs {
+            // the attempts only grow: up to the one seen is that one
+            let max_attempt = job.attempt.unwrap_or(i32::MAX);
             // none: it started or ended meanwhile
-            let Freed(flows) = cancel(&mut conn, id, instance_id, None).await?;
+            let Freed(flows) =
+                cancel_attempts_to(&mut conn, job.id, instance_id, None, max_attempt).await?;
             if let Some(flows) = flows {
                 moved.count += 1;
                 moved.flows.extend(flows);
@@ -691,7 +713,8 @@ pub async fn run_job_now(
     job_id: i64,
     instance_id: &str,
 ) -> Result<(ActionOutcome, Vec<String>), Error> {
-    let Moved { count, flows } = run_jobs_now(pool, &[job_id], instance_id).await?;
+    let Moved { count, flows } =
+        run_jobs_now(pool, &[Seen::any_attempt(job_id)], instance_id).await?;
     let outcome = outcome(pool, count > 0, job_id).await?;
     Ok((outcome, flows))
 }
@@ -699,14 +722,17 @@ pub async fn run_job_now(
 /// [`run_job_now`] of those of the jobs that are `scheduled`.
 pub async fn run_jobs_now(
     pool: &Pool<Postgres>,
-    ids: &[i64],
+    jobs: &[Seen],
     instance_id: &str,
 ) -> Result<Moved, Error> {
     // a locked row is being promoted or cancelled: skipped, not waited for
     const SQL: &str = "
     WITH s AS (
         DELETE FROM scheduled
-        WHERE id = ANY(ARRAY(SELECT id FROM scheduled WHERE id = ANY($1) FOR UPDATE SKIP LOCKED))
+        WHERE id = ANY(ARRAY(
+            SELECT s.id FROM scheduled AS s INNER JOIN unnest($1::bigint[], $3::int[]) AS seen(id, attempt) ON seen.id = s.id
+            WHERE s.attempt = coalesce(seen.attempt, s.attempt) FOR UPDATE OF s SKIP LOCKED
+        ))
         RETURNING id, attempt, least(at, now()) AS at, flow_key, priority
     ), e AS (
         INSERT INTO enqueued(id, attempt, at, priority) SELECT id, attempt, at, priority FROM s WHERE flow_key IS NULL
@@ -717,9 +743,11 @@ pub async fn run_jobs_now(
         SELECT id, attempt, CASE WHEN flow_key IS NULL THEN 'enqueued' ELSE 'waiting' END, $2, 'run now by a user' FROM s
     )
     SELECT flow_key FROM s";
+    let (ids, attempts) = Seen::columns(jobs);
     let moved = sqlx::query_scalar::<_, Option<String>>(SQL)
         .bind(ids)
         .bind(instance_id)
+        .bind(attempts)
         .fetch_all(pool)
         .await?;
     Ok(Moved::of(moved))
@@ -738,7 +766,8 @@ pub async fn requeue_job(
         JobStatus::Failed,
         JobStatus::Cancelled,
     ];
-    let Moved { count, flows } = requeue_jobs(pool, &[job_id], &any, instance_id).await?;
+    let Moved { count, flows } =
+        requeue_jobs(pool, &[Seen::any_attempt(job_id)], &any, instance_id).await?;
     let outcome = outcome(pool, count > 0, job_id).await?;
     Ok((outcome, flows))
 }
@@ -746,7 +775,7 @@ pub async fn requeue_job(
 /// [`requeue_job`] of those of the jobs that ended in one of `statuses`.
 pub async fn requeue_jobs(
     pool: &Pool<Postgres>,
-    ids: &[i64],
+    jobs: &[Seen],
     statuses: &[JobStatus],
     instance_id: &str,
 ) -> Result<Moved, Error> {
@@ -754,7 +783,8 @@ pub async fn requeue_jobs(
     const SQL: &str = "
     WITH p AS (
         DELETE FROM processed WHERE id = ANY(ARRAY(
-            SELECT id FROM processed WHERE id = ANY($1) AND status = ANY($3) FOR UPDATE SKIP LOCKED
+            SELECT p.id FROM processed AS p INNER JOIN unnest($1::bigint[], $4::int[]) AS seen(id, attempt) ON seen.id = p.id
+            WHERE p.attempt = coalesce(seen.attempt, p.attempt) AND p.status = ANY($3) FOR UPDATE OF p SKIP LOCKED
         )) RETURNING id, attempt
     ), j AS (
         SELECT p.id, p.attempt + 1 AS attempt, j.meta->>'flow_key' AS flow_key,
@@ -769,11 +799,25 @@ pub async fn requeue_jobs(
         SELECT id, attempt, CASE WHEN flow_key IS NULL THEN 'enqueued' ELSE 'waiting' END, $2, 'retried by a user' FROM j
     )
     SELECT flow_key FROM j";
+    let (ids, attempts) = Seen::columns(jobs);
     let requeued = sqlx::query_scalar::<_, Option<String>>(SQL)
         .bind(ids)
         .bind(instance_id)
         .bind(statuses.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+        .bind(attempts)
         .fetch_all(pool)
         .await?;
     Ok(Moved::of(requeued))
+}
+
+/// Those of the jobs that are not of a schedule: neither a run of its rule nor a run now.
+pub async fn without_runs(pool: &Pool<Postgres>, mut jobs: Vec<Seen>) -> Result<Vec<Seen>, Error> {
+    let (ids, _) = Seen::columns(&jobs);
+    let left: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM jobs WHERE id = ANY($1) AND schedule_id IS NULL")
+            .bind(ids)
+            .fetch_all(pool)
+            .await?;
+    jobs.retain(|job| left.contains(&job.id));
+    Ok(jobs)
 }

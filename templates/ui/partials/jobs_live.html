@@ -19,13 +19,14 @@
   {#- the checkboxes of the rows belong to it by their `form`; ui.js counts them. A search or a
       link waits for the action (`JobsList::sync`), or it would be stopped midway. A second action would
       abort the first: the fieldset is disabled meanwhile, its buttons are up to ui.js #}
-  <form id="bulk" class="bulk" method="post" autocomplete="off" hx-target:inherited="main" hx-select:inherited="main" hx-swap:inherited="outerMorph show:none" hx-sync:inherited="#jobs-live:replace" hx-disable:inherited="#bulk-actions">
+  <form id="bulk" class="bulk" method="post" autocomplete="off" hx-target:inherited="main" hx-select:inherited="main" hx-swap:inherited="outerMorph show:none" hx-sync:inherited="#jobs-live:replace" hx-disable:inherited="#bulk-actions, #all-matching">
     {% if list.actions.is_empty() %}
     <span class="muted">Running and completed jobs have no actions here: pick another status.</span>
     {% else %}
     <input type="hidden" name="page" value="{{ list.query }}">
     <label class="js-only"><input id="pick-all" type="checkbox"> Select page</label>
     <output id="picked" class="muted js-only">0 selected</output>
+    {% if list.on_all %}<button type="button" id="all-matching" class="linklike js-only">All matching…</button>{% endif %}
     <fieldset id="bulk-actions" class="actions push" aria-label="Actions">
       {% for a in list.actions %}
       <button type="submit" class="secondary" formaction="/ui/bulk/{{ a.as_str() }}" hx-post="/ui/bulk/{{ a.as_str() }}" hx-confirm="{{ a.question() }}">{{ a.label() }}</button>
@@ -33,6 +34,24 @@
     </fieldset>
     {% endif %}
   </form>
+  {#- the same for all the jobs of the list, in the place of the form above (bulk.js draws it). Its
+      buttons are its own and submit nothing: a form of a page of jobs must not go by mistake #}
+  <div id="bulk-all" class="bulk" role="group" aria-label="All matching jobs" hidden>
+    <span id="bulk-all-busy" class="spinner" aria-hidden="true" hidden></span>
+    <span id="bulk-all-text" role="status"></span>
+    <button type="button" class="linklike" data-all="clear">Clear</button>
+    <progress id="bulk-all-progress" aria-label="Progress" hidden></progress>
+    {#- not announced: it changes with every portion #}
+    <span id="bulk-all-count" class="muted" hidden></span>
+    <div class="actions push">
+      {% for a in list.all_actions %}
+      <button type="button" class="secondary" data-all="{{ a.as_str() }}" disabled>{{ a.label() }}</button>
+      {% endfor %}
+      <button type="button" class="secondary" data-all="stop" hidden>Stop</button>
+      <button type="button" class="secondary" data-all="done" hidden>Done</button>
+      <button type="button" data-all="continue" hidden>Continue</button>
+    </div>
+  </div>
   {% endif %}
 
   <section class="jobs{% if list.select %} selecting{% endif %}" aria-label="Jobs">

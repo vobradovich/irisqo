@@ -1,6 +1,7 @@
 {% extends "ui/layout.html" %}
 {% import "ui/partials/links.html" as l %}
 {% block title %}Jobs{% endblock %}
+{% block head %}<script src="/ui/assets/bulk.js" defer></script>{% endblock %}
 {% block content %}
 <div class="page-head">
   <h1>Jobs</h1>
@@ -21,10 +22,9 @@
       {% if list.select %}<input type="hidden" name="select" value="1">{% endif %}
       <label for="source-filter">Source
         <select id="source-filter" name="source">
-          <option value="any"{% if list.source == "any" %} selected{% endif %}>Any</option>
-          <option value="schedule"{% if list.source == "schedule" %} selected{% endif %}>Schedule runs</option>
-          <option value="callbacks"{% if list.source == "callbacks" %} selected{% endif %}>Callbacks</option>
-          <option value="direct"{% if list.source == "direct" %} selected{% endif %}>Direct</option>
+          {% for s in SourceFilter::ALL %}
+          <option value="{{ s.as_str() }}"{% if s == list.source %} selected{% endif %}>{{ s.label() }}</option>
+          {% endfor %}
         </select>
       </label>
       <label for="q" class="grow">Search
