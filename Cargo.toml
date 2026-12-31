@@ -98,7 +98,7 @@ utoipa = { version = "6", features = ["chrono", "yaml"] }
 # docs/openapi-3.0.yaml is written by a test, as utoipa writes YAML
 yaml_serde = "0.10"
 # an in-process Kafka broker for the tests; unstable, so the exact version
-krafka = { version = "=0.41.0", default-features = false, features = ["rustls-aws-lc-rs", "test-broker"] }
+krafka = { version = "=0.43.1", default-features = false, features = ["rustls-aws-lc-rs", "test-broker"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 
